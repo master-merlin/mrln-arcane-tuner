@@ -53,3 +53,20 @@ TIMESTEP_SCHEMA_DEFAULTS: dict[str, Any] = {
 TIMESTEP_KEYS: frozenset[str] = frozenset({
     "timestep_sampling", *TIMESTEP_PARAMETERS, *(name for names in PARAMETER_ALIASES.values() for name in names),
 })
+
+# The opt-in noise samplers (``strategies.noise_samplers``): when ``noise_sampler`` is not
+# ``off``, the shared pipeline draws a noise fraction from one of them instead of the family's own
+# ``timestep_sampling`` draw. Schema defaults, pinned equal to ``BaseTrainingConfig``'s by a test.
+NOISE_SAMPLER_SCHEMA_DEFAULTS: dict[str, Any] = {
+    "noise_sampler": "off",
+    "two_phase_warm_fraction": 0.3,
+    "two_phase_transition_fraction": 0.3,
+    "two_phase_middle_width": 1.0,
+    "two_phase_end_uniform": 1.0,
+    "band_table": None,
+    "band_table_floor": 0.01,
+    "band_table_objective": "reweighted",
+}
+
+# Every run-config key of the opt-in noise samplers.
+NOISE_SAMPLER_KEYS: tuple[str, ...] = tuple(NOISE_SAMPLER_SCHEMA_DEFAULTS)

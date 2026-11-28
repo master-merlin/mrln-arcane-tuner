@@ -632,6 +632,86 @@ class BaseTrainingConfig(BaseModel):
             "step": 0.05,
         },
     )
+    # The opt-in noise samplers. ``off`` draws as before; any other value replaces the family's
+    # ``timestep_sampling`` draw with one noise fraction mapped to the family's measured clock.
+    noise_sampler: Literal["off", "two_phase", "band_table"] = Field(
+        "off",
+        description=(
+            "Opt-in training noise sampler: off keeps timestep_sampling; two_phase starts middle-biased "
+            "and turns uniform; band_table draws each validation band with the table's probability"
+        ),
+        json_schema_extra={"group": "STRATEGY"},
+    )
+    two_phase_warm_fraction: float = Field(
+        0.3,
+        ge=0.0,
+        le=1.0,
+        description="Share of the run drawn middle-biased before the transition starts",
+        json_schema_extra={
+            "group": "STRATEGY", "depends_on": "noise_sampler:two_phase", "min": 0.0, "max": 1.0, "step": 0.05,
+        },
+    )
+    two_phase_transition_fraction: float = Field(
+        0.3,
+        ge=0.0,
+        le=1.0,
+        description="Share of the run across which the draw moves from middle-biased to its end mix",
+        json_schema_extra={
+            "group": "STRATEGY", "depends_on": "noise_sampler:two_phase", "min": 0.0, "max": 1.0, "step": 0.05,
+        },
+    )
+    two_phase_middle_width: float = Field(
+        1.0,
+        ge=0.1,
+        le=3.0,
+        description="Width of the middle-biased (logit-normal) phase; smaller is more focused",
+        json_schema_extra={
+            "group": "STRATEGY", "depends_on": "noise_sampler:two_phase", "min": 0.1, "max": 3.0, "step": 0.1,
+        },
+    )
+    two_phase_end_uniform: float = Field(
+        1.0,
+        ge=0.0,
+        le=1.0,
+        description="Uniform share of the draw after the transition (1 = fully uniform)",
+        json_schema_extra={
+            "group": "STRATEGY", "depends_on": "noise_sampler:two_phase", "min": 0.0, "max": 1.0, "step": 0.05,
+        },
+    )
+    band_table: list[float] | None = Field(
+        None,
+        description=(
+            "Probability of each validation band, clean to noisy, one per band (empty = uniform); "
+            "it must sum to 1 and keep every band at or above the floor"
+        ),
+        json_schema_extra={"group": "STRATEGY", "depends_on": "noise_sampler:band_table"},
+    )
+    band_table_floor: float = Field(
+        0.01,
+        gt=0.0,
+        le=0.5,
+        description="Smallest probability any band may have, so no band starves",
+        json_schema_extra={
+            "group": "STRATEGY", "depends_on": "noise_sampler:band_table", "min": 0.001, "max": 0.5, "step": 0.005,
+        },
+    )
+    band_table_objective: Literal["reweighted", "fixed_target"] = Field(
+        "reweighted",
+        description=(
+            "reweighted: the table changes what training optimizes; fixed_target: an importance weight "
+            "keeps the objective of the table on the run's range under any policy"
+        ),
+        json_schema_extra={"group": "STRATEGY", "depends_on": "noise_sampler:band_table"},
+    )
+
+    @model_validator(mode="after")
+    def _validate_two_phase_spans(self) -> "BaseTrainingConfig":
+        if self.two_phase_warm_fraction + self.two_phase_transition_fraction > 1.0 + 1e-9:
+            raise ValueError(
+                "two_phase_warm_fraction plus two_phase_transition_fraction must be at most 1 "
+                f"(got {self.two_phase_warm_fraction} + {self.two_phase_transition_fraction})"
+            )
+        return self
 
     # [NETWORK] LoRA Parameters
     network_rank: int = Field(

@@ -70,6 +70,34 @@ def test_the_schema_default_table_is_the_schemas():
         assert fields[key].default == value, key
 
 
+def test_the_schema_defaults_equal_the_key_table():
+    from app.engine.models.base import BaseTrainingConfig
+    from app.engine.strategies.timestep_keys import NOISE_SAMPLER_KEYS, NOISE_SAMPLER_SCHEMA_DEFAULTS
+
+    fields = BaseTrainingConfig.model_fields
+    assert set(NOISE_SAMPLER_SCHEMA_DEFAULTS) == set(NOISE_SAMPLER_KEYS)
+    assert {name for name in fields if name.startswith(("noise_sampler", "two_phase_", "band_table"))} == set(
+        NOISE_SAMPLER_KEYS
+    )
+    for key, value in NOISE_SAMPLER_SCHEMA_DEFAULTS.items():
+        assert fields[key].default == value, key
+        if key != "noise_sampler":
+            assert fields[key].json_schema_extra["depends_on"].startswith("noise_sampler:"), key
+    assert NOISE_SAMPLER_SCHEMA_DEFAULTS["noise_sampler"] == "off"
+    assert not set(NOISE_SAMPLER_KEYS) & set(TIMESTEP_PARAMETERS)
+
+
+def test_warm_plus_transition_above_one_is_refused():
+    from pydantic import ValidationError
+
+    from app.engine.models.base import BaseTrainingConfig
+
+    datasets = [{"dataset_name": "d"}]
+    BaseTrainingConfig(datasets=datasets, two_phase_warm_fraction=0.5, two_phase_transition_fraction=0.5)
+    with pytest.raises(ValidationError, match="two_phase"):
+        BaseTrainingConfig(datasets=datasets, two_phase_warm_fraction=0.6, two_phase_transition_fraction=0.5)
+
+
 def test_a_setting_is_the_configs_then_the_familys_then_the_schemas():
     from app.engine.strategies.timestep_sampling import timestep_setting
 

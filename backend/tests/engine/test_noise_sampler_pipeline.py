@@ -437,6 +437,51 @@ def test_sophia_h_hessian_passes_see_the_windows_own_draw_and_leave_the_stream()
     assert torch.equal(stub.noise_sampler.generator.get_state(), unbroken.noise_sampler.generator.get_state())
 
 
+# ── A whole-step clock ───────────────────────────────────────────────────────
+
+
+class _Steps(_Stub):
+    """A whole-step clock, steps 0 to 20, step k at noise fraction 0.0067 k (step 15 at 0.1005)."""
+
+    family_name = "steps"
+    validation_timestep_domain = (0.0, 20.0)
+    discrete_timesteps = True
+
+    def add_noise(self, latents, noise, timesteps):
+        s = (timesteps.double() * 0.0067).float().reshape(-1, *([1] * (latents.dim() - 1)))
+        return (1 - s) * latents + s * noise
+
+
+def test_a_discrete_clock_weighs_the_snapped_steps_band():
+    table = [0.1] * 10
+    stub = _Steps({"noise_sampler": "band_table", "band_table_objective": "fixed_target", "band_table": table,
+                   "validation_timestep_bands": 10})
+    stub.noise_sampler.set_policy(BandPolicy(1, tuple([0.5] + [0.4] + [0.1 / 8] * 8)))
+    stub._latch_noise_policy(0)
+    sampler = stub.noise_sampler
+    real = sampler.draw
+
+    def at(fraction):
+        def draw(n, device, *, progress, where):
+            fractions = torch.full((n,), fraction)
+            weight = sampler._weight(fractions, where)
+            honest = real(n, device, progress=progress, where=where)
+            return NoiseDraw(fractions, honest.density, weight, honest.sampler, honest.objective,
+                             honest.policy_version)
+        return draw
+
+    latents = torch.zeros(1, 4, 8, 8)
+    sampler.draw = at(0.0995)
+    timesteps, draw = stub.draw_training_timesteps(1, latents, latents)
+    assert int(timesteps[0]) == 15
+    sampler.draw = at(0.15)
+    _, band_one = stub.draw_training_timesteps(1, latents, latents)
+    sampler.draw = at(0.05)
+    _, band_zero = stub.draw_training_timesteps(1, latents, latents)
+    assert float(band_one.weight[0]) != pytest.approx(float(band_zero.weight[0]))
+    assert float(draw.weight[0]) == pytest.approx(float(band_one.weight[0]))
+
+
 # ── training_state.json ──────────────────────────────────────────────────────
 
 

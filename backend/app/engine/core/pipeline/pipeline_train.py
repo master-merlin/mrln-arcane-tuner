@@ -2,6 +2,7 @@
 Pipeline Train Mixin — the main training loop with gradient accumulation.
 """
 
+import dataclasses
 import os
 import random
 import time
@@ -33,12 +34,10 @@ _CLOCK_PROBE_TOLERANCE = 1e-6
 
 def _expand_draw(draw, batch_size: int):
     """One draw for a family that takes one timestep per batch, repeated for every item."""
-    from dataclasses import replace
-
     def grow(t):
         return None if t is None else t.expand(batch_size).contiguous()
 
-    return replace(draw, fractions=grow(draw.fractions), density=grow(draw.density), weight=grow(draw.weight))
+    return dataclasses.replace(draw, fractions=grow(draw.fractions), density=grow(draw.density), weight=grow(draw.weight))
 
 
 class StepTensors(NamedTuple):
@@ -408,7 +407,11 @@ class PipelineTrainMixin:
         draw = sampler.draw(1 if one else batch_size, device, progress=self.training_progress(), where=where)
         if one:
             draw = _expand_draw(draw, batch_size)
-        drawn = (clock.timesteps_for(draw.fractions), draw)
+        timesteps = clock.timesteps_for(draw.fractions)
+        if clock.discrete and draw.weight is not None:
+            # The step trains at its own measured fraction, and is weighed in that one's band.
+            draw = dataclasses.replace(draw, weight=sampler.weight_at(clock.fractions_of(timesteps), where))
+        drawn = (timesteps, draw)
         self._last_noise_draw = drawn
         return drawn
 

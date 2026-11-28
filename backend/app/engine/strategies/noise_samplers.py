@@ -86,6 +86,13 @@ class NoiseSampler:
     def _weight(self, fractions: torch.Tensor, where: NoiseRange) -> torch.Tensor | None:
         return None
 
+    def weight_at(self, fractions: torch.Tensor, where: NoiseRange) -> torch.Tensor | None:
+        """The loss weight of draws that land at ``fractions`` on ``where`` (None: unweighted).
+
+        A discrete clock moves a draw to its nearest whole step; the weight belongs to the
+        step's measured fraction, which can lie in another band than the draw."""
+        return self._weight(fractions, where)
+
     def draw(self, n: int, device: torch.device | str, *, progress: float,
              where: NoiseRange = NoiseRange()) -> NoiseDraw:
         """``n`` draws on ``where``, computed on the CPU (the generator's device) and sent to

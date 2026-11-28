@@ -15,6 +15,16 @@ wedged server or a firewall's black-hole presents. Both entry points are
 exercised — they share the one ``asyncio.wait_for`` in ``endpoint_readiness``
 and nothing else bounds them. Mutation that turns this red: drop the
 ``wait_for`` (the test's own 3 s deadline fails, instead of hanging 120 s).
+
+The silent tests measure a real wait; the positive control measures none. A
+live answer raced against a short bound is decided by the host's load —
+client construction alone can spend most of a short bound — so the positive
+control records the bound the probe asks for and disarms the timer, then
+judges the verdict the real listing produced. Mutations that turn it red:
+the timeout replaces the call (``raise TimeoutError``: the verdict; a canned
+list awaited under the bound: no ``/api/tags`` hit), the bound is dropped
+(no recorded bound), or the bound is a literal instead of ``PROBE_TIMEOUT_S``
+(the wrong recorded bound).
 """
 
 from __future__ import annotations
@@ -95,18 +105,46 @@ def test_caption_probe_of_a_silent_endpoint_is_unreachable_within_the_bound(
     assert elapsed < _TEST_BOUND_S + 1.5, f"probe took {elapsed:.2f}s"
 
 
+class _BoundSpy:
+    """Stands in for the ``asyncio`` name inside ``refine_guard``.
+
+    ``wait_for`` records the bound it was asked for and awaits the call with
+    no timer; every other attribute is the real module's.
+    """
+
+    def __init__(self) -> None:
+        self.bounds: list[float] = []
+
+    async def wait_for(self, aw, timeout):
+        self.bounds.append(timeout)
+        return await aw
+
+    def __getattr__(self, name):
+        return getattr(asyncio, name)
+
+
 def test_positive_control_an_answering_endpoint_is_judged_not_timed_out(
         monkeypatch, fake_ollama) -> None:
-    """The bound must not eat a live answer: same bound, real listing, verdict
-    on the model — proves the timeout wraps the call rather than replacing it."""
+    """The bound must wrap the listing, not replace it: the real client reaches
+    the real socket, its answer decides the verdict, and the probe asked for
+    ``PROBE_TIMEOUT_S`` — recorded, with the timer disarmed, so the host's load
+    never decides this test. Its only hang bound is the client's own timeout."""
     monkeypatch.setattr(refine_guard, "PROBE_TIMEOUT_S", _TEST_BOUND_S)
+    spy = _BoundSpy()
+    monkeypatch.setattr(refine_guard, "asyncio", spy)
     fake_ollama.models[:] = ["qwen2.5:7b-instruct"]
 
-    ready = _run(refine_guard.refine_readiness(
+    ready = asyncio.run(refine_guard.refine_readiness(
         OllamaClient(base_url=fake_ollama.url), "qwen2.5:7b-instruct"))
-    assert ready.available is True and ready.reason is None
+    assert ready.available is True
+    assert ready.reason is None
+    assert ready.installed == ["qwen2.5:7b-instruct"]
 
-    missing = _run(refine_guard.refine_readiness(
+    missing = asyncio.run(refine_guard.refine_readiness(
         OllamaClient(base_url=fake_ollama.url), "gemma3:12b"))
+    assert missing.available is True
     assert missing.reason == refine_guard.model_missing_reason(
         "gemma3:12b", fake_ollama.url)
+
+    assert spy.bounds == [_TEST_BOUND_S, _TEST_BOUND_S]
+    assert fake_ollama.hits == ["/api/tags", "/api/tags"]

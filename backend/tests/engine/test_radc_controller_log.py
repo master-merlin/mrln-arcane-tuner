@@ -56,8 +56,8 @@ def test_each_action_has_its_job_log_line():
     assert line_for_job_log(decision("hold", ["stale validation"])) == "RADC controller: hold (stale validation)"
     assert line_for_job_log(decision("apply")) == "RADC controller: applied table v3"
     assert line_for_job_log(decision("accept")) == "RADC controller: accepted table v3"
-    assert line_for_job_log(decision("revert", ["unproven"], version=4)) == \
-        "RADC controller: reverted to table v4 (unproven)"
+    assert line_for_job_log(decision("revert", ["unproven"], version=5)) == \
+        "RADC controller: reverted to table v5 (unproven)"
     assert ADVICE_LINE == \
         "RADC controller: advice: validation is getting worse while training improves; consider stopping"
     advised = line_for_job_log(decision("hold", ["cooldown"], advice="stop"))

@@ -418,3 +418,16 @@ def test_the_labels_name_the_sampler_and_its_objective():
     assert noise_sampler_labels({"noise_sampler": "band_table", "band_table_objective": "fixed_target"}) == {
         "ss_noise_sampler": "band_table", "ss_noise_sampler_objective": "fixed_target",
     }
+
+
+def test_sdxl_shows_the_noise_sampler_fields_and_still_hides_the_flow_fields():
+    from app.engine.core.archetypes import FLOW_TIMESTEP_FIELDS, build_field_visibility, resolve_capabilities
+
+    caps = resolve_capabilities(registry.get_definition("sdxl_base_1.0"))["capabilities"]
+    visibility = build_field_visibility(caps)
+    assert not set(NOISE_SAMPLER_KEYS) & set(FLOW_TIMESTEP_FIELDS)
+    for key in NOISE_SAMPLER_KEYS:
+        assert visibility.get(key, {"supported": True})["supported"] is True, key
+    assert FLOW_TIMESTEP_FIELDS
+    for key in FLOW_TIMESTEP_FIELDS:
+        assert visibility[key]["supported"] is False, key

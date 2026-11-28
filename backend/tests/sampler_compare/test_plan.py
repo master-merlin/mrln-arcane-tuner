@@ -8,7 +8,7 @@ import pytest
 from app.core.sampler_compare import plan
 from app.engine.core.pipeline.validation_pass import is_due
 from app.engine.models.base import BaseTrainingConfig
-from app.engine.strategies.timestep_keys import TIMESTEP_KEYS
+from app.engine.strategies.timestep_keys import NOISE_SAMPLER_KEYS, TIMESTEP_KEYS
 
 CONFIG = {
     "version": 1,
@@ -106,6 +106,30 @@ def test_a_cpu_the_host_lacks_is_refused(tmp_path):
 def test_an_arm_key_that_is_no_timestep_key_is_refused(tmp_path):
     with pytest.raises(plan.ConfigError, match="learning_rate"):
         _comparison(tmp_path, arms={"a": {"learning_rate": 1}, "b": {}})
+
+
+LAB_ARM = {"noise_sampler": "band_table", "band_table": [0.02] * 7 + [0.86], "band_table_floor": 0.01,
+           "band_table_objective": "fixed_target"}
+
+
+def test_an_arm_may_carry_noise_sampler_keys(tmp_path):
+    two_phase = {"noise_sampler": "two_phase", "two_phase_warm_fraction": 0.2, "two_phase_transition_fraction": 0.4,
+                 "two_phase_middle_width": 1.5, "two_phase_end_uniform": 0.5}
+    c = _comparison(tmp_path, arms={"table": LAB_ARM, "two_phase": two_phase, "own": {}})
+    assert c.arms == {"table": LAB_ARM, "two_phase": two_phase, "own": {}}
+    assert set(LAB_ARM) | set(two_phase) == set(NOISE_SAMPLER_KEYS)
+    assert plan.run_config(BASE, c, "table", 42)["band_table"] == [0.02] * 7 + [0.86]
+
+
+def test_the_reference_jobs_noise_sampler_never_leaks_into_an_arm(tmp_path):
+    base = {**BASE, "noise_sampler": "two_phase", "two_phase_warm_fraction": 0.5, "band_table": [0.125] * 8,
+            "band_table_objective": "fixed_target"}
+    c = _comparison(tmp_path, arms={"uniform": {"timestep_sampling": "uniform"}, "two_phase": {"noise_sampler": "two_phase"}})
+    uniform = plan.run_config(base, c, "uniform", 42)
+    assert not set(uniform) & set(NOISE_SAMPLER_KEYS)
+    two_phase = plan.run_config(base, c, "two_phase", 42)
+    assert {k: two_phase[k] for k in set(two_phase) & set(NOISE_SAMPLER_KEYS)} == {"noise_sampler": "two_phase"}
+    assert "timestep_sampling" not in two_phase
 
 
 def test_the_queue_runs_every_arm_per_seed_in_config_order(tmp_path):

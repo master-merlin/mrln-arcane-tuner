@@ -14,7 +14,7 @@ from app.core.sampler_compare import facts as facts_module
 from app.core.sampler_compare import isolation, plan, runner
 from app.core.sampler_compare.runner import port_taken
 from app.core.sampler_compare.telemetry import Card
-from app.engine.strategies.timestep_keys import TIMESTEP_SCHEMA_DEFAULTS
+from app.engine.strategies.timestep_keys import NOISE_SAMPLER_SCHEMA_DEFAULTS, TIMESTEP_SCHEMA_DEFAULTS
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -101,11 +101,14 @@ class FakeClock:
 
 
 def fake_facts(definition_id: str, arms: dict, env: dict) -> dict:
-    """The facts for a definition that declares nothing: the arm's keys over the schema defaults."""
+    """The facts for a definition that declares nothing: the arm's keys over the schema defaults
+    (a noise sampler's over its own)."""
     resolved = {}
     for arm, settings in arms.items():
         given = facts_module.canonical_sampler(settings)
-        effective = {**TIMESTEP_SCHEMA_DEFAULTS, **given}
+        on = given.get("noise_sampler", "off") != "off"
+        defaults = NOISE_SAMPLER_SCHEMA_DEFAULTS if on else TIMESTEP_SCHEMA_DEFAULTS
+        effective = {**defaults, **given}
         resolved[arm] = {"effective": effective,
                          "source": {key: "arm" if key in given else "schema" for key in effective}}
     return {"api_port": int(env["PORT"]), "arms": resolved, "hub_paths": []}

@@ -145,6 +145,8 @@ class PipelineLoadingMixin:
         interpolation on it: steps 3 and 3b of :meth:`load_model`, which need no weights."""
         self.scheduler = scheduler
         self.components["scheduler"] = self.scheduler
+        # A noise sampler's clocks are measured through this noise path: a new one re-measures.
+        self._noise_clocks = {}
 
         # Noise interpolation (configurable: linear, ddpm, cosine)
         interp_mode = self.config.get("noise_interpolation", "linear")

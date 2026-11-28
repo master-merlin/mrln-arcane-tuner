@@ -96,6 +96,18 @@ class ExpertRouter:
             such as ``radc``); a resumed job estimates from its restored step
             with no extra state. ``None`` (wan22, in every mode but ``radc``) =
             the estimate is made once at progress ``0.0``.
+        noise_density: Optional ``progress -> density`` (anything with
+            ``mass(lo, hi)`` over the noise fraction), for a run whose draws come
+            from an opt-in noise sampler (the shared pipeline supplies it with
+            ``noise_router_kwargs``). When given, ``P(high)`` is exact: the
+            density's mass above the boundary over its mass on the reachable
+            range of the last batch's clock (``[0, 1)`` before any batch, a
+            provisional value no weight uses); :meth:`estimate_p_high` draws
+            nothing, no estimate is cached (a policy may change it between two
+            steps at one progress), :meth:`range_for_batch` routes a batch on
+            its clock, and :attr:`decision_probability` reports the probability
+            each block's decision compared its uniform with. ``None`` = the
+            Monte-Carlo estimate above, its state and behaviour unchanged.
     """
 
     def __init__(
@@ -111,6 +123,7 @@ class ExpertRouter:
         timestep_draw: Callable[..., torch.Tensor] | None = None,
         reference_latent_shape: Sequence[int] | None = None,
         progress_provider: Callable[[], float] | None = None,
+        noise_density: Callable[[float], Any] | None = None,
     ) -> None:
         self.boundary_frac = float(boundary)
         self.scale = float(scale)
@@ -132,6 +145,13 @@ class ExpertRouter:
             tuple(int(d) for d in reference_latent_shape) if reference_latent_shape else None
         )
         self._progress_provider = progress_provider
+        self._noise_density = noise_density
+        # With noise_density: the probability each decided block compared its uniform with (none
+        # until a batch's clock is known; the constructor's is provisional), the clock of the
+        # batch that decided the step, and each clock's expert ranges.
+        self._block_p: dict[int, float] = {}
+        self._noise_clock: Any = None
+        self._noise_ranges: dict[Any, dict[str, tuple[float, float]]] = {}
         self.logger = structlog.get_logger(self.__class__.__name__)
 
         pinned = pinned_expert.lower() if pinned_expert else None
@@ -201,6 +221,9 @@ class ExpertRouter:
         """:meth:`estimate_p_high` at the current progress and ``shape`` (the reference when
         ``None``), cached: the estimate is a pure function of the two."""
         progress = 0.0 if self._progress_provider is None else float(self._progress_provider())
+        if self._noise_density is not None:
+            # Exact and cheap, and a policy may change it at one progress and shape: never cached.
+            return self.estimate_p_high(progress=progress, latent_shape=shape)
         key = (progress, shape)
         if key not in self._p_cache:
             if len(self._p_cache) >= 64:
@@ -217,6 +240,8 @@ class ExpertRouter:
         Pure with respect to the router state and the training RNG: the CPU generator
         is restored on exit and no CUDA generator is touched.
         """
+        if self._noise_density is not None:
+            return min(max(self._noise_p_high(float(progress)), 1e-6), 1.0 - 1e-6)
         shape = tuple(latent_shape) if latent_shape else self._reference_latent_shape
         # Only the SHAPE reaches the resolution-aware modes (token count); no data is read.
         latents = torch.empty(*shape) if shape else None
@@ -248,6 +273,64 @@ class ExpertRouter:
         # Guard against degenerate 0/1 (would make one expert never train).
         return min(max(p, 1e-6), 1.0 - 1e-6)
 
+    # ── Exact routing on a measured clock (an opt-in noise sampler) ───────
+
+    @property
+    def trained_experts(self) -> tuple[str, ...]:
+        """The experts this run trains: the pinned one, else both."""
+        return (self.pinned_expert,) if self.pinned_expert else (HIGH, LOW)
+
+    def expert_ranges(self, clock: Any) -> dict[str, tuple[float, float]]:
+        """Each expert's noise-fraction range on ``clock`` (its ``fraction_range``, split where
+        the boundary timestep measures), high from the boundary up; worked out once per clock."""
+        ranges = self._noise_ranges.get(clock)
+        if ranges is None:
+            lo, hi = clock.fraction_range
+            boundary = float(clock.fractions_of(torch.tensor([self.boundary_scaled]))[0])
+            boundary = min(max(boundary, lo), hi)
+            ranges = {HIGH: (boundary, hi), LOW: (lo, boundary)}
+            if len(self._noise_ranges) >= 64:
+                self._noise_ranges.clear()
+            self._noise_ranges[clock] = ranges
+        return ranges
+
+    def _noise_p_high(self, progress: float) -> float:
+        """The density's exact mass above the boundary over its mass on the reachable range of
+        the clock of the batch that decided the step (``[0, 1)``, the boundary as a fraction,
+        while none is known)."""
+        density = self._noise_density(progress)
+        if self._noise_clock is None:
+            lo, hi, boundary = 0.0, 1.0, self.boundary_frac
+        else:
+            ranges = self.expert_ranges(self._noise_clock)
+            (boundary, hi), lo = ranges[HIGH], ranges[LOW][0]
+        reachable = density.mass(lo, hi)
+        return density.mass(boundary, hi) / reachable if reachable > 0 else 0.0
+
+    def range_for_batch(
+        self, clock: Any, latent_shape: Sequence[int] | None
+    ) -> tuple[float, float, float, float, float]:
+        """Route this batch on its measured ``clock``: ``(lo, hi, probability, run_lo, run_hi)``,
+        the range the step's expert draws in, the chance its routing chose it, and the range the
+        whole run draws in. The step's first batch decides the expert (:meth:`expert_for_batch`)
+        on this clock; a pinned expert's range is the whole run's, chosen with probability 1."""
+        if self.pinned_expert is not None or self._step_expert is None:
+            # The batch that decides the step keeps its clock for the step: the probability its
+            # decision compared with, and the next boundary's prediction, are read off it. A later
+            # micro-batch still draws in its expert's range on its own clock.
+            self._noise_clock = clock
+        expert = self.expert_for_batch(latent_shape)
+        expert_lo, expert_hi = self.expert_ranges(clock)[expert]
+        if self.pinned_expert is not None:
+            return expert_lo, expert_hi, 1.0, expert_lo, expert_hi
+        p_high = self.decision_probability
+        if p_high is None:
+            progress = 0.0 if self._progress_provider is None else float(self._progress_provider())
+            p_high = self._noise_p_high(progress)
+        probability = p_high if expert == HIGH else 1.0 - p_high
+        lo, hi = clock.fraction_range
+        return expert_lo, expert_hi, probability, lo, hi
+
     # ── Step selection (quantized Bernoulli, deterministic) ───────────────
 
     def _decide_block(self, block_index: int) -> str:
@@ -269,6 +352,10 @@ class ExpertRouter:
             self._block_u[block_index] = u
         decision = HIGH if u < self.p_high else LOW
         self._block_decisions[block_index] = decision
+        if self._noise_density is not None and self._noise_clock is not None:
+            # After a batch was seen the probability is read off its measured clock; before,
+            # it is the provisional one, which no weight may use.
+            self._block_p[block_index] = self.p_high
         return decision
 
     def choose_expert(self, optimizer_step: int) -> str:
@@ -305,9 +392,12 @@ class ExpertRouter:
         u = self._block_u.get(self._current_block)
         if latent_shape is not None and u is not None:
             self._last_shape = (1, *(int(d) for d in tuple(latent_shape)[1:]))
-            self._active_expert = HIGH if u < self._p_high_at(self._last_shape) else LOW
+            p_high = self._p_high_at(self._last_shape)
+            self._active_expert = HIGH if u < p_high else LOW
             # The block's later boundaries predict what this batch decided, never the older guess.
             self._block_decisions[self._current_block] = self._active_expert
+            if self._noise_density is not None:
+                self._block_p[self._current_block] = p_high
         self._step_expert = self._active_expert
         return self._active_expert
 
@@ -315,6 +405,14 @@ class ExpertRouter:
     def active_expert(self) -> str:
         """The expert chosen for the current optimizer step."""
         return self._active_expert
+
+    @property
+    def decision_probability(self) -> float | None:
+        """The ``P(high)`` the current block's decision compared its uniform with, read off the
+        batch's measured clock; None without ``noise_density`` or before a batch decided it."""
+        if self._noise_density is None:
+            return None
+        return self._block_p.get(self._current_block)
 
     # ── Per-expert truncated timestep sampling (unbiased marginal) ────────
 
@@ -387,7 +485,7 @@ class ExpertRouter:
 
     def state_dict(self) -> dict[str, Any]:
         """Serialize router state for checkpoint resume (RNG + decisions)."""
-        return {
+        state = {
             "seed": self._seed,
             "p_high": self.p_high,
             "boundary_frac": self.boundary_frac,
@@ -399,6 +497,9 @@ class ExpertRouter:
             "block_u": dict(self._block_u),
             "last_shape": self._last_shape,
         }
+        if self._noise_density is not None:
+            state["block_p"] = dict(self._block_p)
+        return state
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
         """Restore router state saved by :meth:`state_dict`."""
@@ -419,6 +520,8 @@ class ExpertRouter:
         # The next step belongs to the last block decided (the one ``active_expert`` names).
         self._current_block = max(self._block_decisions, default=0)
         self._step_expert = None
+        if self._noise_density is not None:
+            self._block_p = {int(k): float(v) for k, v in state.get("block_p", {}).items()}
         rng_state = state.get("rng_state")
         if rng_state is not None:
             self._step_rng.set_state(rng_state)

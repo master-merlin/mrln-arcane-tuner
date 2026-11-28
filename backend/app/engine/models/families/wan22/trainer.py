@@ -56,6 +56,8 @@ class Wan22Trainer(
 
     # Two experts, each for its own part of the noise range.
     validation_timestep_domain = None
+    # The clock an opt-in noise sampler maps to (each expert draws in its own part of it).
+    noise_clock_domain = (0.0, 1000.0)
 
     # ── Setup ────────────────────────────────────────────────────────────
 
@@ -93,7 +95,7 @@ class Wan22Trainer(
         seed = _run_seed(self.config) or 0
         mode = getattr(self, "expert_mode", "both")
         pinned = None if mode == "both" else mode
-        progress_dependent = self.config.get("timestep_sampling") == "radc"
+        radc = self.config.get("timestep_sampling") == "radc"
         router = ExpertRouter(
             boundary=self.driver.boundary,
             switch_interval=switch_interval,
@@ -101,9 +103,10 @@ class Wan22Trainer(
             seed=seed,
             pinned_expert=pinned,
             reference_latent_shape=(
-                self._routing_reference_shape() if progress_dependent else None
+                self._routing_reference_shape() if radc else None
             ),
-            progress_provider=self._progress if progress_dependent else None,
+            # The shared pipeline's routing arguments for an opt-in noise sampler, if one is on.
+            **{"progress_provider": self._progress if radc else None, **self.noise_router_kwargs()},
         )
         self.expert_router = router
         self.driver.set_router(router)
@@ -114,9 +117,8 @@ class Wan22Trainer(
         return router
 
     def _progress(self) -> float:
-        """``global_step / max_train_steps`` exactly as ``pipeline_base`` computes it."""
-        max_steps = getattr(self, "max_train_steps", 1)
-        return getattr(self, "global_step", 0) / max(max_steps, 1)
+        """The run's progress (``training_progress``)."""
+        return self.training_progress()
 
     def _routing_reference_shape(self) -> tuple[int, int, int, int, int]:
         """``[1, C, F, H, W]`` of ONE reference latent for the router's p_high estimate."""

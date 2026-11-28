@@ -24,6 +24,18 @@ from app.engine.core.interfaces import BaseTrainer
 
 logger = structlog.get_logger(__name__)
 
+def applies_noise_weight(cls: type) -> bool:
+    """Whether ``cls``'s step loss applies a noise sampler's importance weight: the shared
+    ``_compute_step_loss`` does; a class that overrides it must say so itself, with
+    ``applies_noise_weight`` in its own body (or in a subclass's), and one that says nothing does
+    not (fails closed)."""
+    for klass in cls.__mro__:
+        if "applies_noise_weight" in klass.__dict__:
+            return bool(klass.__dict__["applies_noise_weight"])
+        if "_compute_step_loss" in klass.__dict__:
+            return klass is PipelineBaseMixin
+    return False
+
 
 class PipelineBaseMixin(BaseTrainer):
     """Abstract hooks + component wiring for the training pipeline."""
@@ -36,6 +48,14 @@ class PipelineBaseMixin(BaseTrainer):
     # The timesteps add_noise takes, for the validation pass's noise bands; None when
     # a family can't be measured that way. See core/pipeline/noise_bands.py.
     validation_timestep_domain: tuple[float, float] | None = (0.0, 1000.0)
+
+    # The opt-in noise samplers' clock (strategies/noise_clock.py): the timesteps add_noise takes,
+    # when they differ from ``validation_timestep_domain`` or that is None. ``discrete_timesteps``
+    # makes the clock return whole long steps; ``one_timestep_per_batch`` draws one timestep for a
+    # whole batch, for a family whose forward takes one.
+    noise_clock_domain: tuple[float, float] | None = None
+    discrete_timesteps: bool = False
+    one_timestep_per_batch: bool = False
 
     @staticmethod
     def _reraise_resolver_failure(exc: AttributeError, *, prop: str) -> NoReturn:
@@ -240,23 +260,25 @@ class PipelineBaseMixin(BaseTrainer):
             if driver_hook_accepts_kwarg(
                 type(self.driver), "sample_timesteps", "progress"
             ):
-                max_steps = getattr(self, "max_train_steps", 1)
-                kwargs["progress"] = getattr(self, "global_step", 0) / max(max_steps, 1)
+                kwargs["progress"] = self.training_progress()
             return fn(batch_size, self.device, self.config, **kwargs)
 
         from app.engine.strategies.timestep_sampling import TimestepSampler
 
         mode = self.config.get("timestep_sampling", "logit_normal")
-        max_steps = getattr(self, "max_train_steps", 1)
-        progress = getattr(self, "global_step", 0) / max(max_steps, 1)
         return TimestepSampler.sample_scaled(
             mode,
             batch_size,
             self.device,
             self.config,
             latents=latents,
-            progress=progress,
+            progress=self.training_progress(),
         )
+
+    def training_progress(self) -> float:
+        """``global_step / max_train_steps``: the run's progress, as every training draw reads it."""
+        max_steps = getattr(self, "max_train_steps", 1)
+        return getattr(self, "global_step", 0) / max(max_steps, 1)
 
     def add_noise(
         self,
@@ -338,6 +360,12 @@ class PipelineBaseMixin(BaseTrainer):
             Scalar loss tensor, already divided by ``grad_accum``.
         """
         loss_weight = self.compute_loss_weight(timesteps)
+        # A noise sampler's importance weight (band_table, fixed_target), per item.
+        draw = batch.get("noise_draw") if isinstance(batch, dict) else None
+        noise_weight = getattr(draw, "weight", None)
+        if noise_weight is not None:
+            noise_weight = noise_weight.to(device=pred.device, dtype=torch.float32)
+            loss_weight = noise_weight if loss_weight is None else loss_weight * noise_weight
         if loss_weight is not None:
             loss = F.mse_loss(pred.float(), target.float(), reduction="none")
             loss = loss.mean(dim=list(range(1, len(loss.shape)))) * loss_weight
@@ -493,8 +521,74 @@ class PipelineBaseMixin(BaseTrainer):
         self.ema_handler: EMAHandler | None = None
         self.text_cache: dict[str, torch.Tensor] = {}
         self._te_unloaded = False
-        self._setup_family()
+        self._setup_sampling_and_family()
         self._setup_distillation()
+
+    def _setup_sampling_and_family(self) -> None:
+        """The opt-in noise sampler, then the family (a dual-expert family builds its router in
+        ``_setup_family`` and reads the sampler): in this order for a job and for the noise
+        map's CPU shell alike."""
+        self._setup_noise_sampler()
+        self._setup_family()
+
+    # ── Opt-in noise sampler ─────────────────────────────────────────────
+
+    def noise_sampler_config_refusal(self) -> str | None:
+        """Why the config alone rules the configured noise sampler out for this family, or None.
+
+        ``setup()`` runs before the scheduler exists, so only the config decides here; a clock
+        that cannot be measured is refused at the first draw (``noise_clock_for``)."""
+        from app.engine.core.pipeline.noise_bands import family_label
+        from app.engine.strategies.timestep_keys import noise_sampler_name, noise_sampler_objective
+
+        if (
+            noise_sampler_name(self.config) == "band_table"
+            and noise_sampler_objective(self.config) == "fixed_target"
+            and not applies_noise_weight(type(self))
+        ):
+            return (
+                f"band_table_objective fixed_target: the {family_label(self)} family computes "
+                "its own step loss and does not apply the importance weight"
+            )
+        return None
+
+    def _setup_noise_sampler(self) -> None:
+        """Build the configured opt-in noise sampler (None when ``noise_sampler`` is off).
+
+        With a sampler on, every training draw is the sampler's, mapped to this family's clock;
+        the family's own ``sample_timesteps`` (``timestep_sampling``) is not called."""
+        from app.engine.components.checkpoints import _run_seed
+        from app.engine.core.pipeline.noise_bands import family_label
+        from app.engine.models.base import BaseTrainingConfig
+        from app.engine.strategies.noise_samplers import make_noise_sampler
+        from app.engine.strategies.timestep_keys import noise_sampler_name, noise_sampler_objective
+
+        self.noise_sampler = None
+        name = noise_sampler_name(self.config)
+        if name == "off":
+            return
+        refusal = self.noise_sampler_config_refusal()
+        if refusal is not None:
+            raise ValueError(f"noise_sampler {name} is unavailable: {refusal}")
+        bands = int(self.config.get("validation_timestep_bands")
+                    or BaseTrainingConfig.model_fields["validation_timestep_bands"].default)
+        try:
+            self.noise_sampler = make_noise_sampler(self.config, band_count=bands, seed=_run_seed(self.config))
+        except ValueError as exc:
+            raise ValueError(f"noise_sampler {name} is unavailable for the {family_label(self)} family: {exc}") from exc
+        message = (
+            f"Noise sampler {name} ({noise_sampler_objective(self.config)}) replaces timestep_sampling "
+            f"{self.config.get('timestep_sampling')!r}: every draw is the sampler's, on the family's measured clock"
+        )
+        self.logger.info(
+            "noise_sampler_replaces_timestep_sampling",
+            sampler=name,
+            objective=noise_sampler_objective(self.config),
+            timestep_sampling=self.config.get("timestep_sampling"),
+        )
+        log_writer = getattr(self, "_log_writer", None)
+        if log_writer:
+            log_writer.log(message)
 
     def _setup_distillation(self) -> None:
         """Resolve the job's distillation handling against the definition, and fetch and

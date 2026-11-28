@@ -22,6 +22,23 @@ from peft import LoraConfig, get_peft_model
 
 logger = structlog.get_logger(__name__)
 
+# The checkpoint component (and ``.pt`` file) name of the opt-in noise sampler's state.
+NOISE_SAMPLER_STATE = "noise_sampler_state"
+
+
+def noise_sampler_components(trainer: Any) -> dict[str, Any]:
+    """``trainer``'s opt-in noise sampler as a checkpoint component; nothing when it has none."""
+    sampler = getattr(trainer, "noise_sampler", None)
+    return {} if sampler is None else {NOISE_SAMPLER_STATE: sampler}
+
+
+def checkpoint_components(trainer: Any) -> dict[str, Any]:
+    """What every checkpoint saves: the family's trainable components (its
+    ``_build_trainable_components``), and the shared state beside them (the opt-in noise
+    sampler, written as ``noise_sampler_state.pt``; nothing when it is off), which no family
+    override can leave out."""
+    return {**trainer._build_trainable_components(), **noise_sampler_components(trainer)}
+
 
 def _merge_te_caches(
     base: dict[str, dict] | None, overlay: dict[str, dict] | None
@@ -907,6 +924,7 @@ class PipelineOptimizationMixin:
                     resumed_step=self.global_step,
                 )
 
+            self._resume_noise_sampler(resume_path)
             self._resume_expert_router(resume_path)
         except (FileNotFoundError, ValueError, OSError, RuntimeError) as e:
             self.logger.error("failed_to_resume_checkpoint", error=str(e))
@@ -1010,3 +1028,41 @@ class PipelineOptimizationMixin:
             for name, te in self._get_text_encoders().items():
                 comps[name] = te
         return comps
+
+    def _resume_noise_sampler(self, resume_path: str) -> None:
+        """Continue the noise sampler's stream and policies from ``resume_path``.
+
+        A missing or unreadable file, or one from other sampler settings, is a named warning,
+        and the sampler stays as built."""
+        sampler = getattr(self, "noise_sampler", None)
+        if sampler is None:
+            return
+        state_path = os.path.join(resume_path, f"{NOISE_SAMPLER_STATE}.pt")
+
+        def afresh(event: str, why: str, **fields: Any) -> None:
+            # The job log says it too, as setup's warnings do: the user reads that one.
+            self.logger.warning(event, path=state_path, **fields)
+            log_writer = getattr(self, "_log_writer", None)
+            if log_writer:
+                log_writer.log(f"Warning: the noise sampler's saved state {why} ({state_path}); "
+                               "the noise sampler starts afresh from its settings")
+
+        if not os.path.exists(state_path):
+            afresh("noise_sampler_state_missing_on_resume", "is missing")
+            return
+        try:
+            saved = torch.load(state_path, map_location="cpu", weights_only=True)
+        except Exception as e:  # noqa: BLE001 - a fresh state, said aloud
+            afresh("noise_sampler_state_unreadable_on_resume", "cannot be read", error=str(e))
+            return
+        try:
+            sampler.load_state_dict(saved)
+        except (KeyError, TypeError, ValueError, RuntimeError) as e:
+            afresh("noise_sampler_state_mismatch_on_resume", "is from other sampler settings", error=str(e))
+            return
+        self.logger.info(
+            "noise_sampler_state_restored",
+            path=state_path,
+            sampler=sampler.name,
+            policy_version=sampler.policy_version,
+        )

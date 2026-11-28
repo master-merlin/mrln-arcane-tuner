@@ -23,6 +23,7 @@ from app.engine.core.pipeline.validation_split import setting_bounds
 from app.engine.core.video_contract import apply_video_contract, resolve_video_profile
 from app.engine.models.base import BaseTrainingConfig
 from app.engine.models.registry import registry
+from app.engine.strategies.timestep_keys import NOISE_SAMPLER_KEYS, noise_sampler_name, noise_sampler_setting
 from app.engine.strategies.timestep_sampling import (
     TIMESTEP_PARAMETERS,
     TimestepSampler,
@@ -140,7 +141,7 @@ def sampling_shell(definition, config: dict, steps: int):
     trainer.derived_config = derived
     trainer.device = torch.device("cpu")
     trainer.max_train_steps = steps
-    trainer._setup_family()
+    trainer._setup_sampling_and_family()  # as the shared setup() does it
     try:
         scheduler, trainer.scheduler_error = _init_scheduler(trainer), None
     except Exception as exc:  # noqa: BLE001 -- kept, re-raised on every read of the scheduler
@@ -210,8 +211,17 @@ class SamplerSpec:
     config: dict
 
 
+# The opt-in noise samplers a sampler text may name, each with its numeric settings (the
+# ``band_table`` list has no form in it).
+_LAB_SAMPLERS: dict[str, tuple[str, ...]] = {
+    "two_phase": tuple(key for key in NOISE_SAMPLER_KEYS if key.startswith("two_phase_")),
+    "band_table": ("band_table_floor",),
+}
+
+
 def parse_sampler(text: str) -> SamplerSpec:
-    """``default`` (the definition's own draw) or ``<mode>[:key=value,...]``.
+    """``default`` (the definition's own draw), ``<mode>[:key=value,...]`` or an opt-in noise
+    sampler, ``two_phase[:key=value,...]`` or ``band_table[:key=value,...]``.
 
     ``mode`` is one of the sampler's modes and each key one of its run-config parameters, with a
     number for a value; anything else raises ``ValueError`` naming the bad part.
@@ -220,16 +230,22 @@ def parse_sampler(text: str) -> SamplerSpec:
     if label == "default":
         return SamplerSpec(label, {})
     mode, _, settings = label.partition(":")
-    if mode not in TimestepSampler.SUPPORTED_MODES:
-        raise ValueError(f"{mode!r} is no timestep mode (one of {', '.join(TimestepSampler.SUPPORTED_MODES)})")
-    config: dict[str, Any] = {"timestep_sampling": mode}
+    if mode in _LAB_SAMPLERS:
+        config: dict[str, Any] = {"noise_sampler": mode}
+        allowed = _LAB_SAMPLERS[mode]
+    elif mode in TimestepSampler.SUPPORTED_MODES:
+        config = {"timestep_sampling": mode}
+        allowed = _NUMBER_SETTINGS
+    else:
+        modes = (*TimestepSampler.SUPPORTED_MODES, *_LAB_SAMPLERS)
+        raise ValueError(f"{mode!r} is no timestep mode (one of {', '.join(modes)})")
     for item in filter(None, (part.strip() for part in settings.split(","))):
         key, sep, value = item.partition("=")
         key = key.strip()
         if not sep:
             raise ValueError(f"{item!r} is no key=value setting")
-        if key not in _NUMBER_SETTINGS:
-            raise ValueError(f"{key!r} is no numeric timestep setting (one of {', '.join(_NUMBER_SETTINGS)})")
+        if key not in allowed:
+            raise ValueError(f"{key!r} is no numeric {mode} setting (one of {', '.join(allowed)})")
         try:
             config[key] = float(value)
         except ValueError:
@@ -246,6 +262,8 @@ def _draw_run(trainer, opts: MapOptions, latents: torch.Tensor) -> torch.Tensor:
 
     The loop calls the driver's ``on_optimizer_step`` with -1 before step 0 and with ``s`` after
     step ``s``, so step ``s`` follows the call with ``s - 1``. Draws keep the trainer's dtype.
+    Each draw goes through the training seam, so an opt-in noise sampler draws as it trains, and
+    its policy latches after each step as the loop latches it.
     """
     hook = getattr(trainer.driver, "on_optimizer_step", None)
     draws = []
@@ -253,7 +271,9 @@ def _draw_run(trainer, opts: MapOptions, latents: torch.Tensor) -> torch.Tensor:
         trainer.global_step = step
         if hook is not None:
             hook(step - 1)
-        draws.append(trainer.sample_timesteps(opts.draws_per_step, latents).reshape(-1))
+        timesteps, _ = trainer.draw_training_timesteps(opts.draws_per_step, latents, latents)
+        draws.append(timesteps.reshape(-1))
+        trainer._latch_noise_policy(step)
     return torch.cat(draws)
 
 
@@ -369,15 +389,21 @@ def _map(definition, sampler: SamplerSpec, resolution: int, opts: MapOptions, ca
         try:
             trainer = _seeded_shell(definition, sampler, opts)
             own_draw = not caps.get("supports_flow_timestep_sampling", True)
-            row.update(sampler_config=({"timestep_sampling": OWN_DRAW} if own_draw
-                                       else _sampler_config(trainer.config, definition)),
+            if noise_sampler_name(trainer.config) != "off":
+                # An opt-in noise sampler replaces the family's draw on every family.
+                sampler_config = {key: noise_sampler_setting(trainer.config, key) for key in NOISE_SAMPLER_KEYS}
+            elif own_draw:
+                sampler_config = {"timestep_sampling": OWN_DRAW}
+            else:
+                sampler_config = _sampler_config(trainer.config, definition)
+            row.update(sampler_config=sampler_config,
                        derived_config=dict(trainer.derived_config), scheduler_error=trainer.scheduler_error, scheduler_fallback=trainer.scheduler_fallback)
-            if sampler.config and own_draw:
+            if "timestep_sampling" in sampler.config and own_draw:
                 raise _NotMapped(NO_FLOW_SAMPLING)
             downscale = _downscale(definition, opts, caps)
             if downscale is None:
                 draws = _grid_free_draws(trainer, definition, sampler, opts, caps,
-                                         row["sampler_config"]["timestep_sampling"])
+                                         row["sampler_config"].get("timestep_sampling"))
             else:
                 cells = _cells(resolution, *downscale)
                 latents = latents_for(definition, cells, opts.latent_frames, opts.draws_per_step, caps)
@@ -512,7 +538,7 @@ def format_report(report: dict) -> str:
             continue
         grid = row["latent_grid"]
         where = f"grid {grid[0]}x{grid[1]} ({row['latent_grid_source']})" if grid else "grid-free"
-        mode = row["sampler_config"].get("timestep_sampling")
+        mode = row["sampler_config"].get("noise_sampler") or row["sampler_config"].get("timestep_sampling")
         lines.append(f"  {name}  [{mode}, {where}]")
         if row["scheduler_error"]:
             lines.append(f"    (scheduler not built: {row['scheduler_error']})")

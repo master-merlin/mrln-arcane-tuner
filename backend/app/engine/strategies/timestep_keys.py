@@ -5,6 +5,7 @@ names the sampler reads. ``timestep_sampling`` re-exports every name here.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 # The run-config keys that parameterize a timestep mode. A definition may state a family default for
@@ -53,3 +54,57 @@ TIMESTEP_SCHEMA_DEFAULTS: dict[str, Any] = {
 TIMESTEP_KEYS: frozenset[str] = frozenset({
     "timestep_sampling", *TIMESTEP_PARAMETERS, *(name for names in PARAMETER_ALIASES.values() for name in names),
 })
+
+# The opt-in noise samplers (``strategies.noise_samplers``): when ``noise_sampler`` is not
+# ``off``, the shared pipeline draws a noise fraction from one of them instead of the family's own
+# ``timestep_sampling`` draw. Schema defaults, pinned equal to ``BaseTrainingConfig``'s by a test.
+NOISE_SAMPLER_SCHEMA_DEFAULTS: dict[str, Any] = {
+    "noise_sampler": "off",
+    "two_phase_warm_fraction": 0.3,
+    "two_phase_transition_fraction": 0.3,
+    "two_phase_middle_width": 1.0,
+    "two_phase_end_uniform": 1.0,
+    "band_table": None,
+    "band_table_floor": 0.01,
+    "band_table_objective": "reweighted",
+}
+
+# Every run-config key of the opt-in noise samplers.
+NOISE_SAMPLER_KEYS: tuple[str, ...] = tuple(NOISE_SAMPLER_SCHEMA_DEFAULTS)
+
+
+def noise_sampler_setting(config: Mapping[str, Any], key: str) -> Any:
+    """A noise sampler key's value: the config's, else its schema default (no family has one)."""
+    value = config.get(key)
+    return NOISE_SAMPLER_SCHEMA_DEFAULTS[key] if value is None or value == "" else value
+
+
+def noise_sampler_name(config: Mapping[str, Any]) -> str:
+    """The configured noise sampler; ``off`` when the config names none."""
+    return noise_sampler_setting(config, "noise_sampler")
+
+
+def noise_sampler_objective(config: Mapping[str, Any]) -> str:
+    """What the sampler's draws optimize: ``fixed_target`` keeps the configured table's objective;
+    ``reweighted`` (two-phase always) lets the draw change it."""
+    if noise_sampler_name(config) == "band_table":
+        return noise_sampler_setting(config, "band_table_objective")
+    return "reweighted"
+
+
+def noise_sampler_labels(config: dict[str, Any]) -> dict[str, str]:
+    """The labels a LoRA header and the step log carry: none when the sampler is off."""
+    if noise_sampler_name(config) == "off":
+        return {}
+    return {
+        "ss_noise_sampler": noise_sampler_name(config),
+        "ss_noise_sampler_objective": noise_sampler_objective(config),
+    }
+
+
+def without_off_noise_sampler(config: dict[str, Any]) -> dict[str, Any]:
+    """The config a checkpoint records: with the sampler off, a copy without any of its keys, so an
+    off run writes what a run that never had them writes; with it on, the config itself."""
+    if noise_sampler_name(config) != "off":
+        return config
+    return {key: value for key, value in config.items() if key not in NOISE_SAMPLER_KEYS}

@@ -2,6 +2,7 @@
 Pipeline Train Mixin — the main training loop with gradient accumulation.
 """
 
+import dataclasses
 import os
 import random
 import time
@@ -12,6 +13,7 @@ import structlog
 import torch
 
 from app.engine.core.pipeline.hessian_estimate import estimate_hessian_diagonal
+from app.engine.core.pipeline.pipeline_optimization import checkpoint_components
 from app.engine.factories.optimizer import OptimizerFactory
 
 logger = structlog.get_logger(__name__)
@@ -22,6 +24,20 @@ def _sliding_window_frames(target_frames: int, temporal_downscale: int) -> int:
     from app.engine.components.latents import LatentManager
 
     return LatentManager.latent_frames(int(target_frames), int(temporal_downscale))
+
+
+# A new latent shape reuses a kept clock when these many probe timesteps, spread over its domain,
+# measure within the tolerance of it (float32 measurements of the same add_noise agree exactly).
+_CLOCK_PROBES = 33
+_CLOCK_PROBE_TOLERANCE = 1e-6
+
+
+def _expand_draw(draw, batch_size: int):
+    """One draw for a family that takes one timestep per batch, repeated for every item."""
+    def grow(t):
+        return None if t is None else t.expand(batch_size).contiguous()
+
+    return dataclasses.replace(draw, fractions=grow(draw.fractions), density=grow(draw.density), weight=grow(draw.weight))
 
 
 class StepTensors(NamedTuple):
@@ -35,6 +51,8 @@ class StepTensors(NamedTuple):
     noisy_input: torch.Tensor
     pred: Any
     target: Any
+    # The opt-in noise sampler's draw behind ``timesteps`` (None when the sampler is off).
+    draw: Any = None
 
 
 class _RegionTimer:
@@ -241,8 +259,10 @@ class PipelineTrainMixin:
         prepared_latents = self.prepare_latents_for_training(latents)
         prepared_noise = self.prepare_noise_for_training(noise)
 
-        # Timesteps (family hook)
-        timesteps = self.sample_timesteps(prepared_latents.shape[0], latents)
+        # Timesteps: the family hook, or the opt-in noise sampler on the family's measured clock.
+        timesteps, draw = self.draw_training_timesteps(prepared_latents.shape[0], latents, prepared_latents)
+        if draw is not None:
+            batch["noise_draw"] = draw
 
         # Track sigma distribution (non-fatal diagnostic).
         try:
@@ -272,8 +292,152 @@ class PipelineTrainMixin:
         loss = self._compute_step_loss(pred, target, timesteps, batch, grad_accum)
         return StepTensors(
             loss, timesteps, noise, prepared_latents, prepared_noise,
-            noisy_input, pred, target,
+            noisy_input, pred, target, draw,
         )
+
+    # ── Opt-in noise sampler: the shared draw seam ───────────────────────
+
+    def noise_clock_for(self, prepared_latents: torch.Tensor | None):
+        """This family's clock for latents shaped like ``prepared_latents``.
+
+        Measured after the noise path is built, and kept until ``_init_noise_path`` builds
+        another. A new item shape first measures a few probe timesteps: when they measure as a
+        clock already kept does (the shape does not change the fraction, as for most families'
+        aspect buckets), that clock serves it; else the full clock is measured. A clock that can't
+        be measured, or one on whose reachable range the sampler has no mass, is refused here,
+        naming the family and shape."""
+        from app.engine.core.pipeline.noise_bands import family_label, measure_fractions
+        from app.engine.strategies.noise_clock import NoiseClock
+
+        clocks = self.__dict__.setdefault("_noise_clocks", {})
+        key = None if prepared_latents is None else tuple(prepared_latents.shape[1:])
+        clock = clocks.get(key)
+        if clock is not None:
+            return clock
+        shape = "none" if prepared_latents is None else list(prepared_latents.shape)
+        sampler = self.noise_sampler
+        known = {id(c): c for c in clocks.values()}
+        clock = None
+        if known:
+            first = next(iter(known.values()))
+            low, high = first.domain
+            probes = torch.linspace(low, high, _CLOCK_PROBES, dtype=torch.float32)
+            if first.discrete:
+                probes = probes.round().to(torch.long)
+            measured = measure_fractions(self, probes, prepared_latents)
+            clock = next((c for c in known.values()
+                          if float((c.fractions_of(probes).double() - measured).abs().max()) <= _CLOCK_PROBE_TOLERANCE),
+                         None)
+        if clock is None:
+            try:
+                clock = NoiseClock.measure(self, prepared_latents)
+            except ValueError as exc:
+                raise ValueError(
+                    f"noise_sampler {sampler.name} cannot train the {family_label(self)} family at latent "
+                    f"shape {shape}: {exc}"
+                ) from exc
+        density = sampler.density(self.training_progress())
+        self._require_mass(density, *clock.fraction_range, f"the reachable noise range at latent shape {shape}")
+        clocks[key] = clock
+        return clock
+
+    def _require_mass(self, density, lo: float, hi: float, what: str) -> None:
+        """Refuse a range on which the sampler's ``density`` has (next to) no mass."""
+        from app.engine.core.pipeline.noise_bands import family_label
+        from app.engine.strategies.noise_density import MIN_RANGE_MASS
+
+        mass = density.mass(lo, hi)
+        if mass < MIN_RANGE_MASS:
+            raise ValueError(
+                f"noise_sampler {self.noise_sampler.name} has no mass in {what} [{lo:.4f}, {hi:.4f}) "
+                f"of the {family_label(self)} family (mass {mass:.3g})"
+            )
+
+    def noise_range_for_batch(self, latents: torch.Tensor | None, clock):
+        """Where this batch draws: the clock's reachable range, chosen with probability 1.
+
+        A dual-expert family (one with an ``expert_router``) has its router route the batch on
+        the clock (``ExpertRouter.range_for_batch``): it draws in its expert's range, exactly,
+        chosen with the router's decision probability; a trained expert's range without mass is
+        refused first."""
+        from app.engine.core.pipeline.noise_bands import family_label
+        from app.engine.strategies.noise_samplers import NoiseRange
+
+        router = getattr(self, "expert_router", None)
+        if router is None:
+            return NoiseRange(*clock.fraction_range)
+        if clock.discrete:
+            # The boundary step's rounding cell lies on both sides of the boundary: either expert
+            # would train it, and no routing chance is that step's.
+            raise ValueError(
+                f"noise_sampler {self.noise_sampler.name} cannot route the {family_label(self)} family's "
+                "two experts on a clock of whole steps"
+            )
+        density = self.noise_sampler.density(self.training_progress())
+        ranges = router.expert_ranges(clock)
+        for expert in router.trained_experts:
+            self._require_mass(density, *ranges[expert], f"the {expert} expert's noise range")
+        where = NoiseRange(*router.range_for_batch(clock, None if latents is None else latents.shape))
+        self.driver.route_for_batch(latents)  # the expert the router just decided
+        return where
+
+    def noise_router_kwargs(self) -> dict[str, Any]:
+        """What a dual-expert router takes with an opt-in noise sampler on: the sampler's density
+        by progress (for its exact ``P(high)``) and the run's progress; nothing when it is off."""
+        sampler = getattr(self, "noise_sampler", None)
+        if sampler is None:
+            return {}
+        return {"noise_density": sampler.density, "progress_provider": self.training_progress}
+
+    def draw_training_timesteps(
+        self,
+        batch_size: int,
+        latents: torch.Tensor | None,
+        prepared_latents: torch.Tensor | None = None,
+    ):
+        """``(timesteps, draw)`` for one micro-batch: with the noise sampler off, the family's own
+        ``sample_timesteps(batch_size, latents)`` and None, and nothing else; on, the sampler's
+        noise fractions mapped to the family's measured clock, and the draw behind them.
+
+        While a Hessian estimate replays the window's last micro-batch, every pass gets that
+        micro-batch's own draw again: the sampler's stream and the router stay untouched."""
+        sampler = getattr(self, "noise_sampler", None)
+        if sampler is None:
+            return self.sample_timesteps(batch_size, latents), None
+        replay = self.__dict__.get("_noise_replay")
+        if replay is not None:
+            return replay
+        like = prepared_latents if prepared_latents is not None else latents
+        clock = self.noise_clock_for(like)
+        where = self.noise_range_for_batch(latents, clock)
+        one = bool(getattr(self, "one_timestep_per_batch", False))
+        device = getattr(self, "device", None) or torch.device("cpu")
+        draw = sampler.draw(1 if one else batch_size, device, progress=self.training_progress(), where=where)
+        if one:
+            draw = _expand_draw(draw, batch_size)
+        timesteps = clock.timesteps_for(draw.fractions)
+        if clock.discrete and draw.weight is not None:
+            # A whole step is drawn with the mass of its whole rounding cell, and weighed by it.
+            draw = dataclasses.replace(draw, weight=sampler.weight_on_cells(*clock.cells_of(timesteps), where))
+        drawn = (timesteps, draw)
+        self._last_noise_draw = drawn
+        return drawn
+
+    def noise_sampler_step_log(self) -> dict[str, Any]:
+        """The step log's sampler labels, as Python values: none when the sampler is off."""
+        sampler = getattr(self, "noise_sampler", None)
+        if sampler is None:
+            return {}
+        out: dict[str, Any] = {"noise_sampler": sampler.name, "noise_sampler_objective": sampler.objective}
+        if sampler.policy_version is not None:
+            out["noise_policy_version"] = int(sampler.policy_version)
+        return out
+
+    def _latch_noise_policy(self, step: int) -> None:
+        """After optimizer step ``step``: a policy set during it becomes the next step's."""
+        sampler = getattr(self, "noise_sampler", None)
+        if sampler is not None:
+            sampler.begin_optimizer_step(step + 1)
 
     def _contrastive_guidance_target(
         self,
@@ -373,9 +537,12 @@ class PipelineTrainMixin:
             found = torch.autograd.grad(loss, reached, allow_unused=True)
             return [None if g is None else g * factor for g in found]
 
-        # These passes aren't training steps: the histogram counts only those.
+        # These passes aren't training steps: the histogram counts only those. Each pass sees
+        # the micro-batch's own noise draw again, so +eps and -eps differ only by eps.
         tracker = getattr(self, "_sigma_tracker", None)
         self._sigma_tracker = None
+        if getattr(self, "noise_sampler", None) is not None:
+            self._noise_replay = self.__dict__.get("_last_noise_draw")
         try:
             with self._prof_region("hessian_estimate"):
                 estimate = estimate_hessian_diagonal(
@@ -386,6 +553,7 @@ class PipelineTrainMixin:
                 )
         finally:
             self._sigma_tracker = tracker
+            self._noise_replay = None
 
         if estimate is None:
             self.logger.warning("sophiah_hessian_estimate_skipped", step=step)
@@ -728,7 +896,7 @@ class PipelineTrainMixin:
                 _ctl = getattr(self, "adaptive_controller", None)
                 self.checkpoint_manager.save_checkpoint(
                     step=completed,
-                    components=self._build_trainable_components(),
+                    components=checkpoint_components(self),
                     optimizer=self.optimizer,
                     scheduler=self.lr_scheduler,
                     scaler=self.scaler,
@@ -877,6 +1045,7 @@ class PipelineTrainMixin:
                         noisy_input,
                         pred,
                         target,
+                        _noise_draw,
                     ) = self.forward_loss_step(latents, text_emb, batch, grad_accum)
 
                 # 4. Backward
@@ -988,6 +1157,12 @@ class PipelineTrainMixin:
             if self.ema_handler:
                 self.ema_handler.step()
 
+            # 6a-0. A noise policy set during this step becomes the next step's, before the
+            # driver's hook routes the next step (a dual-expert router reads the policy). The
+            # step log names the policy this step drew under, read before the latch.
+            noise_step_log = self.noise_sampler_step_log()
+            self._latch_noise_policy(step)
+
             # 6a. Driver per-step hook (default no-op). Multi-model families
             # (WAN 2.2 dual-expert MoE) advance their router here → set the
             # active expert for the NEXT step (and swap it onto the GPU). Wrapped
@@ -1046,6 +1221,9 @@ class PipelineTrainMixin:
 
             # Epoch progress
             extra["epoch"] = round((step + 1) / self._steps_per_epoch, 2)
+
+            # The opt-in noise sampler, its objective and the policy this step drew under.
+            extra.update(noise_step_log)
 
             # Adaptive layer targeting narrowing curve (spec §6). Rides the
             # SAME payload as loss/lr so the UI can chart the staircase against
@@ -1141,6 +1319,7 @@ class PipelineTrainMixin:
                 target,
                 text_emb,
                 batch,
+                _noise_draw,
             )
 
             # 7a. Held-out validation (no-op unless enabled): after the step's
@@ -1291,7 +1470,7 @@ class PipelineTrainMixin:
         self._emit_status("Saving Final Checkpoint")
         self.checkpoint_manager.save_checkpoint(
             step=max_steps,
-            components=self._build_trainable_components(),
+            components=checkpoint_components(self),
             optimizer=self.optimizer,
             scheduler=self.lr_scheduler,
             scaler=self.scaler,
@@ -1354,7 +1533,7 @@ class PipelineTrainMixin:
         controller = getattr(self, "adaptive_controller", None)
         return self.checkpoint_manager.save_checkpoint(
             step=step,
-            components=self._build_trainable_components(),
+            components=checkpoint_components(self),
             optimizer=self.optimizer,
             scheduler=self.lr_scheduler,
             scaler=self.scaler,

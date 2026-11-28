@@ -107,6 +107,8 @@ class BerniniRTrainer(
 
     # Two experts, each for its own part of the noise range.
     validation_timestep_domain = None
+    # The clock an opt-in noise sampler maps to (each expert draws in its own part of it).
+    noise_clock_domain = (0.0, 1000.0)
 
     # ── Timestep-sampling constants (upstream ``bernini/training/data.py``) ──
     # The family's mode (``mode``) and SD3 mode weighting scale (1.29: recon §4 leaves
@@ -184,7 +186,8 @@ class BerniniRTrainer(
                 n, torch.device("cpu"), latents=latents, progress=progress
             ),
             reference_latent_shape=self._routing_reference_shape(),
-            progress_provider=self._progress if progress_dependent else None,
+            # The shared pipeline's routing arguments for an opt-in noise sampler, if one is on.
+            **{"progress_provider": self._progress if progress_dependent else None, **self.noise_router_kwargs()},
         )
         self.expert_router = router
         self.driver.set_router(router)
@@ -283,9 +286,8 @@ class BerniniRTrainer(
         return str(timestep_setting(self.config, "timestep_sampling", getattr(self, "definition", None)))
 
     def _progress(self) -> float:
-        """``global_step / max_train_steps`` exactly as ``pipeline_base`` computes it."""
-        max_steps = getattr(self, "max_train_steps", 1)
-        return getattr(self, "global_step", 0) / max(max_steps, 1)
+        """The run's progress (``training_progress``)."""
+        return self.training_progress()
 
     def _factory_config(self) -> dict:
         """The trainer's config carrying this DiT's patchified-token factor (2x2 patches)."""

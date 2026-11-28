@@ -151,6 +151,8 @@ class HiDreamO1Trainer(GenericTrainingPipeline):
 
     # Its forward pass adds the noise itself, and add_noise never runs.
     validation_timestep_domain = None
+    # The sigma range the recipe draws in ([T_EPS, MAX_SIGMA]); noise_fraction is the identity.
+    noise_clock_domain = (0.001, 0.9999)
 
     # ── Setup ────────────────────────────────────────────────────────────
 
@@ -166,9 +168,8 @@ class HiDreamO1Trainer(GenericTrainingPipeline):
     # ── Sigma: the shared factory, pixel-space bounds ────────────────────
 
     def _progress(self) -> float:
-        """``global_step / max_train_steps`` exactly as ``pipeline_base`` computes it."""
-        max_steps = getattr(self, "max_train_steps", 1)
-        return getattr(self, "global_step", 0) / max(max_steps, 1)
+        """The run's progress (``training_progress``)."""
+        return self.training_progress()
 
     def _effective_timestep_config(self) -> tuple[str, str, float, dict[str, Any]]:
         """``(configured, effective, res_influence, factory_config)``; warns once per job.
@@ -362,6 +363,9 @@ class HiDreamO1Trainer(GenericTrainingPipeline):
     async def _pre_cache_latents(self) -> None:
         """No-op: pixel-space families have no latents to pre-cache (Fix: Concern 1)."""
 
+    # Its own loss, which applies no importance weight (band_table fixed_target is refused).
+    applies_noise_weight = False
+
     def _compute_step_loss(
         self,
         pred: torch.Tensor,
@@ -479,9 +483,9 @@ class HiDreamO1Trainer(GenericTrainingPipeline):
             p2=PATCH_SIZE,
         )
 
-        # Sigma: the shared step's own draw (``sample_timesteps``, which it also records in the
-        # sigma statistics), or one draw here when called without it.
-        sigma = timesteps if timesteps is not None else self.sample_timesteps(patches.shape[0])
+        # Sigma: the shared step's own draw (which it also records in the sigma statistics), or
+        # one draw through the same seam here when called without it.
+        sigma = timesteps if timesteps is not None else self.draw_training_timesteps(patches.shape[0], None)[0]
         sigma_typed = sigma.to(device=patches.device, dtype=patches.dtype)
         sigma_view = sigma_typed.view(-1, 1, 1)
 
@@ -631,7 +635,7 @@ class HiDreamO1Trainer(GenericTrainingPipeline):
 
         # Sigma + noise injection
         if sigma is None:
-            sigma = self.sample_timesteps(patches.shape[0])
+            sigma = self.draw_training_timesteps(patches.shape[0], None)[0]
         sigma = sigma.to(device=patches.device, dtype=dtype)
         sigma_view = sigma.view(-1, 1, 1)
         noise = torch.randn_like(patches)

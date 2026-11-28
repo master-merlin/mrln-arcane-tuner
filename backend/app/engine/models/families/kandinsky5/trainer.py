@@ -97,6 +97,9 @@ class Kandinsky5Trainer(GenericTrainingPipeline):
 
     # ── I2V frame-0 loss exclusion ────────────────────────────────────────
 
+    # The override hands its loss to the shared one, which applies a draw's importance weight.
+    applies_noise_weight = True
+
     def _compute_step_loss(
         self,
         pred: torch.Tensor,

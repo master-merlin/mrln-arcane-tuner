@@ -29,9 +29,11 @@ logger = structlog.get_logger(__name__)
 class SDXLTrainer(GenericTrainingPipeline):
     """SDXL (1.0 / Turbo) LoRA trainer."""
 
-    # add_noise scales the latents and the noise separately, so no one number is its
-    # noise fraction.
-    validation_timestep_domain = None
+    # The DDPM clock: whole steps 0-999. add_noise scales the latents by sqrt(alpha_bar) and
+    # the noise by sqrt(1 - alpha_bar); the noise fraction is the latter, which reaches 0.029
+    # at step 0, so validation bands below that are refused by their centre.
+    validation_timestep_domain = (0.0, 999.0)
+    discrete_timesteps = True
 
     # ── Setup ────────────────────────────────────────────────────────────
 

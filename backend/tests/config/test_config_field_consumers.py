@@ -240,6 +240,16 @@ UNIVERSAL_FIELDS = frozenset(
         "validation_every_n_steps",
         "validation_timestep_bands",
         "validation_noise_draws",
+        # the opt-in noise samplers map to every family's measured clock (a family whose clock
+        # cannot be measured refuses them at its first draw, by name)
+        "noise_sampler",
+        "two_phase_warm_fraction",
+        "two_phase_transition_fraction",
+        "two_phase_middle_width",
+        "two_phase_end_uniform",
+        "band_table",
+        "band_table_floor",
+        "band_table_objective",
     }
 )
 

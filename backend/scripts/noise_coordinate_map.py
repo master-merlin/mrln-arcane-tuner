@@ -10,8 +10,10 @@ band per phase of a training: FLUX.3's fixed shift puts most uniform draws in th
 MOSS's uniform draws spread evenly, and the RADC lines land on the same bands in both.
 
 Each ``--model`` is a definition id or a family id (default: every registered definition). Each
-``--sampler`` is ``default`` (the model's own draw) or ``<mode>[:key=value,...]`` with the run
-config's timestep keys. A sampler whose draw depends on resolution needs the model's latent grid:
+``--sampler`` is ``default`` (the model's own draw), ``<mode>[:key=value,...]`` with the run
+config's timestep keys, or an opt-in noise sampler, ``two_phase[:two_phase_warm_fraction=0.3,...]``
+or ``band_table[:band_table_floor=0.01]`` (uniform table), which every model takes on its own
+measured clock. A sampler whose draw depends on resolution needs the model's latent grid:
 from its declared VAE downscale, else from ``--latent-downscale``. CPU only, no weights, no GPU;
 writes only the ``--json`` file.
 
@@ -42,7 +44,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--model", action="append", default=None, metavar="ID",
                         help="a definition id or a family id (repeat; default every definition)")
     parser.add_argument("--sampler", action="append", default=None, metavar="SPEC",
-                        help="'default' or <mode>[:key=value,...] (repeat; default 'default')")
+                        help="'default', <mode>[:key=value,...], two_phase[:key=value,...] or "
+                             "band_table[:key=value,...] (repeat; default 'default')")
     parser.add_argument("--resolution", type=int, action="append", default=None,
                         help="training resolution in pixels (repeat; default 1024)")
     parser.add_argument("--steps", type=int, default=defaults.steps, help="steps of the simulated training")

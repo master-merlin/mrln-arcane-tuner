@@ -1896,6 +1896,9 @@ export class TrainingDynamicConfigComponent {
       'resume_from_checkpoint', 'use_cached_latents', 'use_cached_embeddings',
       'resolutions', 'bucketing_mode',
       'timestep_sampling', 'fixed_sigmas', 'logit_normal_mu', 'logit_normal_sigma',
+      'noise_sampler', 'two_phase_warm_fraction', 'two_phase_transition_fraction',
+      'two_phase_middle_width', 'two_phase_end_uniform',
+      'band_table', 'band_table_floor', 'band_table_objective',
       'distillation_handling', 'distillation_guidance_scale', 'distillation_guidance_schedule',
     ];
     if (groupMap['STRATEGY']) {

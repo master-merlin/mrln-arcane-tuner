@@ -255,6 +255,73 @@ def test_a_definition_that_draws_its_own_timesteps_is_refused_naming_why():
         facts.facts_here("sdxl_base_1.0", {"a": {"timestep_sampling": "radc"}})
 
 
+TABLE = [0.02] * 7 + [0.86]
+LAB = {"noise_sampler": "band_table", "band_table": TABLE, "band_table_objective": "fixed_target"}
+
+
+def test_measurement_identity_the_effective_sampler_records_the_noise_sampler_and_its_settings():
+    arm = _arm("moss-image-base", {**LAB, "band_table": [str(v) for v in TABLE]})
+    effective, source = arm["effective"], arm["source"]
+    for key in timestep_keys.NOISE_SAMPLER_KEYS:
+        assert key in effective, key
+    assert effective["band_table"] == TABLE
+    assert effective["band_table_objective"] == "fixed_target"
+    assert effective["band_table_floor"] == 0.01
+    assert effective["two_phase_warm_fraction"] == 0.3
+    assert {k: source[k] for k in LAB} == {k: "arm" for k in LAB}
+    assert source["band_table_floor"] == "schema"
+    # An arm without a noise sampler records none: its identity is the one it had before.
+    off = _arm("moss-image-base", {"timestep_sampling": "uniform"})["effective"]
+    assert not set(off) & set(timestep_keys.NOISE_SAMPLER_KEYS)
+
+
+def test_measurement_identity_a_logged_run_with_another_band_table_is_refused():
+    effective = _arm("moss-image-base", LAB)["effective"]
+    logged = {**LAB, "band_table": [0.02] * 7 + [0.85]}
+    assert facts.sampler_mismatch(logged, effective) == \
+        f"the run's band_table is {[0.02] * 7 + [0.85]!r}, not {TABLE!r}"
+    assert facts.sampler_mismatch(LAB, effective) is None
+    assert facts.sampler_mismatch({**LAB, "band_table_objective": "reweighted"}, effective) == \
+        "the run's band_table_objective is 'reweighted', not 'fixed_target'"
+    # A run that drew with a noise sampler is not the run of an arm without one.
+    off = _arm("moss-image-base", {"timestep_sampling": "uniform"})["effective"]
+    assert facts.sampler_mismatch({**off, "noise_sampler": "two_phase"}, off) == \
+        "the run's noise_sampler is 'two_phase', not 'off'"
+    assert facts.sampler_mismatch({**off, "noise_sampler": "off"}, off) is None
+    assert facts.sampler_mismatch(off, off) is None
+
+
+def test_sdxl_is_accepted_with_lab_arms_and_its_own_draw():
+    got = facts.facts_here("sdxl_base_1.0", {"own": {}, "lab": LAB, "two_phase": {"noise_sampler": "two_phase"}})
+    assert got["arms"]["own"]["effective"] == {}
+    lab = got["arms"]["lab"]["effective"]
+    assert lab["noise_sampler"] == "band_table" and lab["band_table"] == TABLE
+    assert not set(lab) & timestep_keys.TIMESTEP_KEYS  # its own draw takes no timestep key
+    assert got["arms"]["two_phase"]["effective"]["noise_sampler"] == "two_phase"
+
+
+def test_sdxl_with_a_timestep_mode_arm_is_refused_naming_why():
+    with pytest.raises(ValueError, match="sdxl_base_1.0 declares no flow-matching timestep sampling"):
+        facts.facts_here("sdxl_base_1.0", {"lab": LAB, "radc": {"timestep_sampling": "radc"}})
+    with pytest.raises(ValueError, match="declares no flow-matching timestep sampling"):
+        facts.facts_here("sdxl_base_1.0", {"lab": {**LAB, "logit_normal_mu": 0.5}, "own": {}})
+
+
+@pytest.mark.parametrize("key", ["timestep_sampling", "logit_normal_mu", "logit_normal_mean"])
+def test_an_arm_with_a_noise_sampler_and_a_timestep_key_is_refused(key):
+    with pytest.raises(ValueError, match=rf"arm lab sets noise_sampler band_table together with {key}"):
+        facts.facts_here("moss-image-base", {"lab": {**LAB, key: "uniform" if key == "timestep_sampling" else 0.5},
+                                             "own": {}})
+    # Off with timestep keys is an ordinary arm.
+    facts.facts_here("moss-image-base", {"a": {"noise_sampler": "off", "timestep_sampling": "uniform"}, "b": {}})
+
+
+@pytest.mark.parametrize("definition_id", ["hidream_o1_image", "wan2.2-t2v-a14b", "wan2.2-i2v-a14b", "bernini-r-14b"])
+def test_dual_expert_and_pixel_space_definitions_stay_refused_with_the_products_reason(definition_id):
+    with pytest.raises(ValueError, match="Validation is unavailable for the .+ family in this version"):
+        facts.facts_here(definition_id, {"lab": LAB, "own": {}})
+
+
 def test_a_definition_without_validation_is_refused_with_the_products_reason(monkeypatch):
     from app.engine.core.pipeline import validation_split
 

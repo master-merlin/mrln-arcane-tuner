@@ -241,6 +241,19 @@ def test_an_explicit_none_reports_the_value_training_falls_back_to():
     assert row["sampler_config"]["radc_start"] == 0.8
 
 
+def test_a_noise_sampler_row_reports_the_settings_training_uses():
+    from app.engine.strategies.timestep_keys import NOISE_SAMPLER_KEYS, NOISE_SAMPLER_SCHEMA_DEFAULTS
+
+    row = _row("moss-image-base", "two_phase", steps=10)
+    assert row["status"] == "mapped", row["reason"]
+    config = row["sampler_config"]
+    assert set(config) == set(NOISE_SAMPLER_KEYS)
+    assert config["noise_sampler"] == "two_phase"
+    for key in NOISE_SAMPLER_KEYS:
+        if key != "noise_sampler":
+            assert config[key] == NOISE_SAMPLER_SCHEMA_DEFAULTS[key], key
+
+
 @pytest.mark.parametrize("definition_id", ["flux3-image-klein-base", "moss-image-base"])
 def test_radc_lands_on_the_same_bands_in_both_families(definition_id):
     _assert_shares(_row(definition_id, RADC_FIXED, **SHARES_ONLY), [0.0062, 0.4938, 0.4938, 0.0062])

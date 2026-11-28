@@ -360,11 +360,19 @@ class PipelineTrainMixin:
         the clock (``ExpertRouter.range_for_batch``): it draws in its expert's range, exactly,
         chosen with the router's decision probability; a trained expert's range without mass is
         refused first."""
+        from app.engine.core.pipeline.noise_bands import family_label
         from app.engine.strategies.noise_samplers import NoiseRange
 
         router = getattr(self, "expert_router", None)
         if router is None:
             return NoiseRange(*clock.fraction_range)
+        if clock.discrete:
+            # The boundary step's rounding cell lies on both sides of the boundary: either expert
+            # would train it, and no routing chance is that step's.
+            raise ValueError(
+                f"noise_sampler {self.noise_sampler.name} cannot route the {family_label(self)} family's "
+                "two experts on a clock of whole steps"
+            )
         density = self.noise_sampler.density(self.training_progress())
         ranges = router.expert_ranges(clock)
         for expert in router.trained_experts:
@@ -409,8 +417,8 @@ class PipelineTrainMixin:
             draw = _expand_draw(draw, batch_size)
         timesteps = clock.timesteps_for(draw.fractions)
         if clock.discrete and draw.weight is not None:
-            # The step trains at its own measured fraction, and is weighed in that one's band.
-            draw = dataclasses.replace(draw, weight=sampler.weight_at(clock.fractions_of(timesteps), where))
+            # A whole step is drawn with the mass of its whole rounding cell, and weighed by it.
+            draw = dataclasses.replace(draw, weight=sampler.weight_on_cells(*clock.cells_of(timesteps), where))
         drawn = (timesteps, draw)
         self._last_noise_draw = drawn
         return drawn

@@ -453,46 +453,67 @@ def test_sophia_h_hessian_passes_see_the_windows_own_draw_and_leave_the_stream()
 # ── A whole-step clock ───────────────────────────────────────────────────────
 
 
+_STEP_FRACTIONS = [0.0, 0.04, 0.23, 0.27, 0.6, 1.0]
+# Each step's rounding cell, the fractions nearer it than any other step: uneven widths, and every
+# inner one but the last holds a band edge (0.1, 0.2, 0.3 and 0.4, 0.5 to 0.7).
+_STEP_CELLS = [(0.0, 0.02), (0.02, 0.135), (0.135, 0.25), (0.25, 0.435), (0.435, 0.8), (0.8, 1.0)]
+
+
 class _Steps(_Stub):
-    """A whole-step clock, steps 0 to 20, step k at noise fraction 0.0067 k (step 15 at 0.1005)."""
+    """A whole-step clock, steps 0 to 5, at the unevenly spaced fractions of ``_STEP_FRACTIONS``."""
 
     family_name = "steps"
-    validation_timestep_domain = (0.0, 20.0)
+    validation_timestep_domain = (0.0, 5.0)
     discrete_timesteps = True
 
     def add_noise(self, latents, noise, timesteps):
-        s = (timesteps.double() * 0.0067).float().reshape(-1, *([1] * (latents.dim() - 1)))
+        s = torch.tensor(_STEP_FRACTIONS, dtype=torch.float64)[timesteps.long()]
+        s = s.float().reshape(-1, *([1] * (latents.dim() - 1)))
         return (1 - s) * latents + s * noise
 
 
-def test_a_discrete_clock_weighs_the_snapped_steps_band():
-    table = [0.1] * 10
-    stub = _Steps({"noise_sampler": "band_table", "band_table_objective": "fixed_target", "band_table": table,
+def _cell_mass(band_masses, lo, hi):
+    """The mass of ten equal bands on ``[lo, hi)``, a band partly inside counting by its share."""
+    return sum(m * max(0.0, min(hi, (b + 1) / 10) - max(lo, b / 10)) * 10 for b, m in enumerate(band_masses))
+
+
+def test_a_discrete_step_weighs_its_whole_rounding_cell():
+    target = [0.05, 0.15] + [0.1] * 8
+    stub = _Steps({"noise_sampler": "band_table", "band_table_objective": "fixed_target", "band_table": target,
                    "validation_timestep_bands": 10})
-    stub.noise_sampler.set_policy(BandPolicy(1, tuple([0.5] + [0.4] + [0.1 / 8] * 8)))
+    stub.noise_sampler.set_policy(BandPolicy(1, (0.3, 0.2, 0.1, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.1)))
     stub._latch_noise_policy(0)
     sampler = stub.noise_sampler
+    q = sampler._target.cell_mass.tolist()
+    p = sampler.density(0.0).cell_mass.tolist()
     real = sampler.draw
 
     def at(fraction):
         def draw(n, device, *, progress, where):
-            fractions = torch.full((n,), fraction)
-            weight = sampler._weight(fractions, where)
             honest = real(n, device, progress=progress, where=where)
-            return NoiseDraw(fractions, honest.density, weight, honest.sampler, honest.objective,
-                             honest.policy_version)
+            return NoiseDraw(torch.full((n,), fraction), honest.density, honest.weight, honest.sampler,
+                             honest.objective, honest.policy_version)
         return draw
 
     latents = torch.zeros(1, 4, 8, 8)
-    sampler.draw = at(0.0995)
-    timesteps, draw = stub.draw_training_timesteps(1, latents, latents)
-    assert int(timesteps[0]) == 15
-    sampler.draw = at(0.15)
-    _, band_one = stub.draw_training_timesteps(1, latents, latents)
-    sampler.draw = at(0.05)
-    _, band_zero = stub.draw_training_timesteps(1, latents, latents)
-    assert float(band_one.weight[0]) != pytest.approx(float(band_zero.weight[0]))
-    assert float(draw.weight[0]) == pytest.approx(float(band_one.weight[0]))
+    for step, (fraction, (lo, hi)) in enumerate(zip(_STEP_FRACTIONS, _STEP_CELLS, strict=True)):
+        sampler.draw = at(fraction)
+        timesteps, draw = stub.draw_training_timesteps(1, latents, latents)
+        assert int(timesteps[0]) == step
+        # Drawn with the policy's mass over the whole cell; meant with the target's over it.
+        expected = _cell_mass(q, lo, hi) / _cell_mass(p, lo, hi)
+        assert float(draw.weight[0]) == pytest.approx(expected, rel=1e-5), step
+    # The band at the step's own fraction alone gives another weight: step 1 sits in band 0.
+    assert _cell_mass(q, 0.02, 0.135) / _cell_mass(p, 0.02, 0.135) != pytest.approx(q[0] / p[0])
+
+
+def test_two_experts_are_not_routed_on_a_discrete_clock():
+    stub = _Steps({"noise_sampler": "two_phase"})
+    stub.expert_router = MagicMock()
+    latents = torch.zeros(1, 4, 8, 8)
+    with pytest.raises(ValueError, match="cannot route the .+ two experts on a clock of whole steps"):
+        stub.draw_training_timesteps(1, latents, latents)
+    stub.expert_router.range_for_batch.assert_not_called()
 
 
 # ── training_state.json ──────────────────────────────────────────────────────

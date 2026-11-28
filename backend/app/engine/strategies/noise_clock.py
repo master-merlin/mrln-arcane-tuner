@@ -50,6 +50,15 @@ class NoiseClock:
         self._t_sorted = timesteps.to(torch.float64)[t_order]
         self._f_by_time = fractions[t_order]
         self.fraction_range: tuple[float, float] = (float(self._f_sorted[0]), float(self._f_sorted[-1]))
+        # Each step's rounding cell, in order of rising timestep: the fractions nearer it than any
+        # other step, which ``timesteps_for`` on a discrete clock sends to it.
+        f = self._f_sorted.to(torch.float64)
+        mids = (f[1:] + f[:-1]) / 2
+        position = torch.empty_like(order)
+        position[order] = torch.arange(order.numel())
+        by_time = position[t_order]
+        self._cell_lo_by_time = torch.cat([f[:1], mids])[by_time]
+        self._cell_hi_by_time = torch.cat([mids, f[-1:]])[by_time]
         self._on_device: dict[torch.device, tuple[torch.Tensor, ...]] = {}
 
     @classmethod
@@ -93,7 +102,8 @@ class NoiseClock:
         if tables is None:
             tables = tuple(
                 t.to(device)
-                for t in (self._f_sorted, self._t_by_fraction, self._t_sorted, self._f_by_time)
+                for t in (self._f_sorted, self._t_by_fraction, self._t_sorted, self._f_by_time,
+                          self._cell_lo_by_time, self._cell_hi_by_time)
             )
             self._on_device[device] = tables
         return tables
@@ -101,7 +111,7 @@ class NoiseClock:
     def timesteps_for(self, fractions: torch.Tensor) -> torch.Tensor:
         """The family timestep for each noise fraction: float32, or the nearest whole step (long)."""
         with torch.autocast(device_type=fractions.device.type, enabled=False):
-            f_sorted, t_by_fraction, _, _ = self._tables(fractions.device)
+            f_sorted, t_by_fraction = self._tables(fractions.device)[:2]
             x = fractions.to(torch.float64)
             if not self.discrete:
                 return _interp(x, f_sorted, t_by_fraction).to(torch.float32)
@@ -115,5 +125,16 @@ class NoiseClock:
     def fractions_of(self, timesteps: torch.Tensor) -> torch.Tensor:
         """The measured noise fraction (float32) of each of ``timesteps``."""
         with torch.autocast(device_type=timesteps.device.type, enabled=False):
-            _, _, t_sorted, f_by_time = self._tables(timesteps.device)
+            t_sorted, f_by_time = self._tables(timesteps.device)[2:4]
             return _interp(timesteps.to(torch.float64), t_sorted, f_by_time).to(torch.float32)
+
+    def cells_of(self, timesteps: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """``(lo, hi)``, float64: the rounding cell of each whole step of a discrete clock, the
+        noise fractions ``timesteps_for`` sends to it. A step trains with the mass of a density
+        over its whole cell, which can be uneven in width and hold a band edge."""
+        if not self.discrete:
+            raise ValueError(f"the {self.name} clock is continuous: its timesteps have no rounding cells")
+        with torch.autocast(device_type=timesteps.device.type, enabled=False):
+            t_sorted, _, cell_lo, cell_hi = self._tables(timesteps.device)[2:]
+            index = torch.searchsorted(t_sorted, timesteps.to(torch.float64)).clamp_(0, t_sorted.numel() - 1)
+            return cell_lo[index], cell_hi[index]

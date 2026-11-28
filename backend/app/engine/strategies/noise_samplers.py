@@ -27,7 +27,7 @@ from typing import Any
 import torch
 
 from app.engine.strategies.band_policy import BandPolicy
-from app.engine.strategies.noise_density import MixedDensity, NoiseDensity
+from app.engine.strategies.noise_density import MixedDensity, NoiseDensity, range_masses
 from app.engine.strategies.timestep_keys import noise_sampler_setting
 
 TWO_PHASE_CELLS = 1024
@@ -86,12 +86,11 @@ class NoiseSampler:
     def _weight(self, fractions: torch.Tensor, where: NoiseRange) -> torch.Tensor | None:
         return None
 
-    def weight_at(self, fractions: torch.Tensor, where: NoiseRange) -> torch.Tensor | None:
-        """The loss weight of draws that land at ``fractions`` on ``where`` (None: unweighted).
-
-        A discrete clock moves a draw to its nearest whole step; the weight belongs to the
-        step's measured fraction, which can lie in another band than the draw."""
-        return self._weight(fractions, where)
+    def weight_on_cells(self, lo: torch.Tensor, hi: torch.Tensor, where: NoiseRange) -> torch.Tensor | None:
+        """The loss weight of each whole step of a discrete clock, whose rounding cell is
+        ``[lo, hi)`` (None: unweighted). The step is drawn with the density's mass over its whole
+        cell, not with the density at one fraction, so the weight is a ratio of cell masses."""
+        return None
 
     def draw(self, n: int, device: torch.device | str, *, progress: float,
              where: NoiseRange = NoiseRange()) -> NoiseDraw:
@@ -230,22 +229,36 @@ class BandTableSampler(NoiseSampler):
             self._density = (self._active, NoiseDensity(torch.tensor(self._active.probabilities, dtype=torch.float64)))
         return self._density[1]
 
+    def _scale(self, where: NoiseRange) -> float:
+        """``P(R) / (Q(U) * probability)``: the part of the weight every draw on ``where`` shares."""
+        run_lo, run_hi = where.run_range
+        target_mass = self._target.mass(run_lo, run_hi)
+        if target_mass <= 0.0:
+            raise ValueError(f"the band table has no mass in the run's range [{run_lo:g}, {run_hi:g})")
+        return self.density(0.0).mass(where.lo, where.hi) / (target_mass * where.probability)
+
     def _weight(self, fractions: torch.Tensor, where: NoiseRange) -> torch.Tensor | None:
         if self._objective != "fixed_target":
             return None
         # weight = (q[b] / Q(U)) / (probability * p[b] / P(R)): the target's density on the run's
         # range over the density this draw really had (routing chance times the conditional draw).
-        policy = self.density(0.0)
-        run_lo, run_hi = where.run_range
-        target_mass = self._target.mass(run_lo, run_hi)
-        if target_mass <= 0.0:
-            raise ValueError(f"the band table has no mass in the run's range [{run_lo:g}, {run_hi:g})")
-        scale = policy.mass(where.lo, where.hi) / (target_mass * where.probability)
+        scale = self._scale(where)
         device = fractions.device
         band = (fractions.to(torch.float64) * self.band_count).floor().clamp_(0, self.band_count - 1).long()
         q = self._target._tables(device)[1][band]
-        p = policy._tables(device)[1][band]
+        p = self.density(0.0)._tables(device)[1][band]
         return (q / p * scale).to(torch.float32)
+
+    def weight_on_cells(self, lo: torch.Tensor, hi: torch.Tensor, where: NoiseRange) -> torch.Tensor | None:
+        if self._objective != "fixed_target":
+            return None
+        # weight = (Q(cell & U) / Q(U)) / (probability * P(cell & R) / P(R)): the masses over the
+        # step's whole cell, the target's within the run's range, the draw's within its own.
+        scale = self._scale(where)
+        run_lo, run_hi = where.run_range
+        q = range_masses(self._target, lo.clamp(min=run_lo), hi.clamp(max=run_hi))
+        p = range_masses(self.density(0.0), lo.clamp(min=where.lo), hi.clamp(max=where.hi))
+        return (q / p.clamp(min=1e-300) * scale).to(torch.float32)
 
     def state_dict(self) -> dict[str, Any]:
         state = super().state_dict()

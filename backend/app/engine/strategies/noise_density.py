@@ -107,6 +107,21 @@ class MixedDensity:
         return _inverse_cdf(self, u, lo, hi)
 
 
+def range_masses(density, lo: torch.Tensor, hi: torch.Tensor) -> torch.Tensor:
+    """``density``'s mass on each ``[lo, hi)`` (float64, on their device): :meth:`mass`, one
+    range per element, read off the device tables."""
+    with torch.autocast(device_type=lo.device.type, enabled=False):
+        cdf, cell_mass = density._tables(lo.device)
+        cells = density.cells
+
+        def cdf_at(x: torch.Tensor) -> torch.Tensor:
+            x = x.to(torch.float64).clamp(0.0, 1.0)
+            k = (x * cells).floor().clamp_(max=cells - 1).long()
+            return cdf[k] + (x * cells - k) * cell_mass[k]
+
+        return (cdf_at(hi) - cdf_at(lo)).clamp_(min=0.0)
+
+
 def _inverse_cdf(density, u: torch.Tensor, lo: float, hi: float) -> tuple[torch.Tensor, torch.Tensor]:
     """``(fraction, density)`` for uniforms ``u`` drawn on ``[lo, hi)`` from ``density``'s tables."""
     range_mass = density.mass(lo, hi)

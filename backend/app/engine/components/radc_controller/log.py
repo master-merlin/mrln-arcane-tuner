@@ -1,0 +1,82 @@
+"""The one reader and writer of ``radc_controller.jsonl``: one JSON line per decision.
+
+A line that cannot be written is never a reason to stop a training, and never silent: the
+writer returns the reason for the caller to show.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+from typing import Any
+
+from app.engine.components.radc_controller.controller import Decision, PolicyValue
+
+LOG_NAME = "radc_controller.jsonl"
+LOG_SCHEMA = 1
+PREFIX = "RADC controller"
+ADVICE_LINE = f"{PREFIX}: advice: validation is getting worse while training improves; consider stopping"
+
+
+def _finite_or_null(value: Any) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {k: _finite_or_null(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite_or_null(v) for v in value]
+    return value
+
+
+def append_decision(output_dir: str, decision: Decision, policy: PolicyValue) -> str | None:
+    """Appends one line; ``None`` when it is stored, else ``"<path>: <ErrorName>: <text>"``."""
+    path = os.path.join(output_dir, LOG_NAME)
+    line = {"schema": LOG_SCHEMA, **decision.to_dict(), "probabilities": list(policy.probabilities)}
+    try:
+        text = json.dumps(_finite_or_null(line), allow_nan=False)
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(text + "\n")
+            handle.flush()
+    except (OSError, TypeError, ValueError) as exc:
+        return f"{path}: {type(exc).__name__}: {exc}"
+    return None
+
+
+def read_decisions(output_dir: str) -> tuple[list[dict], int]:
+    """The lines of this schema, and how many lines were skipped (cut short, or of another schema)."""
+    path = os.path.join(output_dir, LOG_NAME)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            texts = handle.read().splitlines()
+    except FileNotFoundError:
+        return [], 0
+    lines, skipped = [], 0
+    for text in texts:
+        if not text.strip():
+            continue
+        try:
+            line = json.loads(text)
+        except json.JSONDecodeError:
+            skipped += 1
+            continue
+        if isinstance(line, dict) and line.get("schema") == LOG_SCHEMA:
+            lines.append(line)
+        else:
+            skipped += 1
+    return lines, skipped
+
+
+def line_for_job_log(decision: Decision) -> str:
+    """The decision as the job log shows it; advice follows on a line of its own."""
+    reason = f" ({decision.reasons[0]})" if decision.reasons else ""
+    if decision.action == "apply":
+        text = f"{PREFIX}: applied table v{decision.version}"
+    elif decision.action == "accept":
+        text = f"{PREFIX}: accepted table v{decision.version}"
+    elif decision.action == "revert":
+        text = f"{PREFIX}: reverted to table v{decision.version}{reason}"
+    else:
+        text = f"{PREFIX}: {decision.action}{reason}"
+    if decision.advice:
+        text += "\n" + ADVICE_LINE
+    return text

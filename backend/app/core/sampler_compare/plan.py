@@ -10,9 +10,11 @@ from typing import Any
 
 import psutil
 
-from app.engine.strategies.timestep_keys import TIMESTEP_KEYS
+from app.engine.strategies.timestep_keys import NOISE_SAMPLER_KEYS, TIMESTEP_KEYS
 
 BACKEND = Path(__file__).resolve().parents[3]
+# What an arm may set, and what no run takes from the reference job: the sampler's keys.
+ARM_KEYS = frozenset(TIMESTEP_KEYS) | frozenset(NOISE_SAMPLER_KEYS)
 
 CONFIG_VERSION = 1
 IDENTITY_VERSION = 1
@@ -134,10 +136,10 @@ def _arms(given: Any) -> dict[str, dict[str, Any]]:
         if not _ARM.match(arm):
             raise ConfigError(f"the arm name {arm!r} must be letters, digits, '_' or '-'")
         if not isinstance(settings, dict):
-            raise ConfigError(f"arm {arm} must be an object of timestep keys")
+            raise ConfigError(f"arm {arm} must be an object of timestep or noise sampler keys")
         for key in settings:
-            if key not in TIMESTEP_KEYS:
-                raise ConfigError(f"arm {arm}: {key!r} is no timestep key")
+            if key not in ARM_KEYS:
+                raise ConfigError(f"arm {arm}: {key!r} is no timestep or noise sampler key")
     return {arm: dict(settings) for arm, settings in given.items()}
 
 
@@ -248,7 +250,7 @@ def recreates_masks(config: dict[str, Any]) -> bool:
 def run_config(base: dict, c: Comparison, arm: str, seed: int) -> dict:
     """One run's config: the reference job without its sampler, plus the arm and the comparison."""
     config = copy.deepcopy(base)
-    for key in TIMESTEP_KEYS:
+    for key in ARM_KEYS:
         config.pop(key, None)
     entry = dataset_entry(config)
     if c.dataset is not None:

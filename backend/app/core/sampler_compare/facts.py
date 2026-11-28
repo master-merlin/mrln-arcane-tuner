@@ -18,7 +18,14 @@ from typing import Any
 import psutil
 
 from app.core.sampler_compare.plan import BACKEND
-from app.engine.strategies.timestep_keys import PARAMETER_ALIASES, TIMESTEP_PARAMETERS, TIMESTEP_SCHEMA_DEFAULTS
+from app.engine.strategies.timestep_keys import (
+    NOISE_SAMPLER_KEYS,
+    NOISE_SAMPLER_SCHEMA_DEFAULTS,
+    PARAMETER_ALIASES,
+    TIMESTEP_KEYS,
+    TIMESTEP_PARAMETERS,
+    TIMESTEP_SCHEMA_DEFAULTS,
+)
 
 MARKER = "SAMPLER-COMPARE-FACTS "
 CHILD_TIMEOUT_S = 300
@@ -28,10 +35,14 @@ KILL_WAIT_S = 30
 _TOLERANCE = 1e-9
 
 
+_TEXT_KEYS = frozenset({"timestep_sampling", "noise_sampler", "band_table_objective"})
+_LIST_KEYS = frozenset({"fixed_sigmas", "band_table"})
+
+
 def _canonical_value(key: str, value: Any) -> Any:
-    if key == "timestep_sampling":
+    if key in _TEXT_KEYS:
         return value
-    if key == "fixed_sigmas":
+    if key in _LIST_KEYS:
         return [float(v) for v in value] if isinstance(value, list) else value
     try:
         return float(value)
@@ -40,10 +51,10 @@ def _canonical_value(key: str, value: Any) -> Any:
 
 
 def canonical_sampler(config: dict) -> dict:
-    """The config's timestep keys under their canonical names, as the sampler reads them: the
-    canonical key first, else its older name. No defaults are added."""
+    """The config's timestep and noise sampler keys under their canonical names, as the samplers
+    read them: the canonical key first, else its older name. No defaults are added."""
     out: dict[str, Any] = {}
-    for key in ("timestep_sampling", *TIMESTEP_PARAMETERS):
+    for key in ("timestep_sampling", *TIMESTEP_PARAMETERS, *NOISE_SAMPLER_KEYS):
         if config.get(key) is not None:
             out[key] = _canonical_value(key, config[key])
             continue
@@ -54,6 +65,12 @@ def canonical_sampler(config: dict) -> dict:
     return out
 
 
+def _logged_default(key: str) -> Any:
+    if key in NOISE_SAMPLER_SCHEMA_DEFAULTS:
+        return NOISE_SAMPLER_SCHEMA_DEFAULTS[key]
+    return TIMESTEP_SCHEMA_DEFAULTS.get(key)
+
+
 def _differs(got: Any, want: Any) -> bool:
     if isinstance(got, float) and isinstance(want, float):
         return abs(got - want) > _TOLERANCE
@@ -62,10 +79,12 @@ def _differs(got: Any, want: Any) -> bool:
 
 def sampler_mismatch(logged_config: dict, effective: dict) -> str | None:
     """Why the sampler a run logged is not the effective one asked for, or None. A key the log
-    carries under neither name counts as its schema default."""
+    carries under neither name counts as its schema default. An effective sampler without a noise
+    sampler asks for it off."""
     logged = canonical_sampler(logged_config)
-    for key, want in effective.items():
-        got = logged.get(key, TIMESTEP_SCHEMA_DEFAULTS.get(key))
+    wanted = {"noise_sampler": NOISE_SAMPLER_SCHEMA_DEFAULTS["noise_sampler"], **effective}
+    for key, want in wanted.items():
+        got = logged.get(key, _logged_default(key))
         if not _differs(got, want):
             continue
         if key == "timestep_sampling":
@@ -74,18 +93,30 @@ def sampler_mismatch(logged_config: dict, effective: dict) -> str | None:
     return None
 
 
-def refusal(definition: Any) -> str | None:
-    """Why no comparison can train ``definition``, or None: the product's own checks, as its
-    trainer would make them once the weights are loaded. A definition whose trainer draws its own
-    timesteps (``supports_flow_timestep_sampling`` off) takes no sampler setting, and every arm
-    measures validation loss, which ``validation_split.refusal_reason`` refuses without the
-    trainer's ``validation_timestep_domain``."""
-    from app.engine.core.noise_map import NO_FLOW_SAMPLING, capabilities
+def _own_draw(definition: Any) -> bool:
+    """Whether the definition's trainer draws its own timesteps (``supports_flow_timestep_sampling``
+    off): it takes no timestep key, only a noise sampler."""
+    from app.engine.core.noise_map import capabilities
+
+    return not capabilities(definition).get("supports_flow_timestep_sampling", True)
+
+
+def refusal(definition: Any, arms: dict[str, dict]) -> str | None:
+    """Why no comparison can train ``definition`` with ``arms``, or None: the product's own
+    checks, as its trainer would make them once the weights are loaded. A definition whose trainer
+    draws its own timesteps takes no timestep key (a noise sampler, or no setting, it takes), and
+    every arm measures validation loss, which ``validation_split.refusal_reason`` refuses without
+    the trainer's ``validation_timestep_domain``."""
+    from app.engine.core.noise_map import NO_FLOW_SAMPLING
     from app.engine.core.pipeline import validation_split
     from app.engine.models.registry import registry
 
-    if not capabilities(definition).get("supports_flow_timestep_sampling", True):
-        return f"{definition.id} {NO_FLOW_SAMPLING}; no sampler can be compared on it"
+    if _own_draw(definition):
+        for arm, settings in arms.items():
+            keys = sorted(set(settings) & TIMESTEP_KEYS)
+            if keys:
+                return (f"{definition.id} {NO_FLOW_SAMPLING}; arm {arm} sets {', '.join(keys)}, "
+                        "which it does not take")
     family = registry.get_family_class(definition.family)(definition, {})
     trainer = family.get_trainer_class()
     return validation_split.refusal_reason(getattr(family, "family_name", None) or definition.family,
@@ -111,16 +142,27 @@ def facts_here(definition_id: str, arms: dict[str, dict]) -> dict:
     definition = registry.get_definition(definition_id)
     if definition is None:
         raise ValueError(f"no model definition {definition_id!r}")
-    reason = refusal(definition)
+    reason = refusal(definition, arms)
     if reason:
         raise ValueError(f"the comparison can't train {definition_id}: {reason}")
+    own_draw = _own_draw(definition)
     resolved = {}
     for arm, settings in arms.items():
         given = canonical_sampler(settings)
-        config = apply_family_timestep_defaults(definition, copy.deepcopy(settings))
-        filled = canonical_sampler(config)
         effective: dict[str, Any] = {}
         source: dict[str, str] = {}
+        if given.get("noise_sampler", "off") != "off":
+            # A noise sampler replaces the timestep draw: its keys alone set what the run draws.
+            for key in NOISE_SAMPLER_KEYS:
+                effective[key] = given.get(key, _canonical_value(key, NOISE_SAMPLER_SCHEMA_DEFAULTS[key]))
+                source[key] = "arm" if key in given else "schema"
+            resolved[arm] = {"effective": effective, "source": source}
+            continue
+        if own_draw:  # its own draw, which no key sets
+            resolved[arm] = {"effective": effective, "source": source}
+            continue
+        config = apply_family_timestep_defaults(definition, copy.deepcopy(settings))
+        filled = canonical_sampler(config)
         for key in ("timestep_sampling", *TIMESTEP_PARAMETERS):
             if key in filled:
                 effective[key] = filled[key]

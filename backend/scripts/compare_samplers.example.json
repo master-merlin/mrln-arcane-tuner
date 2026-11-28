@@ -13,6 +13,7 @@
       "radc_res_influence": 0.15,
       "radc_uniform_prob": 0.0
     },
+    "two_phase": {"noise_sampler": "two_phase"},
     "family_default": {}
   },
   "seeds": [42, 43],

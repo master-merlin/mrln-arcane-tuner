@@ -37,6 +37,7 @@ def test_the_example_config_loads(world, capsys):
         "logit_normal": {"timestep_sampling": "logit_normal", "logit_normal_mu": 0.0, "logit_normal_sigma": 1.0},
         "radc": {"timestep_sampling": "radc", "radc_start": 0.9, "radc_end": 0.3, "radc_width": 0.5,
                  "radc_res_influence": 0.15, "radc_uniform_prob": 0.0},
+        "two_phase": {"noise_sampler": "two_phase"},
         "family_default": {},
     }
     example = json.loads(EXAMPLE.read_text(encoding="utf-8"))

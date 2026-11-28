@@ -5,7 +5,7 @@
     python backend/scripts/compare_samplers.py my-comparison.json --report-only
 
 The config (see ``compare_samplers.example.json``) names a finished reference job, the arms (each
-a set of timestep keys), two or more seeds, the validation cadence, a port of its own and the
+a set of timestep keys, or an opt-in noise sampler's keys), two or more seeds, the validation cadence, a port of its own and the
 limits that stop a run. Every run trains the reference job's settings with only the arm's sampler
 and the seed changed, on its own copy of the dataset, database and settings under the work folder,
 with a backend of its own on the configured port. ``report.txt`` and ``report.json`` in the work

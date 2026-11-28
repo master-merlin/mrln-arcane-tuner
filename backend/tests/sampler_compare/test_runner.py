@@ -1056,6 +1056,24 @@ def test_a_changed_arm_seed_steps_or_validation_refuses_the_finished_run(world, 
     assert key in stop
 
 
+def test_dataset_snapshot_a_retry_with_a_changed_arm_table_refuses_the_finished_runs(world):
+    def arms(last):
+        return {"uniform": {"timestep_sampling": "uniform"},
+                "table": {"noise_sampler": "band_table", "band_table": [0.02] * 7 + [last]}}
+
+    def no_download(*args):
+        raise RuntimeError("the weight download failed")
+
+    first = world.comparison(arms=arms(0.86), allow_downloads=True)
+    assert runner.run_queue(first, world.seams(prefetch=no_download)) == "the weight download failed"
+    world.place_all(first)
+    retry = world.comparison(arms=arms(0.85), allow_downloads=True)
+    stop = runner.run_queue(retry, world.seams(prefetch=lambda *args: None))
+    assert world.trainer_starts == 0
+    assert "table_s42" in stop and "effective_sampler.band_table" in stop
+    assert "uniform_s42" not in stop
+
+
 def test_a_finished_run_without_an_identity_is_refused(world):
     c = world.comparison()
     world.place_finished(c, "uniform", 42, identity=False)

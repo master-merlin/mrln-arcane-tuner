@@ -24,6 +24,42 @@ from app.engine.core.interfaces import BaseTrainer
 
 logger = structlog.get_logger(__name__)
 
+# The validation band count a config without one uses (the schema's default).
+_DEFAULT_BANDS = 8
+
+
+def _config_seed(config: dict) -> int | None:
+    """``config["seed"]`` as ``_apply_run_seed`` reads it: None when unset or not an integer."""
+    seed = config.get("seed")
+    if seed in (None, ""):
+        return None
+    try:
+        return int(seed)
+    except (TypeError, ValueError):
+        return None
+
+
+@functools.lru_cache(maxsize=None)
+def _applies_noise_weight(cls: type) -> bool:
+    """True when every override of ``_compute_step_loss`` above the shared one in ``cls``'s MRO
+    hands its loss on to it (``super()._compute_step_loss``), so the shared loss applies a noise
+    sampler's importance weight. Fails closed: an override whose source can't be read does not."""
+    import inspect
+
+    for klass in cls.__mro__:
+        if klass is PipelineBaseMixin:
+            return True
+        override = klass.__dict__.get("_compute_step_loss")
+        if override is None:
+            continue
+        try:
+            source = inspect.getsource(override)
+        except (OSError, TypeError):
+            return False
+        if "super()._compute_step_loss" not in source:
+            return False
+    return True  # no shared loss below, and no override that bypasses one
+
 
 class PipelineBaseMixin(BaseTrainer):
     """Abstract hooks + component wiring for the training pipeline."""
@@ -346,6 +382,12 @@ class PipelineBaseMixin(BaseTrainer):
             Scalar loss tensor, already divided by ``grad_accum``.
         """
         loss_weight = self.compute_loss_weight(timesteps)
+        # A noise sampler's importance weight (band_table, fixed_target), per item.
+        draw = batch.get("noise_draw") if isinstance(batch, dict) else None
+        noise_weight = getattr(draw, "weight", None)
+        if noise_weight is not None:
+            noise_weight = noise_weight.to(device=pred.device, dtype=torch.float32)
+            loss_weight = noise_weight if loss_weight is None else loss_weight * noise_weight
         if loss_weight is not None:
             loss = F.mse_loss(pred.float(), target.float(), reduction="none")
             loss = loss.mean(dim=list(range(1, len(loss.shape)))) * loss_weight
@@ -501,8 +543,68 @@ class PipelineBaseMixin(BaseTrainer):
         self.ema_handler: EMAHandler | None = None
         self.text_cache: dict[str, torch.Tensor] = {}
         self._te_unloaded = False
+        # Before the family: a dual-expert family builds its router in _setup_family and reads it.
+        self._setup_noise_sampler()
         self._setup_family()
         self._setup_distillation()
+
+    # ── Opt-in noise sampler ─────────────────────────────────────────────
+
+    def _noise_family_name(self) -> str:
+        definition = getattr(self, "definition", None)
+        return getattr(definition, "family", None) or getattr(self, "family_name", None) or type(self).__name__
+
+    def noise_sampler_config_refusal(self) -> str | None:
+        """Why the config alone rules the configured noise sampler out for this family, or None.
+
+        ``setup()`` runs before the scheduler exists, so only the config decides here; a clock
+        that cannot be measured is refused at the first draw (``noise_clock_for``)."""
+        from app.engine.strategies.timestep_keys import noise_sampler_name, noise_sampler_objective
+
+        if (
+            noise_sampler_name(self.config) == "band_table"
+            and noise_sampler_objective(self.config) == "fixed_target"
+            and not _applies_noise_weight(type(self))
+        ):
+            return (
+                f"band_table_objective fixed_target: the {self._noise_family_name()} family computes "
+                "its own step loss and does not apply the importance weight"
+            )
+        return None
+
+    def _setup_noise_sampler(self) -> None:
+        """Build the configured opt-in noise sampler (None when ``noise_sampler`` is off).
+
+        With a sampler on, every training draw is the sampler's, mapped to this family's clock;
+        the family's own ``sample_timesteps`` (``timestep_sampling``) is not called."""
+        from app.engine.strategies.noise_samplers import make_noise_sampler
+        from app.engine.strategies.timestep_keys import noise_sampler_name, noise_sampler_objective
+
+        self.noise_sampler = None
+        name = noise_sampler_name(self.config)
+        if name == "off":
+            return
+        refusal = self.noise_sampler_config_refusal()
+        if refusal is not None:
+            raise ValueError(f"noise_sampler {name} is unavailable: {refusal}")
+        bands = int(self.config.get("validation_timestep_bands") or _DEFAULT_BANDS)
+        try:
+            self.noise_sampler = make_noise_sampler(self.config, band_count=bands, seed=_config_seed(self.config))
+        except ValueError as exc:
+            raise ValueError(f"noise_sampler {name} is unavailable for the {self._noise_family_name()} family: {exc}") from exc
+        message = (
+            f"Noise sampler {name} ({noise_sampler_objective(self.config)}) replaces timestep_sampling "
+            f"{self.config.get('timestep_sampling')!r}: every draw is the sampler's, on the family's measured clock"
+        )
+        self.logger.info(
+            "noise_sampler_replaces_timestep_sampling",
+            sampler=name,
+            objective=noise_sampler_objective(self.config),
+            timestep_sampling=self.config.get("timestep_sampling"),
+        )
+        log_writer = getattr(self, "_log_writer", None)
+        if log_writer:
+            log_writer.log(message)
 
     def _setup_distillation(self) -> None:
         """Resolve the job's distillation handling against the definition, and fetch and

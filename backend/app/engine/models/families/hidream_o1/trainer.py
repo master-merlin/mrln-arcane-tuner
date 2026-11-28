@@ -274,7 +274,7 @@ class HiDreamO1Trainer(GenericTrainingPipeline):
         (LoRA wrapper params aren't persisted in train_state); the priority
         here is correct distribution-LoRA output + no waste.
         """
-        return {"unet": _LoraOnlyComponentProxy(self._get_primary_model())}
+        return {"unet": _LoraOnlyComponentProxy(self._get_primary_model()), **self._noise_sampler_components()}
 
     def _create_sampler(self):
         """Create a HiDreamO1Sampler when sampling is configured.

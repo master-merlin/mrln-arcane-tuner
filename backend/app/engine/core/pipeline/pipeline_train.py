@@ -24,6 +24,16 @@ def _sliding_window_frames(target_frames: int, temporal_downscale: int) -> int:
     return LatentManager.latent_frames(int(target_frames), int(temporal_downscale))
 
 
+def _expand_draw(draw, batch_size: int):
+    """One draw for a family that takes one timestep per batch, repeated for every item."""
+    from dataclasses import replace
+
+    def grow(t):
+        return None if t is None else t.expand(batch_size).contiguous()
+
+    return replace(draw, fractions=grow(draw.fractions), density=grow(draw.density), weight=grow(draw.weight))
+
+
 class StepTensors(NamedTuple):
     """Every tensor one micro-step builds, in ``forward_loss_step`` order."""
 
@@ -35,6 +45,8 @@ class StepTensors(NamedTuple):
     noisy_input: torch.Tensor
     pred: Any
     target: Any
+    # The opt-in noise sampler's draw behind ``timesteps`` (None when the sampler is off).
+    draw: Any = None
 
 
 class _RegionTimer:
@@ -241,8 +253,10 @@ class PipelineTrainMixin:
         prepared_latents = self.prepare_latents_for_training(latents)
         prepared_noise = self.prepare_noise_for_training(noise)
 
-        # Timesteps (family hook)
-        timesteps = self.sample_timesteps(prepared_latents.shape[0], latents)
+        # Timesteps: the family hook, or the opt-in noise sampler on the family's measured clock.
+        timesteps, draw = self.draw_training_timesteps(prepared_latents.shape[0], latents, prepared_latents)
+        if draw is not None:
+            batch["noise_draw"] = draw
 
         # Track sigma distribution (non-fatal diagnostic).
         try:
@@ -272,8 +286,95 @@ class PipelineTrainMixin:
         loss = self._compute_step_loss(pred, target, timesteps, batch, grad_accum)
         return StepTensors(
             loss, timesteps, noise, prepared_latents, prepared_noise,
-            noisy_input, pred, target,
+            noisy_input, pred, target, draw,
         )
+
+    # ── Opt-in noise sampler: the shared draw seam ───────────────────────
+
+    def _noise_progress(self) -> float:
+        """``global_step / max_train_steps``, as the family draw computes it."""
+        max_steps = getattr(self, "max_train_steps", 1)
+        return getattr(self, "global_step", 0) / max(max_steps, 1)
+
+    def noise_clock_for(self, prepared_latents: torch.Tensor | None):
+        """This family's clock for latents shaped like ``prepared_latents``.
+
+        Measured at the first draw for each item shape, after the noise path is built, and kept
+        until ``_init_noise_path`` builds another. A clock that can't be measured, or one on whose
+        reachable range the sampler has no mass, is refused here, naming the family and shape."""
+        from app.engine.strategies.noise_clock import NoiseClock
+        from app.engine.strategies.noise_density import MIN_RANGE_MASS
+
+        clocks = self.__dict__.setdefault("_noise_clocks", {})
+        key = None if prepared_latents is None else tuple(prepared_latents.shape[1:])
+        clock = clocks.get(key)
+        if clock is not None:
+            return clock
+        name = self._noise_family_name() if hasattr(self, "_noise_family_name") else type(self).__name__
+        shape = "none" if prepared_latents is None else list(prepared_latents.shape)
+        sampler = self.noise_sampler
+        try:
+            clock = NoiseClock.measure(self, prepared_latents)
+        except ValueError as exc:
+            raise ValueError(
+                f"noise_sampler {sampler.name} cannot train the {name} family at latent shape {shape}: {exc}"
+            ) from exc
+        lo, hi = clock.fraction_range
+        mass = sampler.density(self._noise_progress()).mass(lo, hi)
+        if mass < MIN_RANGE_MASS:
+            raise ValueError(
+                f"noise_sampler {sampler.name} has no mass on the {name} family's reachable noise range "
+                f"[{lo:.4f}, {hi:.4f}) at latent shape {shape} (mass {mass:.3g})"
+            )
+        clocks[key] = clock
+        return clock
+
+    def noise_range_for_batch(self, latents: torch.Tensor | None, clock):
+        """Where this batch draws: the clock's reachable range, chosen with probability 1.
+
+        A dual-expert family routes the batch here and returns its expert's range."""
+        from app.engine.strategies.noise_samplers import NoiseRange
+
+        lo, hi = clock.fraction_range
+        return NoiseRange(lo, hi)
+
+    def draw_training_timesteps(
+        self,
+        batch_size: int,
+        latents: torch.Tensor | None,
+        prepared_latents: torch.Tensor | None = None,
+    ):
+        """``(timesteps, draw)`` for one micro-batch: with the noise sampler off, the family's own
+        ``sample_timesteps(batch_size, latents)`` and None, and nothing else; on, the sampler's
+        noise fractions mapped to the family's measured clock, and the draw behind them."""
+        sampler = getattr(self, "noise_sampler", None)
+        if sampler is None:
+            return self.sample_timesteps(batch_size, latents), None
+        like = prepared_latents if prepared_latents is not None else latents
+        clock = self.noise_clock_for(like)
+        where = self.noise_range_for_batch(latents, clock)
+        one = bool(getattr(self, "one_timestep_per_batch", False))
+        device = getattr(self, "device", None) or torch.device("cpu")
+        draw = sampler.draw(1 if one else batch_size, device, progress=self._noise_progress(), where=where)
+        if one:
+            draw = _expand_draw(draw, batch_size)
+        return clock.timesteps_for(draw.fractions), draw
+
+    def noise_sampler_step_log(self) -> dict[str, Any]:
+        """The step log's sampler labels, as Python values: none when the sampler is off."""
+        sampler = getattr(self, "noise_sampler", None)
+        if sampler is None:
+            return {}
+        out: dict[str, Any] = {"noise_sampler": sampler.name, "noise_sampler_objective": sampler.objective}
+        if sampler.policy_version is not None:
+            out["noise_policy_version"] = int(sampler.policy_version)
+        return out
+
+    def _latch_noise_policy(self, step: int) -> None:
+        """After optimizer step ``step``: a policy set during it becomes the next step's."""
+        sampler = getattr(self, "noise_sampler", None)
+        if sampler is not None:
+            sampler.begin_optimizer_step(step + 1)
 
     def _contrastive_guidance_target(
         self,
@@ -877,6 +978,7 @@ class PipelineTrainMixin:
                         noisy_input,
                         pred,
                         target,
+                        _noise_draw,
                     ) = self.forward_loss_step(latents, text_emb, batch, grad_accum)
 
                 # 4. Backward
@@ -988,6 +1090,12 @@ class PipelineTrainMixin:
             if self.ema_handler:
                 self.ema_handler.step()
 
+            # 6a-0. A noise policy set during this step becomes the next step's, before the
+            # driver's hook routes the next step (a dual-expert router reads the policy). The
+            # step log names the policy this step drew under, read before the latch.
+            noise_step_log = self.noise_sampler_step_log()
+            self._latch_noise_policy(step)
+
             # 6a. Driver per-step hook (default no-op). Multi-model families
             # (WAN 2.2 dual-expert MoE) advance their router here → set the
             # active expert for the NEXT step (and swap it onto the GPU). Wrapped
@@ -1046,6 +1154,9 @@ class PipelineTrainMixin:
 
             # Epoch progress
             extra["epoch"] = round((step + 1) / self._steps_per_epoch, 2)
+
+            # The opt-in noise sampler, its objective and the policy this step drew under.
+            extra.update(noise_step_log)
 
             # Adaptive layer targeting narrowing curve (spec §6). Rides the
             # SAME payload as loss/lr so the UI can chart the staircase against
@@ -1141,6 +1252,7 @@ class PipelineTrainMixin:
                 target,
                 text_emb,
                 batch,
+                _noise_draw,
             )
 
             # 7a. Held-out validation (no-op unless enabled): after the step's

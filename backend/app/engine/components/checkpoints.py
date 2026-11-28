@@ -30,6 +30,7 @@ from safetensors.torch import load_file as st_load
 from typing import Any
 
 from app.engine.core import training_adapter
+from app.engine.strategies.timestep_keys import noise_sampler_labels, without_off_noise_sampler
 from app.engine.utils.safe_save import is_file_lock_error, retry_file_lock, safe_save_file
 
 logger = structlog.get_logger(__name__)
@@ -742,6 +743,8 @@ class CheckpointManager:
             metadata = {
                 "ss_session_id": config.get("job_id", "unknown"),
                 "step": step,
+                # The opt-in noise sampler and its objective; nothing when it is off.
+                **noise_sampler_labels(config),
             }
 
             # Inject config into components so savers can access training params
@@ -1172,7 +1175,8 @@ class CheckpointManager:
         state = {
             "global_step": step,
             "elapsed_time": elapsed_time,
-            "config": config,
+            # An off noise sampler leaves no key: the file is what a run without the keys writes.
+            "config": without_off_noise_sampler(config),
             "timestamp": time.time(),
         }
         if cache_manifest:

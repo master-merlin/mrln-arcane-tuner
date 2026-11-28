@@ -271,8 +271,8 @@ class HiDreamO1Saver(IModelSaver):
             if k in metadata and metadata[k] is not None:
                 header[f"ss_{k}"] = str(metadata[k])
 
-        # Caller-provided step/job_id from CheckpointManager
-        for k in ("step", "ss_session_id"):
+        # Caller-provided step/job_id and noise sampler labels from CheckpointManager
+        for k in ("step", "ss_session_id", "ss_noise_sampler", "ss_noise_sampler_objective"):
             if k in metadata and metadata[k] is not None:
                 header[k if k.startswith("ss_") else f"ss_{k}"] = str(metadata[k])
 

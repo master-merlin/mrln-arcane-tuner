@@ -101,17 +101,18 @@ def _own_draw(definition: Any) -> bool:
     return not capabilities(definition).get("supports_flow_timestep_sampling", True)
 
 
-def refusal(definition: Any, arms: dict[str, dict]) -> str | None:
+def refusal(definition: Any, arms: dict[str, dict], *, own_draw: bool | None = None) -> str | None:
     """Why no comparison can train ``definition`` with ``arms``, or None: the product's own
     checks, as its trainer would make them once the weights are loaded. A definition whose trainer
     draws its own timesteps takes no timestep key (a noise sampler, or no setting, it takes), and
     every arm measures validation loss, which ``validation_split.refusal_reason`` refuses without
-    the trainer's ``validation_timestep_domain``."""
+    the trainer's ``validation_timestep_domain``. ``own_draw``: :func:`_own_draw`, when the
+    caller has it already."""
     from app.engine.core.noise_map import NO_FLOW_SAMPLING
     from app.engine.core.pipeline import validation_split
     from app.engine.models.registry import registry
 
-    if _own_draw(definition):
+    if _own_draw(definition) if own_draw is None else own_draw:
         for arm, settings in arms.items():
             keys = sorted(set(settings) & TIMESTEP_KEYS)
             if keys:
@@ -142,10 +143,10 @@ def facts_here(definition_id: str, arms: dict[str, dict]) -> dict:
     definition = registry.get_definition(definition_id)
     if definition is None:
         raise ValueError(f"no model definition {definition_id!r}")
-    reason = refusal(definition, arms)
+    own_draw = _own_draw(definition)
+    reason = refusal(definition, arms, own_draw=own_draw)
     if reason:
         raise ValueError(f"the comparison can't train {definition_id}: {reason}")
-    own_draw = _own_draw(definition)
     resolved = {}
     for arm, settings in arms.items():
         given = canonical_sampler(settings)

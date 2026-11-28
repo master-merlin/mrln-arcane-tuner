@@ -5,8 +5,6 @@ the job's own constructors, the shared sampler setup, ``_init_noise_path``), wit
 """
 from __future__ import annotations
 
-import asyncio
-import copy
 import re
 from pathlib import Path
 
@@ -18,6 +16,7 @@ from app.engine.core.pipeline.noise_bands import band_edges, noise_fraction_of
 from app.engine.core.pipeline.pipeline_optimization import noise_sampler_components
 from app.engine.models.registry import registry
 from app.engine.strategies.noise_clock import ROUND_TRIP_TOLERANCE, NoiseClock
+from tests.support.training_shell import job_trainer
 
 registry.initialize()
 DEFINITIONS = sorted(registry.list_models())
@@ -153,27 +152,12 @@ def test_the_family_scan_finds_a_module_that_names_a_lab_sampler(tmp_path):
 # ── Parity with the job ──────────────────────────────────────────────────────
 
 
-def _job(definition, config: dict, steps: int):
-    run_config = {**copy.deepcopy(noise_map._BASE_CONFIG), **config, "max_train_steps": steps}
-    family = registry.get_family_class(definition.family)(definition, run_config)
-    trainer = family.get_trainer_class()(definition=definition, run_config=run_config)
-    trainer.device = torch.device("cpu")
-    trainer.max_train_steps = steps
-    asyncio.run(trainer.setup())
-    try:
-        scheduler = noise_map._init_scheduler(trainer)
-    except Exception as exc:  # noqa: BLE001 -- as the shell keeps it
-        scheduler = noise_map._FailedScheduler(exc)
-    trainer._init_noise_path(scheduler)
-    return trainer
-
-
 @pytest.mark.parametrize("definition_id", DEFINITIONS)
 def test_setup_parity_the_shell_builds_the_sampler_the_job_builds(definition_id):
     definition = registry.get_definition(definition_id)
     config = _config(definition, {"noise_sampler": "band_table", "validation_timestep_bands": 6})
     shell = noise_map.sampling_shell(definition, config, STEPS)
-    job = _job(definition, config, STEPS)
+    job = job_trainer(definition, config, steps=STEPS)
     assert type(shell.noise_sampler) is type(job.noise_sampler)
     assert shell.noise_sampler.settings() == job.noise_sampler.settings()
     assert shell.noise_sampler.band_count == job.noise_sampler.band_count == 6

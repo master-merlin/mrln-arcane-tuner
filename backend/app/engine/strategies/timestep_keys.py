@@ -5,6 +5,7 @@ names the sampler reads. ``timestep_sampling`` re-exports every name here.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 # The run-config keys that parameterize a timestep mode. A definition may state a family default for
@@ -72,16 +73,22 @@ NOISE_SAMPLER_SCHEMA_DEFAULTS: dict[str, Any] = {
 NOISE_SAMPLER_KEYS: tuple[str, ...] = tuple(NOISE_SAMPLER_SCHEMA_DEFAULTS)
 
 
-def noise_sampler_name(config: dict[str, Any]) -> str:
+def noise_sampler_setting(config: Mapping[str, Any], key: str) -> Any:
+    """A noise sampler key's value: the config's, else its schema default (no family has one)."""
+    value = config.get(key)
+    return NOISE_SAMPLER_SCHEMA_DEFAULTS[key] if value is None or value == "" else value
+
+
+def noise_sampler_name(config: Mapping[str, Any]) -> str:
     """The configured noise sampler; ``off`` when the config names none."""
-    return config.get("noise_sampler") or "off"
+    return noise_sampler_setting(config, "noise_sampler")
 
 
-def noise_sampler_objective(config: dict[str, Any]) -> str:
+def noise_sampler_objective(config: Mapping[str, Any]) -> str:
     """What the sampler's draws optimize: ``fixed_target`` keeps the configured table's objective;
     ``reweighted`` (two-phase always) lets the draw change it."""
     if noise_sampler_name(config) == "band_table":
-        return config.get("band_table_objective") or NOISE_SAMPLER_SCHEMA_DEFAULTS["band_table_objective"]
+        return noise_sampler_setting(config, "band_table_objective")
     return "reweighted"
 
 

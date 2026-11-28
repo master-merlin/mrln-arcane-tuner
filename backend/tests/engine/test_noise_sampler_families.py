@@ -5,20 +5,18 @@ without weights, on the CPU.
 """
 from __future__ import annotations
 
-import asyncio
-import copy
 from unittest.mock import patch
 
 import pytest
 import torch
 
-from app.engine.core import noise_map
 from app.engine.core.pipeline.noise_bands import band_centres, noise_fraction_of, timesteps_for_bands
 from app.engine.models.families.wan22.expert_router import HIGH, LOW, ExpertRouter
 from app.engine.models.registry import registry
 from app.engine.strategies import noise_clock
 from app.engine.strategies.band_policy import BandPolicy
 from app.engine.strategies.timestep_sampling import TimestepSampler
+from tests.support.training_shell import job_trainer
 
 SKEWED = [0.02] * 7 + [0.86]
 WAN = "wan2.2-t2v-a14b"
@@ -31,16 +29,7 @@ def _registry():
 
 
 def _shell(definition_id: str, config: dict, *, steps: int = 1000, noise_path: bool = True):
-    definition = registry.get_definition(definition_id)
-    run_config = {**copy.deepcopy(noise_map._BASE_CONFIG), "seed": 0, **config, "max_train_steps": steps}
-    family = registry.get_family_class(definition.family)(definition, run_config)
-    trainer = family.get_trainer_class()(definition=definition, run_config=run_config)
-    trainer.device = torch.device("cpu")
-    trainer.max_train_steps = steps
-    asyncio.run(trainer.setup())
-    if noise_path:
-        trainer._init_noise_path(noise_map._init_scheduler(trainer))
-    return trainer
+    return job_trainer(definition_id, {"seed": 0, **config}, steps=steps, noise_path=noise_path)
 
 
 def _video(batch: int = 1, cells: int = 4) -> torch.Tensor:

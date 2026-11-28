@@ -7,7 +7,6 @@ policy latches between optimizer steps, and its state rides the checkpoint.
 from __future__ import annotations
 
 import asyncio
-import copy
 import json
 import os
 import time
@@ -17,7 +16,6 @@ import pytest
 import torch
 
 from app.engine.components.checkpoints import CheckpointManager
-from app.engine.core import noise_map
 from app.engine.core.pipeline import GenericTrainingPipeline
 from app.engine.core.pipeline.pipeline_base import PipelineBaseMixin
 from app.engine.core.pipeline.pipeline_loading import PipelineLoadingMixin
@@ -32,6 +30,7 @@ from app.engine.strategies.timestep_keys import (
     noise_sampler_labels,
     noise_sampler_name,
 )
+from tests.support.training_shell import job_trainer
 
 SKEWED = [0.02] * 7 + [0.86]
 
@@ -135,13 +134,7 @@ def test_on_never_calls_the_familys_own_draw():
 
 
 def _setup_shell(definition_id: str, config: dict):
-    definition = registry.get_definition(definition_id)
-    run_config = {**copy.deepcopy(noise_map._BASE_CONFIG), **config, "max_train_steps": 10}
-    family = registry.get_family_class(definition.family)(definition, run_config)
-    trainer = family.get_trainer_class()(definition=definition, run_config=run_config)
-    trainer.device = torch.device("cpu")
-    asyncio.run(trainer.setup())
-    return trainer
+    return job_trainer(definition_id, config, steps=10, noise_path=False)
 
 
 def test_setup_refuses_only_what_the_config_decides_and_builds_no_clock():

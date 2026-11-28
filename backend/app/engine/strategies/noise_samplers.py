@@ -27,8 +27,8 @@ from typing import Any
 import torch
 
 from app.engine.strategies.band_policy import BandPolicy
-from app.engine.strategies.noise_density import NoiseDensity
-from app.engine.strategies.timestep_keys import NOISE_SAMPLER_SCHEMA_DEFAULTS
+from app.engine.strategies.noise_density import MixedDensity, NoiseDensity
+from app.engine.strategies.timestep_keys import noise_sampler_setting
 
 TWO_PHASE_CELLS = 1024
 
@@ -61,11 +61,6 @@ class NoiseDraw:
     policy_version: int | None
 
 
-def _setting(config: Mapping[str, Any], key: str) -> Any:
-    value = config.get(key)
-    return NOISE_SAMPLER_SCHEMA_DEFAULTS[key] if value is None else value
-
-
 class NoiseSampler:
     name = "noise_sampler"
 
@@ -93,11 +88,18 @@ class NoiseSampler:
 
     def draw(self, n: int, device: torch.device | str, *, progress: float,
              where: NoiseRange = NoiseRange()) -> NoiseDraw:
+        """``n`` draws on ``where``, computed on the CPU (the generator's device) and sent to
+        ``device`` as one float32 tensor, without waiting for it."""
         device = torch.device(device)
-        u = torch.rand(n, generator=self.generator, dtype=torch.float64).to(device)
-        with torch.autocast(device_type=device.type, enabled=False):
+        u = torch.rand(n, generator=self.generator, dtype=torch.float64)
+        with torch.autocast(device_type="cpu", enabled=False):
             fractions, density = self.density(progress).sample(u, where.lo, where.hi)
             weight = self._weight(fractions, where)
+        if device.type != "cpu":
+            parts = [fractions, density] if weight is None else [fractions, density, weight]
+            moved = torch.stack(parts).to(device, non_blocking=True).unbind(0)
+            fractions, density = moved[0], moved[1]
+            weight = None if weight is None else moved[2]
         return NoiseDraw(fractions, density, weight, self.name, self.objective, self.policy_version)
 
     def begin_optimizer_step(self, step: int) -> None:
@@ -134,8 +136,10 @@ class TwoPhaseSampler(NoiseSampler):
         centres = (torch.arange(TWO_PHASE_CELLS, dtype=torch.float64) + 0.5) / TWO_PHASE_CELLS
         logit = torch.log(centres / (1 - centres))
         pdf = torch.exp(-0.5 * (logit / self.middle_width) ** 2) / (centres * (1 - centres))
-        self._middle = pdf / pdf.sum()
-        self._cached: tuple[float, NoiseDensity] | None = None
+        # The two fixed densities a draw mixes by progress; their CDF tables are built once.
+        self._middle = NoiseDensity(pdf / pdf.sum())
+        self._uniform = NoiseDensity(torch.ones(TWO_PHASE_CELLS, dtype=torch.float64))
+        self._cached: tuple[float, NoiseDensity | MixedDensity] | None = None
 
     def settings(self) -> dict[str, Any]:
         return {
@@ -152,10 +156,13 @@ class TwoPhaseSampler(NoiseSampler):
             return self.end_uniform
         return self.end_uniform * (progress - self.warm) / self.transition
 
-    def density(self, progress: float) -> NoiseDensity:
+    def density(self, progress: float) -> NoiseDensity | MixedDensity:
+        """``(1 - w) * middle + w * uniform`` at the progress's uniform share ``w``."""
         w = self.uniform_share(float(progress))
+        if w <= 0.0:
+            return self._middle
         if self._cached is None or self._cached[0] != w:
-            self._cached = (w, NoiseDensity((1.0 - w) * self._middle + w / TWO_PHASE_CELLS))
+            self._cached = (w, MixedDensity(self._middle, self._uniform, w))
         return self._cached[1]
 
 
@@ -164,9 +171,7 @@ class BandTableSampler(NoiseSampler):
 
     def __init__(self, seed: int, *, band_count: int, table: list[float] | None, floor: float,
                  objective: str) -> None:
-        super().__init__(seed)
-        if objective not in ("reweighted", "fixed_target"):
-            raise ValueError(f"band_table_objective must be reweighted or fixed_target, not {objective!r}")
+        super().__init__(seed)  # objective: the schema's reweighted or fixed_target
         self.band_count = int(band_count)
         self.floor = float(floor)
         self.table = None if not table else [float(v) for v in table]
@@ -177,7 +182,7 @@ class BandTableSampler(NoiseSampler):
         self._target = NoiseDensity(torch.tensor(target, dtype=torch.float64))
         self._active = initial
         self._pending: BandPolicy | None = None
-        self._densities: dict[BandPolicy, NoiseDensity] = {}
+        self._density: tuple[BandPolicy, NoiseDensity] | None = None  # the active policy's
 
     @property
     def objective(self) -> str:
@@ -214,14 +219,9 @@ class BandTableSampler(NoiseSampler):
             self._active, self._pending = self._pending, None
 
     def density(self, progress: float) -> NoiseDensity:
-        density = self._densities.get(self._active)
-        if density is None:
-            density = NoiseDensity(torch.tensor(self._active.probabilities, dtype=torch.float64))
-            self._densities = {self._active: density}
-        return density
-
-    def target_density(self) -> NoiseDensity:
-        return self._target
+        if self._density is None or self._density[0] != self._active:
+            self._density = (self._active, NoiseDensity(torch.tensor(self._active.probabilities, dtype=torch.float64)))
+        return self._density[1]
 
     def _weight(self, fractions: torch.Tensor, where: NoiseRange) -> torch.Tensor | None:
         if self._objective != "fixed_target":
@@ -236,8 +236,8 @@ class BandTableSampler(NoiseSampler):
         scale = policy.mass(where.lo, where.hi) / (target_mass * where.probability)
         device = fractions.device
         band = (fractions.to(torch.float64) * self.band_count).floor().clamp_(0, self.band_count - 1).long()
-        q = self._target.cell_mass.to(device)[band]
-        p = policy.cell_mass.to(device)[band]
+        q = self._target._tables(device)[1][band]
+        p = policy._tables(device)[1][band]
         return (q / p * scale).to(torch.float32)
 
     def state_dict(self) -> dict[str, Any]:
@@ -261,27 +261,26 @@ def make_noise_sampler(config: Mapping[str, Any], *, band_count: int, seed: int 
     """The configured sampler, or None for ``noise_sampler: off``.
 
     Without a seed it takes one draw from the global generator, here, at build."""
-    name = _setting(config, "noise_sampler")
+    name = noise_sampler_setting(config, "noise_sampler")
     if name == "off":
         return None
     if seed is None:
         seed = int(torch.randint(0, 2**62, (1,)).item())
     if name == "two_phase":
-        warm = float(_setting(config, "two_phase_warm_fraction"))
-        transition = float(_setting(config, "two_phase_transition_fraction"))
-        if warm + transition > 1.0 + 1e-9:
-            raise ValueError("two_phase_warm_fraction plus two_phase_transition_fraction must be at most 1")
-        width = float(_setting(config, "two_phase_middle_width"))
+        width = float(noise_sampler_setting(config, "two_phase_middle_width"))
         if not (math.isfinite(width) and width > 0):
             raise ValueError(f"two_phase_middle_width must be positive, not {width}")
         return TwoPhaseSampler(
-            seed, warm=warm, transition=transition, middle_width=width,
-            end_uniform=float(_setting(config, "two_phase_end_uniform")),
+            seed,
+            warm=float(noise_sampler_setting(config, "two_phase_warm_fraction")),
+            transition=float(noise_sampler_setting(config, "two_phase_transition_fraction")),
+            middle_width=width,
+            end_uniform=float(noise_sampler_setting(config, "two_phase_end_uniform")),
         )
     if name == "band_table":
         return BandTableSampler(
             seed, band_count=band_count, table=config.get("band_table"),
-            floor=float(_setting(config, "band_table_floor")),
-            objective=str(_setting(config, "band_table_objective")),
+            floor=float(noise_sampler_setting(config, "band_table_floor")),
+            objective=str(noise_sampler_setting(config, "band_table_objective")),
         )
     raise ValueError(f"unknown noise_sampler {name!r}: off, two_phase or band_table")

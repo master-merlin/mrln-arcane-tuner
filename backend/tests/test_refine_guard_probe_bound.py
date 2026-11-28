@@ -23,6 +23,7 @@ its docstring for why and for the mutations that turn it red).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import socket
 import time
 
@@ -35,6 +36,9 @@ from app.core.llm.ollama_client import OllamaClient
 _TEST_BOUND_S = 0.5
 #: The test's own deadline — a removed bound fails HERE, never hangs the suite.
 _DEADLINE_S = 3.0
+#: The positive control's own deadline, far above any load race: a wedged
+#: listing fails here instead of waiting out the client's 120 s.
+_LIVE_DEADLINE_S = 30.0
 
 
 @pytest.fixture
@@ -49,7 +53,9 @@ def silent_port():
 @pytest.fixture(scope="module", autouse=True)
 def _refine_guard_is_left_as_found():
     """The module's patches (the ``asyncio`` name, the bound) are undone:
-    compared, after the last test, against what was bound before the first."""
+    compared, after the last test, against what was bound before the first.
+    Module scope on purpose: it tears down after every test's ``monkeypatch``,
+    whatever order other autouse fixtures set up in."""
     asyncio_before = refine_guard.asyncio
     bound_before = refine_guard.PROBE_TIMEOUT_S
     yield
@@ -112,7 +118,7 @@ def test_caption_probe_of_a_silent_endpoint_is_unreachable_within_the_bound(
 class _BoundSpy:
     """Stands in for the ``asyncio`` name inside ``refine_guard``.
 
-    ``wait_for`` records the bound it was asked for and awaits the call with
+    ``wait_for`` and ``timeout`` record the bound they were asked for and arm
     no timer; every other attribute is the real module's.
     """
 
@@ -122,6 +128,10 @@ class _BoundSpy:
     async def wait_for(self, aw, timeout):
         self.bounds.append(timeout)
         return await aw
+
+    def timeout(self, delay):
+        self.bounds.append(delay)
+        return contextlib.nullcontext()
 
     def __getattr__(self, name):
         return getattr(asyncio, name)
@@ -133,7 +143,7 @@ def test_positive_control_an_answering_endpoint_is_judged_not_timed_out(
     the real socket, its answer decides the verdict, and the probe asked for
     ``PROBE_TIMEOUT_S`` — recorded, with the timer disarmed: a live answer raced
     against a short bound is decided by the host's load (client construction
-    alone can spend most of it). Its only hang bound is the client's own timeout.
+    alone can spend most of it). Its hang bound is its own ``_LIVE_DEADLINE_S``.
 
     Red when the timeout replaces the call (``raise TimeoutError``: the
     verdict; a canned list under the bound: no ``/api/tags`` hit), the bound
@@ -144,13 +154,16 @@ def test_positive_control_an_answering_endpoint_is_judged_not_timed_out(
     monkeypatch.setattr(refine_guard, "asyncio", spy)
     fake_ollama.models[:] = ["qwen2.5:7b-instruct"]
 
-    ready = asyncio.run(refine_guard.refine_readiness(
+    def live(coro):
+        return asyncio.run(asyncio.wait_for(coro, _LIVE_DEADLINE_S))
+
+    ready = live(refine_guard.refine_readiness(
         OllamaClient(base_url=fake_ollama.url), "qwen2.5:7b-instruct"))
     assert ready.available is True
     assert ready.reason is None
     assert ready.installed == ["qwen2.5:7b-instruct"]
 
-    missing = asyncio.run(refine_guard.refine_readiness(
+    missing = live(refine_guard.refine_readiness(
         OllamaClient(base_url=fake_ollama.url), "gemma3:12b"))
     assert missing.available is True
     assert missing.reason == refine_guard.model_missing_reason(

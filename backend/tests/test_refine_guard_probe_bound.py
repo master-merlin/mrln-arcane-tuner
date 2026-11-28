@@ -53,6 +53,17 @@ def silent_port():
         yield srv.getsockname()[1]
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _refine_guard_is_left_as_found():
+    """The module's patches (the ``asyncio`` name, the bound) are undone:
+    compared, after the last test, against what was bound before the first."""
+    asyncio_before = refine_guard.asyncio
+    bound_before = refine_guard.PROBE_TIMEOUT_S
+    yield
+    assert refine_guard.asyncio is asyncio_before
+    assert refine_guard.PROBE_TIMEOUT_S == bound_before
+
+
 class _FakeSettingsManager:
     def __init__(self, modules: dict[str, dict]) -> None:
         self.modules = modules

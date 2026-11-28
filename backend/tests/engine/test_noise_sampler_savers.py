@@ -114,3 +114,13 @@ def test_hidream_o1_keeps_the_labels_through_its_filtered_header(tmp_path):
     (header,) = _headers(tmp_path, "HiDreamO1Saver", {**_ON, "noise_sampler": "two_phase"})
     assert header["ss_noise_sampler"] == "two_phase"
     assert header["ss_noise_sampler_objective"] == "reweighted"
+
+
+def test_hidream_o1_passes_every_ss_key_the_checkpoint_manager_supplies():
+    from app.engine.models.families.hidream_o1.saver import HiDreamO1Saver
+
+    saver = HiDreamO1Saver.__new__(HiDreamO1Saver)
+    header = saver._build_header_metadata([], {"step": 7, "ss_session_id": "job", "ss_new_label": "x",
+                                               "ss_unset": None, "other": "y"})
+    assert (header["ss_step"], header["ss_session_id"], header["ss_new_label"]) == ("7", "job", "x")
+    assert "ss_unset" not in header and "other" not in header and "ss_other" not in header

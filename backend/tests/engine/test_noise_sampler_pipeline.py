@@ -21,6 +21,7 @@ from app.engine.core import noise_map
 from app.engine.core.pipeline import GenericTrainingPipeline
 from app.engine.core.pipeline.pipeline_base import PipelineBaseMixin
 from app.engine.core.pipeline.pipeline_loading import PipelineLoadingMixin
+from app.engine.core.pipeline.pipeline_optimization import checkpoint_components
 from app.engine.models.registry import registry
 from app.engine.strategies import noise_clock
 from app.engine.strategies.band_policy import BandPolicy
@@ -102,7 +103,7 @@ def test_off_is_the_same_call_and_the_same_random_stream():
 def test_off_builds_no_sampler_and_writes_no_state_file(tmp_path):
     stub = _Stub()
     assert stub.noise_sampler is None
-    assert "noise_sampler_state" not in stub._build_trainable_components()
+    assert "noise_sampler_state" not in checkpoint_components(stub)
     batch: dict = {}
     stub.make_training_noise = torch.ones_like
     stub.prepare_latents_for_training = lambda x: x
@@ -113,7 +114,7 @@ def test_off_builds_no_sampler_and_writes_no_state_file(tmp_path):
     assert "noise_draw" not in batch
     assert stub.noise_sampler_step_log() == {}
     manager = CheckpointManager(str(tmp_path))
-    path = manager.save_checkpoint(step=1, components=stub._build_trainable_components(), config=stub.config)
+    path = manager.save_checkpoint(step=1, components=checkpoint_components(stub), config=stub.config)
     assert not os.path.exists(os.path.join(path, "noise_sampler_state.pt"))
 
 
@@ -339,7 +340,7 @@ def test_checkpoint_state_a_resumed_run_draws_what_the_unbroken_run_draws(tmp_pa
     resumed: list = []
     _run_steps(first, range(6), 4, resumed)
     first.noise_sampler.set_policy(BandPolicy(9, tuple([0.125] * 8)))
-    torch.save(first._build_trainable_components()["noise_sampler_state"].state_dict(),
+    torch.save(checkpoint_components(first)["noise_sampler_state"].state_dict(),
                tmp_path / "noise_sampler_state.pt")
     second = _Stub({**config, "noise_sampler": "band_table"}, seed=123)
     second._resume_noise_sampler(str(tmp_path))
@@ -461,6 +462,15 @@ def test_the_shared_loss_applies_the_weight_without_a_declaration():
     from app.engine.core.pipeline.pipeline_base import applies_noise_weight
 
     assert applies_noise_weight(_Stub) is True
+
+
+def test_checkpoint_state_the_sampler_is_saved_beside_a_family_that_overrides_its_components():
+    trainer = _setup_shell("hidream_o1_image", {"noise_sampler": "two_phase"})
+    trainer._get_primary_model = lambda: None
+    assert "noise_sampler_state" not in trainer._build_trainable_components()
+    saved = checkpoint_components(trainer)
+    assert saved["noise_sampler_state"] is trainer.noise_sampler
+    assert set(saved) == {"unet", "noise_sampler_state"}
 
 
 def test_hidream_draws_its_fallback_sigma_through_the_shared_seam():

@@ -32,6 +32,14 @@ def noise_sampler_components(trainer: Any) -> dict[str, Any]:
     return {} if sampler is None else {NOISE_SAMPLER_STATE: sampler}
 
 
+def checkpoint_components(trainer: Any) -> dict[str, Any]:
+    """What every checkpoint saves: the family's trainable components (its
+    ``_build_trainable_components``), and the shared state beside them (the opt-in noise
+    sampler, written as ``noise_sampler_state.pt``; nothing when it is off), which no family
+    override can leave out."""
+    return {**trainer._build_trainable_components(), **noise_sampler_components(trainer)}
+
+
 def _merge_te_caches(
     base: dict[str, dict] | None, overlay: dict[str, dict] | None
 ) -> dict[str, dict]:
@@ -1019,12 +1027,7 @@ class PipelineOptimizationMixin:
         if self.config.get("train_text_encoder", False):
             for name, te in self._get_text_encoders().items():
                 comps[name] = te
-        comps.update(self._noise_sampler_components())
         return comps
-
-    def _noise_sampler_components(self) -> dict[str, Any]:
-        """The opt-in noise sampler, written as ``noise_sampler_state.pt``; nothing when it is off."""
-        return noise_sampler_components(self)
 
     def _resume_noise_sampler(self, resume_path: str) -> None:
         """Continue the noise sampler's stream and policies from ``resume_path``.

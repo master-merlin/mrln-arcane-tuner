@@ -12,6 +12,7 @@ import structlog
 import torch
 
 from app.engine.core.pipeline.hessian_estimate import estimate_hessian_diagonal
+from app.engine.core.pipeline.pipeline_optimization import checkpoint_components
 from app.engine.factories.optimizer import OptimizerFactory
 
 logger = structlog.get_logger(__name__)
@@ -901,7 +902,7 @@ class PipelineTrainMixin:
                 _ctl = getattr(self, "adaptive_controller", None)
                 self.checkpoint_manager.save_checkpoint(
                     step=completed,
-                    components=self._build_trainable_components(),
+                    components=checkpoint_components(self),
                     optimizer=self.optimizer,
                     scheduler=self.lr_scheduler,
                     scaler=self.scaler,
@@ -1475,7 +1476,7 @@ class PipelineTrainMixin:
         self._emit_status("Saving Final Checkpoint")
         self.checkpoint_manager.save_checkpoint(
             step=max_steps,
-            components=self._build_trainable_components(),
+            components=checkpoint_components(self),
             optimizer=self.optimizer,
             scheduler=self.lr_scheduler,
             scaler=self.scaler,
@@ -1538,7 +1539,7 @@ class PipelineTrainMixin:
         controller = getattr(self, "adaptive_controller", None)
         return self.checkpoint_manager.save_checkpoint(
             step=step,
-            components=self._build_trainable_components(),
+            components=checkpoint_components(self),
             optimizer=self.optimizer,
             scheduler=self.lr_scheduler,
             scaler=self.scaler,

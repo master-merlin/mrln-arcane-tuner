@@ -17,30 +17,10 @@ from __future__ import annotations
 
 import torch
 
-from app.engine.core.pipeline.noise_bands import noise_fraction_of
+from app.engine.core.pipeline.noise_bands import check_monotone, family_label, measure_fractions
 
 ROUND_TRIP_TOLERANCE = 1e-3
 CONTINUOUS_GRID_POINTS = 1025
-_MONOTONE_SLACK = 1e-6
-# Timesteps measured per add_noise call: a chunk of zeros shaped like one latent item each.
-_ELEMENTS_PER_CALL = 1 << 22
-
-
-def _family_name(trainer) -> str:
-    return getattr(trainer, "family_name", None) or type(trainer).__name__
-
-
-def _measure(trainer, timesteps: torch.Tensor, like: torch.Tensor | None) -> torch.Tensor:
-    """The noise fraction of each of ``timesteps``, float64 on the CPU, measured in float32."""
-    reference = None if like is None else like[:1].detach().to(torch.float32)
-    per_item = 1 if reference is None else max(reference[0].numel(), 1)
-    chunk = max(1, min(1024, _ELEMENTS_PER_CALL // per_item))
-    device = torch.device("cpu") if reference is None else reference.device
-    out = []
-    with torch.no_grad(), torch.autocast(device_type=device.type, enabled=False):
-        for part in timesteps.split(chunk):
-            out.append(noise_fraction_of(trainer, part, reference).detach().to("cpu", torch.float64))
-    return torch.cat(out)
 
 
 def _interp(x: torch.Tensor, xp: torch.Tensor, fp: torch.Tensor) -> torch.Tensor:
@@ -73,9 +53,13 @@ class NoiseClock:
         self._on_device: dict[torch.device, tuple[torch.Tensor, ...]] = {}
 
     @classmethod
-    def measure(cls, trainer, like: torch.Tensor | None) -> NoiseClock:
-        name = _family_name(trainer)
-        domain = getattr(trainer, "noise_clock_domain", None) or getattr(trainer, "validation_timestep_domain", None)
+    def measure(cls, trainer, like: torch.Tensor | None,
+                domain: tuple[float, float] | None = None) -> NoiseClock:
+        """The clock over ``domain``: by default the family's ``noise_clock_domain``, else its
+        ``validation_timestep_domain``."""
+        name = family_label(trainer)
+        if domain is None:
+            domain = getattr(trainer, "noise_clock_domain", None) or getattr(trainer, "validation_timestep_domain", None)
         if domain is None:
             raise ValueError(f"the {name} family declares no clock domain, so a noise sampler cannot map to it")
         low, high = float(domain[0]), float(domain[1])
@@ -84,17 +68,8 @@ class NoiseClock:
             grid = torch.arange(int(round(low)), int(round(high)) + 1, dtype=torch.long)
         else:
             grid = torch.linspace(low, high, CONTINUOUS_GRID_POINTS, dtype=torch.float32)
-        fractions = _measure(trainer, grid, like)
-
-        rising = bool(fractions[-1] >= fractions[0])
-        ordered = fractions if rising else fractions.flip(0)
-        steps = ordered[1:] - ordered[:-1]
-        if bool((steps < -_MONOTONE_SLACK).any()):
-            where = int(torch.nonzero(steps < -_MONOTONE_SLACK)[0])
-            raise ValueError(
-                f"the {name} clock over {tuple(domain)} is not monotone in noise fraction: it goes "
-                f"from {float(ordered[where]):.5f} back to {float(ordered[where + 1]):.5f}"
-            )
+        fractions = measure_fractions(trainer, grid, like)
+        check_monotone(fractions, f"the {name} clock over {(low, high)}")
         clock = cls(name, (low, high), grid, fractions, discrete)
         if not discrete:
             clock._check_round_trip(trainer, like)
@@ -103,7 +78,7 @@ class NoiseClock:
     def _check_round_trip(self, trainer, like: torch.Tensor | None) -> None:
         asked = (self._f_sorted[1:] + self._f_sorted[:-1]) / 2
         timesteps = self.timesteps_for(asked.to(torch.float32))
-        reached = _measure(trainer, timesteps, like)
+        reached = measure_fractions(trainer, timesteps, like)
         miss = (reached - asked.to(torch.float32).to(torch.float64)).abs()
         worst = int(torch.argmax(miss))
         if float(miss[worst]) > ROUND_TRIP_TOLERANCE:

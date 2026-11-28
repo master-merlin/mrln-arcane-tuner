@@ -17,16 +17,18 @@ MIN_RANGE_MASS = 1e-6
 
 class NoiseDensity:
     def __init__(self, cell_mass: torch.Tensor) -> None:
-        mass = cell_mass.detach().to(device="cpu", dtype=torch.float64).flatten()
-        if mass.numel() < 1:
+        # Checked on a Python list: a sampler builds densities while it draws, where no tensor may
+        # be read on the host as a truth value.
+        values = cell_mass.detach().to(device="cpu", dtype=torch.float64).flatten().tolist()
+        if not values:
             raise ValueError("a noise density needs at least one cell")
-        if not bool(torch.isfinite(mass).all()) or bool((mass < 0).any()):
+        if not all(math.isfinite(v) and v >= 0.0 for v in values):
             raise ValueError("a noise density's cell masses must be finite and non-negative")
-        total = float(mass.sum())
+        total = math.fsum(values)
         if total <= 0.0:
             raise ValueError("a noise density needs some mass")
-        self.cell_mass = mass / total
-        self._mass = self.cell_mass.tolist()
+        self._mass = [v / total for v in values]
+        self.cell_mass = torch.tensor(self._mass, dtype=torch.float64)
         self._cdf = [0.0]
         for value in self._mass:
             self._cdf.append(self._cdf[-1] + value)

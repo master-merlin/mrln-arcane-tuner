@@ -390,10 +390,16 @@ class PipelineTrainMixin:
     ):
         """``(timesteps, draw)`` for one micro-batch: with the noise sampler off, the family's own
         ``sample_timesteps(batch_size, latents)`` and None, and nothing else; on, the sampler's
-        noise fractions mapped to the family's measured clock, and the draw behind them."""
+        noise fractions mapped to the family's measured clock, and the draw behind them.
+
+        While a Hessian estimate replays the window's last micro-batch, every pass gets that
+        micro-batch's own draw again: the sampler's stream and the router stay untouched."""
         sampler = getattr(self, "noise_sampler", None)
         if sampler is None:
             return self.sample_timesteps(batch_size, latents), None
+        replay = self.__dict__.get("_noise_replay")
+        if replay is not None:
+            return replay
         like = prepared_latents if prepared_latents is not None else latents
         clock = self.noise_clock_for(like)
         where = self.noise_range_for_batch(latents, clock)
@@ -402,7 +408,9 @@ class PipelineTrainMixin:
         draw = sampler.draw(1 if one else batch_size, device, progress=self.training_progress(), where=where)
         if one:
             draw = _expand_draw(draw, batch_size)
-        return clock.timesteps_for(draw.fractions), draw
+        drawn = (clock.timesteps_for(draw.fractions), draw)
+        self._last_noise_draw = drawn
+        return drawn
 
     def noise_sampler_step_log(self) -> dict[str, Any]:
         """The step log's sampler labels, as Python values: none when the sampler is off."""
@@ -518,9 +526,12 @@ class PipelineTrainMixin:
             found = torch.autograd.grad(loss, reached, allow_unused=True)
             return [None if g is None else g * factor for g in found]
 
-        # These passes aren't training steps: the histogram counts only those.
+        # These passes aren't training steps: the histogram counts only those. Each pass sees
+        # the micro-batch's own noise draw again, so +eps and -eps differ only by eps.
         tracker = getattr(self, "_sigma_tracker", None)
         self._sigma_tracker = None
+        if getattr(self, "noise_sampler", None) is not None:
+            self._noise_replay = self.__dict__.get("_last_noise_draw")
         try:
             with self._prof_region("hessian_estimate"):
                 estimate = estimate_hessian_diagonal(
@@ -531,6 +542,7 @@ class PipelineTrainMixin:
                 )
         finally:
             self._sigma_tracker = tracker
+            self._noise_replay = None
 
         if estimate is None:
             self.logger.warning("sophiah_hessian_estimate_skipped", step=step)

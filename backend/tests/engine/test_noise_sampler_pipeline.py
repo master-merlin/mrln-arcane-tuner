@@ -393,6 +393,50 @@ def test_a_state_from_other_sampler_settings_is_ignored_with_a_warning(tmp_path)
     assert [c.args[0] for c in bad.logger.warning.call_args_list] == ["noise_sampler_state_unreadable_on_resume"]
 
 
+# ── SophiaH's Hessian passes ─────────────────────────────────────────────────
+
+
+class _HessianStub(_Stub):
+    def __init__(self, config):
+        super().__init__(config)
+        self.weight = torch.nn.Parameter(torch.ones(1))
+        self.weight.grad = torch.zeros(1)
+        self.optimizer = MagicMock(hessian_period=1, hessian_num_samples=2, hessian_distribution="gaussian",
+                                   param_groups=[{"params": [self.weight]}])
+        self.scaler = MagicMock()
+        self.scaler.is_enabled.return_value = False
+        self.autocast_dtype = torch.float32
+        self.use_amp = False
+        self.seen: list[torch.Tensor] = []
+        self.make_training_noise = torch.ones_like
+        self.prepare_latents_for_training = lambda x: x
+        self.prepare_noise_for_training = lambda x: x
+
+    def forward_pass(self, noisy, timesteps, emb, batch):
+        self.seen.append(timesteps.clone())
+        return noisy * self.weight
+
+
+def test_sophia_h_hessian_passes_see_the_windows_own_draw_and_leave_the_stream():
+    latents = torch.zeros(2, 4, 8, 8)
+    unbroken = _HessianStub({"noise_sampler": "two_phase"})
+    unbroken.forward_loss_step(latents, None, {}, 1)
+    unbroken.forward_loss_step(latents, None, {}, 1)
+
+    stub = _HessianStub({"noise_sampler": "two_phase"})
+    stub.forward_loss_step(latents, None, {}, 1)
+    window = stub.seen[0]
+    after_window = stub.noise_sampler.generator.get_state()
+    assert stub._hessian_for_step(0, latents, None, {}, 1) is not None
+    passes = stub.seen[1:]
+    assert len(passes) == 4  # two samples, a pair each
+    assert all(torch.equal(t, window) for t in passes)
+    assert torch.equal(stub.noise_sampler.generator.get_state(), after_window)
+    stub.forward_loss_step(latents, None, {}, 1)
+    assert torch.equal(stub.seen[-1], unbroken.seen[-1])
+    assert torch.equal(stub.noise_sampler.generator.get_state(), unbroken.noise_sampler.generator.get_state())
+
+
 # ── training_state.json ──────────────────────────────────────────────────────
 
 

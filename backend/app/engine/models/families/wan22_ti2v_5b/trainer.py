@@ -82,6 +82,9 @@ class Wan22Ti2v5bTrainer(WanTextCacheMixin, GenericTrainingPipeline):
 
     # ── Loss: exclude the pinned conditioning frame on engaged steps ──────
 
+    # The override hands its loss to the shared one, which applies a draw's importance weight.
+    applies_noise_weight = True
+
     def _compute_step_loss(
         self,
         pred: torch.Tensor,

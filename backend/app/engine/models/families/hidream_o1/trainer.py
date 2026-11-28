@@ -366,6 +366,9 @@ class HiDreamO1Trainer(GenericTrainingPipeline):
     async def _pre_cache_latents(self) -> None:
         """No-op: pixel-space families have no latents to pre-cache (Fix: Concern 1)."""
 
+    # Its own loss, which applies no importance weight (band_table fixed_target is refused).
+    applies_noise_weight = False
+
     def _compute_step_loss(
         self,
         pred: torch.Tensor,
@@ -483,9 +486,9 @@ class HiDreamO1Trainer(GenericTrainingPipeline):
             p2=PATCH_SIZE,
         )
 
-        # Sigma: the shared step's own draw (``sample_timesteps``, which it also records in the
-        # sigma statistics), or one draw here when called without it.
-        sigma = timesteps if timesteps is not None else self.sample_timesteps(patches.shape[0])
+        # Sigma: the shared step's own draw (which it also records in the sigma statistics), or
+        # one draw through the same seam here when called without it.
+        sigma = timesteps if timesteps is not None else self.draw_training_timesteps(patches.shape[0], None)[0]
         sigma_typed = sigma.to(device=patches.device, dtype=patches.dtype)
         sigma_view = sigma_typed.view(-1, 1, 1)
 

@@ -39,26 +39,17 @@ def _config_seed(config: dict) -> int | None:
         return None
 
 
-@functools.lru_cache(maxsize=None)
-def _applies_noise_weight(cls: type) -> bool:
-    """True when every override of ``_compute_step_loss`` above the shared one in ``cls``'s MRO
-    hands its loss on to it (``super()._compute_step_loss``), so the shared loss applies a noise
-    sampler's importance weight. Fails closed: an override whose source can't be read does not."""
-    import inspect
-
+def applies_noise_weight(cls: type) -> bool:
+    """Whether ``cls``'s step loss applies a noise sampler's importance weight: the shared
+    ``_compute_step_loss`` does; a class that overrides it must say so itself, with
+    ``applies_noise_weight`` in its own body (or in a subclass's), and one that says nothing does
+    not (fails closed)."""
     for klass in cls.__mro__:
-        if klass is PipelineBaseMixin:
-            return True
-        override = klass.__dict__.get("_compute_step_loss")
-        if override is None:
-            continue
-        try:
-            source = inspect.getsource(override)
-        except (OSError, TypeError):
-            return False
-        if "super()._compute_step_loss" not in source:
-            return False
-    return True  # no shared loss below, and no override that bypasses one
+        if "applies_noise_weight" in klass.__dict__:
+            return bool(klass.__dict__["applies_noise_weight"])
+        if "_compute_step_loss" in klass.__dict__:
+            return klass is PipelineBaseMixin
+    return False
 
 
 class PipelineBaseMixin(BaseTrainer):
@@ -564,7 +555,7 @@ class PipelineBaseMixin(BaseTrainer):
         if (
             noise_sampler_name(self.config) == "band_table"
             and noise_sampler_objective(self.config) == "fixed_target"
-            and not _applies_noise_weight(type(self))
+            and not applies_noise_weight(type(self))
         ):
             return (
                 f"band_table_objective fixed_target: the {self._noise_family_name()} family computes "

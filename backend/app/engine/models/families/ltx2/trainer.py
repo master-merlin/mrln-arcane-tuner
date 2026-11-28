@@ -469,6 +469,9 @@ class Ltx2Trainer(GenericTrainingPipeline):
 
     # ── Joint audio + video loss ─────────────────────────────────────────
 
+    # Its own loss, which applies no importance weight (band_table fixed_target is refused).
+    applies_noise_weight = False
+
     def _compute_step_loss(
         self,
         pred: torch.Tensor,

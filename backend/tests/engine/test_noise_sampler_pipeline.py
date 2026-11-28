@@ -420,6 +420,68 @@ def test_the_labels_name_the_sampler_and_its_objective():
     }
 
 
+# ── Who applies the importance weight ────────────────────────────────────────
+
+
+class _OwnLossThatHandsOn(_Stub):
+    """Overrides the step loss and calls the shared one, but declares nothing."""
+
+    def _compute_step_loss(self, pred, target, timesteps, batch, grad_accum):
+        return super()._compute_step_loss(pred, target, timesteps, batch, grad_accum)
+
+
+class _DeclaredOwnLoss(_OwnLossThatHandsOn):
+    applies_noise_weight = True
+
+
+def test_an_override_of_the_step_loss_that_declares_nothing_is_refused_fixed_target():
+    with pytest.raises(ValueError, match="does not apply the importance weight"):
+        _OwnLossThatHandsOn({"noise_sampler": "band_table", "band_table_objective": "fixed_target"})
+    assert _OwnLossThatHandsOn({"noise_sampler": "band_table"}).noise_sampler is not None  # reweighted
+    assert _DeclaredOwnLoss({"noise_sampler": "band_table", "band_table_objective": "fixed_target"}).noise_sampler
+
+
+@pytest.mark.parametrize(("module", "applies"), [
+    ("kandinsky5", True), ("wan22_ti2v_5b", True), ("hidream_o1", False), ("ltx2", False), ("minimax_h3", False),
+])
+def test_each_family_that_overrides_the_step_loss_declares_whether_it_applies_the_weight(module, applies):
+    import importlib
+    import inspect
+
+    from app.engine.core.pipeline.pipeline_base import applies_noise_weight
+
+    trainer_module = importlib.import_module(f"app.engine.models.families.{module}.trainer")
+    (cls,) = [c for _, c in inspect.getmembers(trainer_module, inspect.isclass)
+              if c.__module__ == trainer_module.__name__ and "_compute_step_loss" in c.__dict__]
+    assert "applies_noise_weight" in cls.__dict__
+    assert applies_noise_weight(cls) is applies
+
+
+def test_the_shared_loss_applies_the_weight_without_a_declaration():
+    from app.engine.core.pipeline.pipeline_base import applies_noise_weight
+
+    assert applies_noise_weight(_Stub) is True
+
+
+def test_hidream_draws_its_fallback_sigma_through_the_shared_seam():
+    trainer = _setup_shell("hidream_o1_image", {"noise_sampler": "two_phase"})
+
+    class Drawn(Exception):
+        pass
+
+    def seam(batch_size, latents, prepared_latents=None):
+        raise Drawn(batch_size)
+
+    def own(*_args, **_kwargs):
+        raise AssertionError("the family's own draw ran outside the seam")
+
+    trainer.draw_training_timesteps = seam
+    trainer.sample_timesteps = own
+    trainer.driver.get_primary_model = lambda: None
+    with pytest.raises(Drawn):
+        trainer.forward_pass(None, None, None, {"images": torch.zeros(2, 3, 32, 32), "captions": ["a", "b"]})
+
+
 def test_sdxl_shows_the_noise_sampler_fields_and_still_hides_the_flow_fields():
     from app.engine.core.archetypes import FLOW_TIMESTEP_FIELDS, build_field_visibility, resolve_capabilities
 

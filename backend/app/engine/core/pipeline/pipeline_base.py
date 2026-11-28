@@ -37,6 +37,14 @@ class PipelineBaseMixin(BaseTrainer):
     # a family can't be measured that way. See core/pipeline/noise_bands.py.
     validation_timestep_domain: tuple[float, float] | None = (0.0, 1000.0)
 
+    # The opt-in noise samplers' clock (strategies/noise_clock.py): the timesteps add_noise takes,
+    # when they differ from ``validation_timestep_domain`` or that is None. ``discrete_timesteps``
+    # makes the clock return whole long steps; ``one_timestep_per_batch`` draws one timestep for a
+    # whole batch, for a family whose forward takes one.
+    noise_clock_domain: tuple[float, float] | None = None
+    discrete_timesteps: bool = False
+    one_timestep_per_batch: bool = False
+
     @staticmethod
     def _reraise_resolver_failure(exc: AttributeError, *, prop: str) -> NoReturn:
         """Convert a resolver ``AttributeError`` (e.g. a family class that

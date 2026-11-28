@@ -141,9 +141,7 @@ def sampling_shell(definition, config: dict, steps: int):
     trainer.derived_config = derived
     trainer.device = torch.device("cpu")
     trainer.max_train_steps = steps
-    # As the shared setup() orders them: the opt-in noise sampler, then the family (whose router reads it).
-    trainer._setup_noise_sampler()
-    trainer._setup_family()
+    trainer._setup_sampling_and_family()  # as the shared setup() does it
     try:
         scheduler, trainer.scheduler_error = _init_scheduler(trainer), None
     except Exception as exc:  # noqa: BLE001 -- kept, re-raised on every read of the scheduler

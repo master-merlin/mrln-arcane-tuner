@@ -170,12 +170,41 @@ def test_the_clock_is_measured_after_the_noise_path_once_per_latent_shape():
     with patch.object(noise_clock.NoiseClock, "measure", staticmethod(counted)):
         small, large = torch.zeros(2, 4, 8, 8), torch.zeros(2, 4, 16, 16)
         stub.draw_training_timesteps(2, small, small)
-        stub.draw_training_timesteps(2, large, large)
         stub.draw_training_timesteps(2, small, small)
-        assert len(calls) == 2
+        assert len(calls) == 1
         PipelineLoadingMixin._init_noise_path(stub, None)
-        stub.draw_training_timesteps(2, small, small)
-        assert len(calls) == 3
+        stub.draw_training_timesteps(2, large, large)
+        assert len(calls) == 2
+
+
+class _SizeShifted(_Stub):
+    """A clock that depends on the latent's width, as a resolution shift inside add_noise would."""
+
+    family_name = "size_shifted"
+
+    def add_noise(self, latents, noise, timesteps):
+        x = timesteps.float() / 1000.0
+        shift = latents.shape[-1] / 8.0
+        s = (shift * x / (1 + (shift - 1) * x)).reshape(-1, *([1] * (latents.dim() - 1)))
+        return (1 - s) * latents + s * noise
+
+
+@pytest.mark.parametrize(("family", "measured"), [(_Stub, 1), (_SizeShifted, 2)])
+def test_an_aspect_bucket_reuses_the_clock_only_when_its_fractions_are_the_same(family, measured):
+    stub = family({"noise_sampler": "two_phase"})
+    real = noise_clock.NoiseClock.measure
+    calls = []
+
+    def counted(trainer, like):
+        calls.append(tuple(like.shape))
+        return real(trainer, like)
+
+    with patch.object(noise_clock.NoiseClock, "measure", staticmethod(counted)):
+        small, wide = torch.zeros(2, 4, 8, 8), torch.zeros(2, 4, 8, 16)
+        clock = stub.noise_clock_for(small)
+        assert (stub.noise_clock_for(wide) is clock) is (measured == 1)
+        assert stub.noise_clock_for(wide) is stub.noise_clock_for(wide)
+    assert len(calls) == measured
 
 
 class _Folded(_Stub):

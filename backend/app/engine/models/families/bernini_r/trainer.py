@@ -176,8 +176,6 @@ class BerniniRTrainer(
         pinned = None if mode == "both" else mode
         # Only a progress-dependent mode (radc) needs the estimate refreshed per interval.
         progress_dependent = self._configured_mode() == "radc"
-        # An opt-in noise sampler gives the exact P(high) at the run's progress.
-        p_high_fn = self.noise_p_high_fn(self.driver.boundary)
         router = ExpertRouter(
             boundary=self.driver.boundary,
             switch_interval=switch_interval,
@@ -188,8 +186,8 @@ class BerniniRTrainer(
                 n, torch.device("cpu"), latents=latents, progress=progress
             ),
             reference_latent_shape=self._routing_reference_shape(),
-            progress_provider=self._progress if progress_dependent or p_high_fn is not None else None,
-            p_high_fn=p_high_fn,
+            # The shared pipeline's routing arguments for an opt-in noise sampler, if one is on.
+            **{"progress_provider": self._progress if progress_dependent else None, **self.noise_router_kwargs()},
         )
         self.expert_router = router
         self.driver.set_router(router)
@@ -288,9 +286,8 @@ class BerniniRTrainer(
         return str(timestep_setting(self.config, "timestep_sampling", getattr(self, "definition", None)))
 
     def _progress(self) -> float:
-        """``global_step / max_train_steps`` exactly as ``pipeline_base`` computes it."""
-        max_steps = getattr(self, "max_train_steps", 1)
-        return getattr(self, "global_step", 0) / max(max_steps, 1)
+        """The run's progress (``training_progress``)."""
+        return self.training_progress()
 
     def _factory_config(self) -> dict:
         """The trainer's config carrying this DiT's patchified-token factor (2x2 patches)."""

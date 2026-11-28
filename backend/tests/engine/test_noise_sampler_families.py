@@ -116,7 +116,20 @@ _STATE_KEYS = {
 }
 
 
-def test_a_router_without_p_high_fn_saves_the_state_it_saved_before():
+class _HighShare:
+    """A density over the noise fraction with ``p`` of its mass above 0.875, flat on each side."""
+
+    def __init__(self, p: float):
+        self.p = p
+
+    def mass(self, lo: float, hi: float) -> float:
+        def part(a, b, share):
+            return max(min(hi, b) - max(lo, a), 0.0) / (b - a) * share
+
+        return part(0.0, 0.875, 1 - self.p) + part(0.875, 1.0, self.p)
+
+
+def test_a_router_without_a_noise_density_saves_the_state_it_saved_before():
     router = ExpertRouter(0.875, timestep_cfg={"timestep_sampling": "uniform"}, mc_samples=1000)
     router.choose_expert(1)
     router.expert_for_batch((1, 16, 2, 4, 4))
@@ -124,7 +137,7 @@ def test_a_router_without_p_high_fn_saves_the_state_it_saved_before():
     assert router.decision_probability is None
 
 
-def test_a_router_without_p_high_fn_still_estimates_in_its_constructor():
+def test_a_router_without_a_noise_density_still_estimates_in_its_constructor():
     calls = []
 
     def draw(n):
@@ -139,22 +152,48 @@ def test_a_router_without_p_high_fn_still_estimates_in_its_constructor():
     assert router.p_high == again.p_high
 
 
-def test_a_router_with_p_high_fn_draws_nothing_and_keeps_its_block_probabilities():
+def test_a_router_with_a_noise_density_draws_nothing_and_keeps_its_block_probabilities():
     def refuse(*_args, **_kwargs):
         raise AssertionError("the estimate drew")
 
     with patch.object(TimestepSampler, "sample_scaled", refuse):
         router = ExpertRouter(0.875, timestep_cfg={"timestep_sampling": "uniform"}, timestep_draw=refuse,
-                              p_high_fn=lambda progress, shape: 0.3)
-        assert router.p_high == 0.3
+                              noise_density=lambda progress: _HighShare(0.3))
+        assert router.p_high == pytest.approx(0.3)
         router.choose_expert(1)
         router.expert_for_batch((1, 4))
-    assert router.decision_probability == 0.3
+    assert router.decision_probability == pytest.approx(0.3)
     state = router.state_dict()
-    assert state["block_p"] == {1: 0.3}
-    other = ExpertRouter(0.875, timestep_cfg={"timestep_sampling": "uniform"}, p_high_fn=lambda p, s: 0.5)
+    assert state["block_p"] == {1: pytest.approx(0.3)}
+    other = ExpertRouter(0.875, timestep_cfg={"timestep_sampling": "uniform"},
+                         noise_density=lambda progress: _HighShare(0.5))
     other.load_state_dict(state)
-    assert other.decision_probability == 0.3
+    assert other.decision_probability == pytest.approx(0.3)
+
+
+def test_the_router_routes_a_batch_on_its_clock_and_works_its_ranges_out_once():
+    router = ExpertRouter(0.875, timestep_cfg={"timestep_sampling": "uniform"},
+                          noise_density=lambda progress: _HighShare(0.125))
+    clock = _StubClock()
+    calls = []
+    real = clock.fractions_of
+    clock.fractions_of = lambda t: calls.append(t) or real(t)
+    router.choose_expert(0)
+    lo, hi, probability, run_lo, run_hi = router.range_for_batch(clock, (1, 16, 2, 4, 4))
+    assert (run_lo, run_hi) == (0.2, 1.0)
+    expert = router.active_expert
+    assert (lo, hi) == ((0.875, 1.0) if expert == HIGH else (0.2, 0.875))
+    p_high = 0.125 / 0.8  # a uniform density's mass above the boundary over its mass on [0.2, 1)
+    assert router.decision_probability == pytest.approx(p_high)
+    assert probability == pytest.approx(p_high if expert == HIGH else 1 - p_high)
+    for step in range(1, 5):
+        router.choose_expert(step)
+        router.range_for_batch(clock, (1, 16, 2, 4, 4))
+    assert len(calls) == 1
+    pinned = ExpertRouter(0.875, timestep_cfg={"timestep_sampling": "uniform"}, pinned_expert="high",
+                          noise_density=lambda progress: _HighShare(0.125))
+    assert pinned.range_for_batch(clock, None) == (0.875, 1.0, 1.0, 0.875, 1.0)
+    assert pinned.trained_experts == (HIGH,)
 
 
 # ── Dual experts through their trainers ──────────────────────────────────────

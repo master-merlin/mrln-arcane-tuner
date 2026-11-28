@@ -168,9 +168,8 @@ class HiDreamO1Trainer(GenericTrainingPipeline):
     # ── Sigma: the shared factory, pixel-space bounds ────────────────────
 
     def _progress(self) -> float:
-        """``global_step / max_train_steps`` exactly as ``pipeline_base`` computes it."""
-        max_steps = getattr(self, "max_train_steps", 1)
-        return getattr(self, "global_step", 0) / max(max_steps, 1)
+        """The run's progress (``training_progress``)."""
+        return self.training_progress()
 
     def _effective_timestep_config(self) -> tuple[str, str, float, dict[str, Any]]:
         """``(configured, effective, res_influence, factory_config)``; warns once per job.

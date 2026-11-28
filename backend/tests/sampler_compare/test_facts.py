@@ -307,6 +307,15 @@ def test_sdxl_with_a_timestep_mode_arm_is_refused_naming_why():
         facts.facts_here("sdxl_base_1.0", {"lab": {**LAB, "logit_normal_mu": 0.5}, "own": {}})
 
 
+@pytest.mark.parametrize("key", ["timestep_sampling", "logit_normal_mu", "logit_normal_mean"])
+def test_an_arm_with_a_noise_sampler_and_a_timestep_key_is_refused(key):
+    with pytest.raises(ValueError, match=rf"arm lab sets noise_sampler band_table together with {key}"):
+        facts.facts_here("moss-image-base", {"lab": {**LAB, key: "uniform" if key == "timestep_sampling" else 0.5},
+                                             "own": {}})
+    # Off with timestep keys is an ordinary arm.
+    facts.facts_here("moss-image-base", {"a": {"noise_sampler": "off", "timestep_sampling": "uniform"}, "b": {}})
+
+
 @pytest.mark.parametrize("definition_id", ["hidream_o1_image", "wan2.2-t2v-a14b", "wan2.2-i2v-a14b", "bernini-r-14b"])
 def test_dual_expert_and_pixel_space_definitions_stay_refused_with_the_products_reason(definition_id):
     with pytest.raises(ValueError, match="Validation is unavailable for the .+ family in this version"):

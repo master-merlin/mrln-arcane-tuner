@@ -1038,18 +1038,27 @@ class PipelineOptimizationMixin:
         if sampler is None:
             return
         state_path = os.path.join(resume_path, f"{NOISE_SAMPLER_STATE}.pt")
+
+        def afresh(event: str, why: str, **fields: Any) -> None:
+            # The job log says it too, as setup's warnings do: the user reads that one.
+            self.logger.warning(event, path=state_path, **fields)
+            log_writer = getattr(self, "_log_writer", None)
+            if log_writer:
+                log_writer.log(f"Warning: the noise sampler's saved state {why} ({state_path}); "
+                               "the noise sampler starts afresh from its settings")
+
         if not os.path.exists(state_path):
-            self.logger.warning("noise_sampler_state_missing_on_resume", path=state_path)
+            afresh("noise_sampler_state_missing_on_resume", "is missing")
             return
         try:
             saved = torch.load(state_path, map_location="cpu", weights_only=True)
         except Exception as e:  # noqa: BLE001 - a fresh state, said aloud
-            self.logger.warning("noise_sampler_state_unreadable_on_resume", path=state_path, error=str(e))
+            afresh("noise_sampler_state_unreadable_on_resume", "cannot be read", error=str(e))
             return
         try:
             sampler.load_state_dict(saved)
         except (KeyError, TypeError, ValueError, RuntimeError) as e:
-            self.logger.warning("noise_sampler_state_mismatch_on_resume", path=state_path, error=str(e))
+            afresh("noise_sampler_state_mismatch_on_resume", "is from other sampler settings", error=str(e))
             return
         self.logger.info(
             "noise_sampler_state_restored",

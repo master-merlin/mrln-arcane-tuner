@@ -147,8 +147,8 @@ class ExpertRouter:
         self._progress_provider = progress_provider
         self._noise_density = noise_density
         # With noise_density: the probability each decided block compared its uniform with (none
-        # until a batch's clock is known; the constructor's is provisional), the last batch's
-        # clock, and each clock's expert ranges.
+        # until a batch's clock is known; the constructor's is provisional), the clock of the
+        # batch that decided the step, and each clock's expert ranges.
         self._block_p: dict[int, float] = {}
         self._noise_clock: Any = None
         self._noise_ranges: dict[Any, dict[str, tuple[float, float]]] = {}
@@ -296,7 +296,8 @@ class ExpertRouter:
 
     def _noise_p_high(self, progress: float) -> float:
         """The density's exact mass above the boundary over its mass on the reachable range of
-        the last batch's clock (``[0, 1)``, the boundary as a fraction, while none is known)."""
+        the clock of the batch that decided the step (``[0, 1)``, the boundary as a fraction,
+        while none is known)."""
         density = self._noise_density(progress)
         if self._noise_clock is None:
             lo, hi, boundary = 0.0, 1.0, self.boundary_frac
@@ -313,7 +314,11 @@ class ExpertRouter:
         the range the step's expert draws in, the chance its routing chose it, and the range the
         whole run draws in. The step's first batch decides the expert (:meth:`expert_for_batch`)
         on this clock; a pinned expert's range is the whole run's, chosen with probability 1."""
-        self._noise_clock = clock
+        if self.pinned_expert is not None or self._step_expert is None:
+            # The batch that decides the step keeps its clock for the step: the probability its
+            # decision compared with, and the next boundary's prediction, are read off it. A later
+            # micro-batch still draws in its expert's range on its own clock.
+            self._noise_clock = clock
         expert = self.expert_for_batch(latent_shape)
         expert_lo, expert_hi = self.expert_ranges(clock)[expert]
         if self.pinned_expert is not None:

@@ -95,7 +95,17 @@ def test_warm_plus_transition_above_one_is_refused():
     datasets = [{"dataset_name": "d"}]
     BaseTrainingConfig(datasets=datasets, two_phase_warm_fraction=0.5, two_phase_transition_fraction=0.5)
     with pytest.raises(ValidationError, match="two_phase"):
-        BaseTrainingConfig(datasets=datasets, two_phase_warm_fraction=0.6, two_phase_transition_fraction=0.5)
+        BaseTrainingConfig(datasets=datasets, noise_sampler="two_phase", two_phase_warm_fraction=0.6,
+                           two_phase_transition_fraction=0.5)
+
+
+@pytest.mark.parametrize("sampler", ["off", "band_table"])
+def test_warm_plus_transition_is_checked_only_for_two_phase(sampler):
+    from app.engine.models.base import BaseTrainingConfig
+
+    config = BaseTrainingConfig(datasets=[{"dataset_name": "d"}], noise_sampler=sampler,
+                                two_phase_warm_fraction=0.6, two_phase_transition_fraction=0.5)
+    assert config.two_phase_warm_fraction == 0.6
 
 
 def test_a_setting_is_the_configs_then_the_familys_then_the_schemas():

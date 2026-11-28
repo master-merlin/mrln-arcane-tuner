@@ -23,7 +23,7 @@ from app.engine.core.pipeline.validation_split import setting_bounds
 from app.engine.core.video_contract import apply_video_contract, resolve_video_profile
 from app.engine.models.base import BaseTrainingConfig
 from app.engine.models.registry import registry
-from app.engine.strategies.timestep_keys import NOISE_SAMPLER_KEYS, noise_sampler_name
+from app.engine.strategies.timestep_keys import NOISE_SAMPLER_KEYS, noise_sampler_name, noise_sampler_setting
 from app.engine.strategies.timestep_sampling import (
     TIMESTEP_PARAMETERS,
     TimestepSampler,
@@ -391,7 +391,7 @@ def _map(definition, sampler: SamplerSpec, resolution: int, opts: MapOptions, ca
             own_draw = not caps.get("supports_flow_timestep_sampling", True)
             if noise_sampler_name(trainer.config) != "off":
                 # An opt-in noise sampler replaces the family's draw on every family.
-                sampler_config = {key: trainer.config.get(key) for key in NOISE_SAMPLER_KEYS}
+                sampler_config = {key: noise_sampler_setting(trainer.config, key) for key in NOISE_SAMPLER_KEYS}
             elif own_draw:
                 sampler_config = {"timestep_sampling": OWN_DRAW}
             else:

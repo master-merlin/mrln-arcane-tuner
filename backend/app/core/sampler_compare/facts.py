@@ -104,8 +104,8 @@ def _own_draw(definition: Any) -> bool:
 def refusal(definition: Any, arms: dict[str, dict], *, own_draw: bool | None = None) -> str | None:
     """Why no comparison can train ``definition`` with ``arms``, or None: the product's own
     checks, as its trainer would make them once the weights are loaded. A definition whose trainer
-    draws its own timesteps takes no timestep key (a noise sampler, or no setting, it takes), and
-    every arm measures validation loss, which ``validation_split.refusal_reason`` refuses without
+    draws its own timesteps takes no timestep key (a noise sampler, or no setting, it takes), an
+    arm with a noise sampler on sets no timestep key either, and every arm measures validation loss, which ``validation_split.refusal_reason`` refuses without
     the trainer's ``validation_timestep_domain``. ``own_draw``: :func:`_own_draw`, when the
     caller has it already."""
     from app.engine.core.noise_map import NO_FLOW_SAMPLING
@@ -118,6 +118,13 @@ def refusal(definition: Any, arms: dict[str, dict], *, own_draw: bool | None = N
             if keys:
                 return (f"{definition.id} {NO_FLOW_SAMPLING}; arm {arm} sets {', '.join(keys)}, "
                         "which it does not take")
+    for arm, settings in arms.items():
+        # A noise sampler replaces the family's draw, so its timestep keys would go unread.
+        sampler = settings.get("noise_sampler", "off")
+        keys = sorted(set(settings) & TIMESTEP_KEYS)
+        if sampler not in (None, "off") and keys:
+            return (f"arm {arm} sets noise_sampler {sampler} together with {', '.join(keys)}, which no "
+                    "draw reads while a noise sampler is on; leave those out or set noise_sampler off")
     family = registry.get_family_class(definition.family)(definition, {})
     trainer = family.get_trainer_class()
     return validation_split.refusal_reason(getattr(family, "family_name", None) or definition.family,

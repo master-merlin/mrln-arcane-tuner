@@ -706,7 +706,9 @@ class BaseTrainingConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_two_phase_spans(self) -> "BaseTrainingConfig":
-        if self.two_phase_warm_fraction + self.two_phase_transition_fraction > 1.0 + 1e-9:
+        # Only two_phase reads the spans: another sampler's hidden fields never block a save.
+        if (self.noise_sampler == "two_phase"
+                and self.two_phase_warm_fraction + self.two_phase_transition_fraction > 1.0 + 1e-9):
             raise ValueError(
                 "two_phase_warm_fraction plus two_phase_transition_fraction must be at most 1 "
                 f"(got {self.two_phase_warm_fraction} + {self.two_phase_transition_fraction})"

@@ -248,6 +248,37 @@ class _StubClock:
         return timesteps.float() / 1000.0
 
 
+class _SquaredClock:
+    """Reachable range [0, 1) on a clock whose fraction is ``(t / 1000) ** 2``."""
+
+    fraction_range = (0.0, 1.0)
+    discrete = False
+
+    def timesteps_for(self, fractions):
+        return fractions.sqrt() * 1000.0
+
+    def fractions_of(self, timesteps):
+        return (timesteps.float() / 1000.0) ** 2
+
+
+def test_per_step_state_vs_per_batch_input_the_deciding_batch_keeps_its_clock_for_the_step():
+    router = ExpertRouter(0.875, timestep_cfg={"timestep_sampling": "uniform"},
+                          noise_density=lambda progress: _HighShare(0.125))
+    first, second = _StubClock(), _SquaredClock()
+    router.choose_expert(0)
+    deciding = router.range_for_batch(first, (1, 16, 2, 4, 4))
+    later = router.range_for_batch(second, (1, 16, 2, 8, 8))
+    expert = router.active_expert
+    # One routing chance for the whole step: the one its decision compared its uniform with.
+    assert later[2] == deciding[2]
+    # Each micro-batch draws on its own side of the boundary timestep, on its own clock.
+    boundary = 0.875 ** 2
+    assert later[:2] == ((boundary, 1.0) if expert == HIGH else (0.0, boundary))
+    assert later[3:] == (0.0, 1.0)
+    # The step's next prediction reads the clock that decided it, not the last batch's.
+    assert router.estimate_p_high(0.0) == pytest.approx(0.125 / 0.8)
+
+
 def test_the_first_batch_redecides_the_block_with_the_measured_range():
     trainer = _shell(WAN, {"noise_sampler": "band_table", "band_table_objective": "fixed_target"})
     router = trainer.expert_router

@@ -393,6 +393,19 @@ def test_a_state_from_other_sampler_settings_is_ignored_with_a_warning(tmp_path)
     assert [c.args[0] for c in bad.logger.warning.call_args_list] == ["noise_sampler_state_unreadable_on_resume"]
 
 
+@pytest.mark.parametrize("where", ["nowhere", "bad", "other"])
+def test_a_noise_sampler_state_that_cannot_be_restored_is_said_in_the_job_log(tmp_path, where):
+    (tmp_path / "bad").mkdir()
+    (tmp_path / "bad" / "noise_sampler_state.pt").write_bytes(b"not a torch file")
+    (tmp_path / "other").mkdir()
+    torch.save(_band(table=SKEWED).noise_sampler.state_dict(), tmp_path / "other" / "noise_sampler_state.pt")
+    stub = _band()
+    stub._log_writer = MagicMock()
+    stub._resume_noise_sampler(str(tmp_path / where))
+    (message,) = [c.args[0] for c in stub._log_writer.log.call_args_list]
+    assert "noise sampler" in message and "starts afresh" in message
+
+
 # ── SophiaH's Hessian passes ─────────────────────────────────────────────────
 
 

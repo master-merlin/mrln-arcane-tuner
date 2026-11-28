@@ -55,6 +55,39 @@ class LinearFamily:
         return self.scale * ((1.0 - fraction) if self.reversed else fraction)
 
 
+def flush_of(means, counts=None, kind="mse", seconds=0.25, bucket="512x512x1") -> dict:
+    """An observer flush whose band ``b`` has ``counts[b]`` items of mean training loss ``means[b]``."""
+    counts = list(counts) if counts is not None else [10] * len(means)
+    return {
+        "bands": len(means), "outside": 0, "loss_kind": kind,
+        "buckets": {bucket: {"count": counts, "loss_sum": [m * c for m, c in zip(means, counts)],
+                             "seconds": [seconds] * len(means)}},
+    }
+
+
+def stream(loss, count=60, images=6, draws=2, bands=8, every=100, skip=(), flush=None, keys=None):
+    """``(record, flush)`` for each pass ``n`` in ``range(count)`` not in ``skip``, at step ``n * every``.
+
+    ``loss(n, image, draw, band)`` gives each held-out loss (None for a non-finite one);
+    ``flush(n)`` the training sums handed over with pass ``n`` (default: a flat training loss);
+    ``keys(n)`` the image keys of pass ``n`` (default: the same keys every pass).
+    """
+    centres = [(b + 0.5) / bands for b in range(bands)]
+    out = []
+    for n in range(count):
+        if n in skip:
+            continue
+        names = keys(n) if keys is not None else [f"img{i}" for i in range(images)]
+        record = {
+            "step": n * every, "band_centres": list(centres), "image_keys": list(names), "noise_draws": draws,
+            "seconds": 1.0 + 0.01 * n,
+            "image_band_loss": [[[loss(n, i, d, b) for b in range(bands)] for d in range(draws)]
+                                for i in range(images)],
+        }
+        out.append((record, flush(n) if flush is not None else flush_of([1.0] * bands)))
+    return out
+
+
 _READS = ("item", "cpu", "tolist", "numpy", "__float__", "__int__", "__bool__")
 
 

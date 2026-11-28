@@ -333,6 +333,69 @@ of 4096 tokens or more draws around `0.05`, and one of 256 tokens or fewer aroun
 `0.35`. The loss of such a run reads differently from an earlier version's for
 that reason alone.
 
+### Opt-in noise samplers
+
+**What.** `noise_sampler` (in Training Dynamics) is off by default, and off
+changes nothing: the run draws with `timestep_sampling` exactly as before, the
+same timesteps from the same random numbers, with no sampler state saved and
+the checkpoint's training state byte for byte what it was. Set it to `two_phase` or `band_table` and that sampler replaces
+`timestep_sampling` for the run (the log says so once, at the start). Either
+one draws a noise fraction, `0` clean and `1` pure noise, the same coordinate
+the validation bands use, and the run turns it into the model's own timestep
+on a clock measured from the model's own noising. So the same numbers train
+the same noise levels on every model, SDXL included.
+
+**`two_phase`.** Starts middle-heavy and ends flat. For the first
+`two_phase_warm_fraction` of the run (default `0.3`) it draws from a
+logit-normal centred on the middle of the noise range, its width set by
+`two_phase_middle_width` (default `1.0`; at `1.0` about 73% of draws land
+between `0.25` and `0.75`). Over the next `two_phase_transition_fraction`
+(default `0.3`) it mixes in a uniform draw step by step, up to the share
+`two_phase_end_uniform` (default `1.0`, fully uniform), and keeps that mix to
+the end. The two fractions together can't exceed 1.
+
+**`band_table`.** Draws each validation band (`validation_timestep_bands`,
+clean to noisy) with the probability its table gives, uniformly inside the
+band. `band_table` takes one number per band; they must sum to 1 and none may
+be below `band_table_floor` (default `0.01`), so no band stops training.
+Leave it empty for a uniform table.
+
+**The two objectives.** `band_table_objective` says what the table means:
+- `reweighted` (default): the table changes what training optimizes. A band
+  drawn twice as often weighs twice as much in the loss.
+- `fixed_target`: the configured table is the objective, and each draw carries
+  an importance weight (the table's probability over the probability it was
+  drawn with), so a different drawing policy changes only where the samples
+  land, not what the run optimizes. The weight is neither clipped nor
+  normalised, so a rarely drawn band gives large weights; on the noise range a
+  model really draws in (a clock that never reaches pure noise, one expert's
+  range) the weight is taken over that range.
+
+Every step's log line names the sampler and the objective, and the LoRA's
+metadata carries both (`ss_noise_sampler`, `ss_noise_sampler_objective`), so a
+file says how it was trained. A checkpoint keeps the sampler's random stream
+and its table, so a resumed run draws what the unbroken run would have. A
+resume under other sampler settings logs a warning and starts the sampler
+afresh.
+
+**On WAN 2.2 A14B and Bernini-R,** the high-noise expert trains as often as
+the sampler's density puts mass above the expert boundary, worked out exactly
+from the density, and each expert draws only in its own range.
+
+**What it refuses.** At the start, `fixed_target` on HiDream-O1, LTX-2 and
+MiniMax-H3: those families compute their own step loss and don't apply the
+weight (`reweighted` works on them). A table of the wrong length, below the
+floor, or not summing to 1 is refused before training. At the first step, a
+table with next to no mass in the noise range the model can reach, or in one
+trained expert's range, is refused, naming that range.
+
+**Measuring it.** `backend\scripts\noise_coordinate_map.py` shows, per model
+and phase, how the draws of `--sampler two_phase` or `--sampler band_table`
+spread over the validation bands; `compare_samplers.py` takes the
+`noise_sampler` keys as arm settings (on SDXL as well, which takes no
+`timestep_sampling` arm). No default changed: both samplers are new options
+to measure, not a recommendation.
+
 ### Held-out validation
 
 To compare training settings, turn on `validation_enabled` under **Advanced
@@ -615,6 +678,9 @@ this list.
 ### Training Dynamics
 
 <!-- schema-explainers:STRATEGY start -->
+- **Band Table** (`band_table`) — From the schema: Probability of each validation band, clean to noisy, one per band (empty = uniform); it must sum to 1 and keep every band at or above the floor. Default `None`.
+- **Band Table Floor** (`band_table_floor`) — From the schema: Smallest probability any band may have, so no band starves. Default `0.01` (range 0.001 to 0.5, step 0.005).
+- **Band Table Objective** (`band_table_objective`) — From the schema: reweighted: the table changes what training optimizes; fixed_target: an importance weight keeps the objective of the table on the run's range under any policy. Default `reweighted` (choices: `reweighted`, `fixed_target`).
 - **Bucketing Mode** (`bucketing_mode`) — How images are assigned to resolution buckets. Placeholder: {bucketing_mode} *(schema: Kohya: single best resolution per image. Multi: image appears at every qualifying resolution (more latent diversity).)*. Default `kohya` (choices: `kohya`, `multi`).
 - **Control Resolution** (`control_resolution`) — From the schema: Base resolution for control images in paired edit training (0 = follow the target's bucket). Qwen-Edit recommends 1024. Default `0` (range 0 to 2048, step 64).
 - **Guidance target** (`distillation_guidance_scale`) — From the schema: Contrastive guidance: the target is u + s*(v - u), u the blank-prompt prediction; 1 trains as without guidance (empty = the model's default). Default `None` (range 1.0 to 10.0, step 0.1).
@@ -631,6 +697,7 @@ this list.
 - **Max Train Steps** (`max_train_steps`) — Total number of optimizer steps before training ends. Placeholder: {max_train_steps} *(schema: Maximum number of steps)*. Default `1000` (min 1, step 100).
 - **Mode Scale** (`mode_scale`) — Higher values increase emphasis on mid-range timesteps. Placeholder: {mode_scale} *(schema: Scale for mode sampling (>1 = more mid-range emphasis))*. Default `1.5` (range 1.0 to 5.0, step 0.1).
 - **Model Shift Std** (`model_shift_std`) — From the schema: Std of the logit-normal draw for model_shift timestep sampling. Default `1.0` (range 0.1 to 3.0, step 0.1).
+- **Noise Sampler** (`noise_sampler`) — From the schema: Opt-in training noise sampler: off keeps timestep_sampling; two_phase starts middle-biased and turns uniform; band_table draws each validation band with the table's probability. Default `off` (choices: `off`, `two_phase`, `band_table`).
 - **Persist Embeddings** (`persist_embeddings`) — Include the text embedding cache manifest in checkpoints for seamless resume. Placeholder: {persist_embeddings} *(schema: Store embedding cache manifest in checkpoints for resume)*. Default `True`.
 - **Persist Latents** (`persist_latents`) — Include the latent cache manifest in checkpoints for seamless resume. Placeholder: {persist_latents} *(schema: Store latent cache manifest in checkpoints for resume)*. Default `True`.
 - **Radc End** (`radc_end`) — Where the noise emphasis ends at the final training step, on the model's noise scale (0 = clean). Placeholder: {radc_end} *(schema: Noise focus at training end, on the model's own noise scale (low = detail refinement))*. Default `0.2` (range 0.0 to 1.0, step 0.05).
@@ -644,6 +711,10 @@ this list.
 - **Timestep Sampling** (`timestep_sampling`) — Distribution used to sample noise timesteps during training. Placeholder: {timestep_sampling} *(schema: Timestep sampling strategy for training (HiDream-O1 runs flux_shift/model_shift as uniform and ignores radc_res_influence; SDXL hides it))*. Default `logit_normal` (choices: `logit_normal`, `uniform`, `sigmoid`, `cosmap`, `mode`, `flux_shift`, `radc`, `model_shift`, `fixed_sigmas`).
 - **Timestep Uniform Prob** (`timestep_uniform_prob`) — From the schema: Fraction of timesteps drawn uniformly (mixed into shifted modes). Default `0.1` (range 0.0 to 1.0, step 0.05).
 - **Train Batch Size** (`train_batch_size`) — Number of images processed per GPU in each forward pass. Placeholder: {train_batch_size} *(schema: Batch size)*. Default `1` (range 1 to 32, step 1).
+- **Two Phase End Uniform** (`two_phase_end_uniform`) — From the schema: Uniform share of the draw after the transition (1 = fully uniform). Default `1.0` (range 0.0 to 1.0, step 0.05).
+- **Two Phase Middle Width** (`two_phase_middle_width`) — From the schema: Width of the middle-biased (logit-normal) phase; smaller is more focused. Default `1.0` (range 0.1 to 3.0, step 0.1).
+- **Two Phase Transition Fraction** (`two_phase_transition_fraction`) — From the schema: Share of the run across which the draw moves from middle-biased to its end mix. Default `0.3` (range 0.0 to 1.0, step 0.05).
+- **Two Phase Warm Fraction** (`two_phase_warm_fraction`) — From the schema: Share of the run drawn middle-biased before the transition starts. Default `0.3` (range 0.0 to 1.0, step 0.05).
 - **Use Cached Embeddings** (`use_cached_embeddings`) — Re-use text embedding cache from the checkpoint instead of re-encoding all captions. Placeholder: {use_cached_embeddings} *(schema: Re-use embedding cache from prior run (only encode new captions))*. Default `False`.
 - **Use Cached Latents** (`use_cached_latents`) — Re-use latent cache from the checkpoint instead of re-encoding all images. Placeholder: {use_cached_latents} *(schema: Re-use latent cache from prior run (only encode new/changed images))*. Default `False`.
 <!-- schema-explainers:STRATEGY end -->

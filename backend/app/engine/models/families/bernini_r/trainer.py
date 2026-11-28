@@ -107,6 +107,8 @@ class BerniniRTrainer(
 
     # Two experts, each for its own part of the noise range.
     validation_timestep_domain = None
+    # The clock an opt-in noise sampler maps to (each expert draws in its own part of it).
+    noise_clock_domain = (0.0, 1000.0)
 
     # ── Timestep-sampling constants (upstream ``bernini/training/data.py``) ──
     # The family's mode (``mode``) and SD3 mode weighting scale (1.29: recon §4 leaves
@@ -174,6 +176,8 @@ class BerniniRTrainer(
         pinned = None if mode == "both" else mode
         # Only a progress-dependent mode (radc) needs the estimate refreshed per interval.
         progress_dependent = self._configured_mode() == "radc"
+        # An opt-in noise sampler gives the exact P(high) at the run's progress.
+        p_high_fn = self.noise_p_high_fn(self.driver.boundary)
         router = ExpertRouter(
             boundary=self.driver.boundary,
             switch_interval=switch_interval,
@@ -184,7 +188,8 @@ class BerniniRTrainer(
                 n, torch.device("cpu"), latents=latents, progress=progress
             ),
             reference_latent_shape=self._routing_reference_shape(),
-            progress_provider=self._progress if progress_dependent else None,
+            progress_provider=self._progress if progress_dependent or p_high_fn is not None else None,
+            p_high_fn=p_high_fn,
         )
         self.expert_router = router
         self.driver.set_router(router)

@@ -56,6 +56,8 @@ class MiniMaxH3ImageTrainer(GenericTrainingPipeline):
     # The transformer's clock: t = 1 - sigma in [0, 1], t = 1 clean.
     timesteps_count_clean_fraction = True
     validation_timestep_domain = (0.0, 1.0)
+    # Its driver draws one sigma for the whole batch and picks one head from t[0].
+    one_timestep_per_batch = True
 
     # ── Setup ─────────────────────────────────────────────────────────────
 

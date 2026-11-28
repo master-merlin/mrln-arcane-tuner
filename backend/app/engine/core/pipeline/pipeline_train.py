@@ -24,6 +24,13 @@ def _sliding_window_frames(target_frames: int, temporal_downscale: int) -> int:
     return LatentManager.latent_frames(int(target_frames), int(temporal_downscale))
 
 
+# A dual-expert router's two experts (``models/families/wan22/expert_router.py``'s names).
+_HIGH = "high"
+_LOW = "low"
+# An expert range with less of the sampler's mass than this is refused at the first draw.
+_MIN_EXPERT_MASS = 1e-6
+
+
 def _expand_draw(draw, batch_size: int):
     """One draw for a family that takes one timestep per batch, repeated for every item."""
     from dataclasses import replace
@@ -332,11 +339,76 @@ class PipelineTrainMixin:
     def noise_range_for_batch(self, latents: torch.Tensor | None, clock):
         """Where this batch draws: the clock's reachable range, chosen with probability 1.
 
-        A dual-expert family routes the batch here and returns its expert's range."""
+        A dual-expert family (one with an ``expert_router``) routes the batch here: it draws in
+        its expert's range, exactly, chosen with the router's decision probability, the run's
+        range the clock's reachable one; a pinned expert's range is the whole run's."""
         from app.engine.strategies.noise_samplers import NoiseRange
 
         lo, hi = clock.fraction_range
-        return NoiseRange(lo, hi)
+        router = getattr(self, "expert_router", None)
+        if router is None:
+            return NoiseRange(lo, hi)
+        shape = None if latents is None else (1, *(int(d) for d in tuple(latents.shape)[1:]))
+        # The router's p_high_fn reads the clock for this shape while it routes the batch.
+        self.__dict__.setdefault("_noise_clock_by_latent_shape", {})[shape] = clock
+        ranges = self._expert_noise_ranges(router.boundary_scaled, clock)
+        trained = (router.pinned_expert,) if router.pinned_expert else tuple(ranges)
+        progress = self._noise_progress()
+        for expert in trained:
+            expert_lo, expert_hi = ranges[expert]
+            mass = self.noise_sampler.density(progress).mass(expert_lo, expert_hi)
+            if mass < _MIN_EXPERT_MASS:
+                raise ValueError(
+                    f"noise_sampler {self.noise_sampler.name} has no mass in the {expert} expert's noise "
+                    f"range [{expert_lo:.4f}, {expert_hi:.4f}) of the {self._noise_family_name()} family "
+                    f"(mass {mass:.3g})"
+                )
+        self.driver.route_for_batch(latents)
+        expert = router.expert_for_batch(None if latents is None else latents.shape)
+        expert_lo, expert_hi = ranges[expert]
+        if router.pinned_expert:
+            return NoiseRange(expert_lo, expert_hi)
+        p_high = router.decision_probability
+        if p_high is None:
+            p_high = self._noise_p_high(router.boundary_frac, router.boundary_scaled, progress, shape)
+        probability = p_high if expert == _HIGH else 1.0 - p_high
+        return NoiseRange(expert_lo, expert_hi, probability, lo, hi)
+
+    @staticmethod
+    def _expert_noise_ranges(boundary_timestep: float, clock) -> dict[str, tuple[float, float]]:
+        """Each expert's noise-fraction range on ``clock``: high from the boundary up."""
+        lo, hi = clock.fraction_range
+        boundary = float(clock.fractions_of(torch.tensor([float(boundary_timestep)]))[0])
+        boundary = min(max(boundary, lo), hi)
+        return {_HIGH: (boundary, hi), _LOW: (lo, boundary)}
+
+    def _noise_p_high(self, boundary: float, boundary_timestep: float, progress: float, shape) -> float:
+        """The exact chance of the high expert under the sampler's density at ``progress``: its
+        mass above the boundary over its mass on the reachable range of the clock cached for
+        ``shape`` (``[0, 1)`` with the boundary as a fraction while none is; this never
+        measures one)."""
+        clock = self.__dict__.get("_noise_clock_by_latent_shape", {}).get(
+            None if shape is None else (1, *(int(d) for d in tuple(shape)[1:]))
+        )
+        if clock is None:
+            lo, hi = 0.0, 1.0
+        else:
+            lo, hi = clock.fraction_range
+            boundary = self._expert_noise_ranges(boundary_timestep, clock)[_HIGH][0]
+        density = self.noise_sampler.density(progress)
+        reachable = density.mass(lo, hi)
+        return density.mass(boundary, hi) / reachable if reachable > 0 else 0.0
+
+    def noise_p_high_fn(self, boundary: float, scale: float = 1000.0):
+        """The ``p_high_fn`` a dual-expert router with ``boundary`` (a fraction of ``scale``)
+        takes with a noise sampler on, else None."""
+        if getattr(self, "noise_sampler", None) is None:
+            return None
+
+        def p_high(progress: float, shape) -> float:
+            return self._noise_p_high(float(boundary), float(boundary) * scale, progress, shape)
+
+        return p_high
 
     def draw_training_timesteps(
         self,

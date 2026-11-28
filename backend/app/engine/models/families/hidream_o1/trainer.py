@@ -151,6 +151,8 @@ class HiDreamO1Trainer(GenericTrainingPipeline):
 
     # Its forward pass adds the noise itself, and add_noise never runs.
     validation_timestep_domain = None
+    # The sigma range the recipe draws in ([T_EPS, MAX_SIGMA]); noise_fraction is the identity.
+    noise_clock_domain = (0.001, 0.9999)
 
     # ── Setup ────────────────────────────────────────────────────────────
 
@@ -274,7 +276,9 @@ class HiDreamO1Trainer(GenericTrainingPipeline):
         (LoRA wrapper params aren't persisted in train_state); the priority
         here is correct distribution-LoRA output + no waste.
         """
-        return {"unet": _LoraOnlyComponentProxy(self._get_primary_model()), **self._noise_sampler_components()}
+        from app.engine.core.pipeline.pipeline_optimization import noise_sampler_components
+
+        return {"unet": _LoraOnlyComponentProxy(self._get_primary_model()), **noise_sampler_components(self)}
 
     def _create_sampler(self):
         """Create a HiDreamO1Sampler when sampling is configured.
@@ -631,7 +635,7 @@ class HiDreamO1Trainer(GenericTrainingPipeline):
 
         # Sigma + noise injection
         if sigma is None:
-            sigma = self.sample_timesteps(patches.shape[0])
+            sigma = self.draw_training_timesteps(patches.shape[0], None)[0]
         sigma = sigma.to(device=patches.device, dtype=dtype)
         sigma_view = sigma.view(-1, 1, 1)
         noise = torch.randn_like(patches)

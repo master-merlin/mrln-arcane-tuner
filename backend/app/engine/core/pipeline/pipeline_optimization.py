@@ -26,6 +26,12 @@ logger = structlog.get_logger(__name__)
 NOISE_SAMPLER_STATE = "noise_sampler_state"
 
 
+def noise_sampler_components(trainer: Any) -> dict[str, Any]:
+    """``trainer``'s opt-in noise sampler as a checkpoint component; nothing when it has none."""
+    sampler = getattr(trainer, "noise_sampler", None)
+    return {} if sampler is None else {NOISE_SAMPLER_STATE: sampler}
+
+
 def _merge_te_caches(
     base: dict[str, dict] | None, overlay: dict[str, dict] | None
 ) -> dict[str, dict]:
@@ -1018,8 +1024,7 @@ class PipelineOptimizationMixin:
 
     def _noise_sampler_components(self) -> dict[str, Any]:
         """The opt-in noise sampler, written as ``noise_sampler_state.pt``; nothing when it is off."""
-        sampler = getattr(self, "noise_sampler", None)
-        return {} if sampler is None else {NOISE_SAMPLER_STATE: sampler}
+        return noise_sampler_components(self)
 
     def _resume_noise_sampler(self, resume_path: str) -> None:
         """Continue the noise sampler's stream and policies from ``resume_path``.

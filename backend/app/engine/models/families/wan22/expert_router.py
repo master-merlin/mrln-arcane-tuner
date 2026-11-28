@@ -96,6 +96,14 @@ class ExpertRouter:
             such as ``radc``); a resumed job estimates from its restored step
             with no extra state. ``None`` (wan22, in every mode but ``radc``) =
             the estimate is made once at progress ``0.0``.
+        p_high_fn: Optional exact ``P(high)`` as a callable ``(progress,
+            latent_shape) -> float``, for a run whose draws come from an opt-in
+            noise sampler (the shared pipeline supplies it). When given,
+            :meth:`estimate_p_high` returns it and draws nothing, no estimate is
+            cached (a policy may change it between two steps at one progress and
+            shape), and :attr:`decision_probability` reports the probability
+            each block's decision compared its uniform with. ``None`` = the
+            Monte-Carlo estimate above, its state and behaviour unchanged.
     """
 
     def __init__(
@@ -111,6 +119,7 @@ class ExpertRouter:
         timestep_draw: Callable[..., torch.Tensor] | None = None,
         reference_latent_shape: Sequence[int] | None = None,
         progress_provider: Callable[[], float] | None = None,
+        p_high_fn: Callable[[float, tuple[int, ...] | None], float] | None = None,
     ) -> None:
         self.boundary_frac = float(boundary)
         self.scale = float(scale)
@@ -132,6 +141,11 @@ class ExpertRouter:
             tuple(int(d) for d in reference_latent_shape) if reference_latent_shape else None
         )
         self._progress_provider = progress_provider
+        self._p_high_fn = p_high_fn
+        # With p_high_fn: the probability each decided block compared its uniform with, and the
+        # current block's (None until a batch decides it; the constructor's is provisional).
+        self._block_p: dict[int, float] = {}
+        self._decision_p: float | None = None
         self.logger = structlog.get_logger(self.__class__.__name__)
 
         pinned = pinned_expert.lower() if pinned_expert else None
@@ -201,6 +215,9 @@ class ExpertRouter:
         """:meth:`estimate_p_high` at the current progress and ``shape`` (the reference when
         ``None``), cached: the estimate is a pure function of the two."""
         progress = 0.0 if self._progress_provider is None else float(self._progress_provider())
+        if self._p_high_fn is not None:
+            # Exact and cheap, and a policy may change it at one progress and shape: never cached.
+            return self.estimate_p_high(progress=progress, latent_shape=shape)
         key = (progress, shape)
         if key not in self._p_cache:
             if len(self._p_cache) >= 64:
@@ -218,6 +235,9 @@ class ExpertRouter:
         is restored on exit and no CUDA generator is touched.
         """
         shape = tuple(latent_shape) if latent_shape else self._reference_latent_shape
+        if self._p_high_fn is not None:
+            p = float(self._p_high_fn(float(progress), shape))
+            return min(max(p, 1e-6), 1.0 - 1e-6)
         # Only the SHAPE reaches the resolution-aware modes (token count); no data is read.
         latents = torch.empty(*shape) if shape else None
         # The shared TimestepSampler draws from the default CPU generator and takes no
@@ -269,6 +289,10 @@ class ExpertRouter:
             self._block_u[block_index] = u
         decision = HIGH if u < self.p_high else LOW
         self._block_decisions[block_index] = decision
+        if self._p_high_fn is not None and self._last_shape is not None:
+            # After a batch was seen the probability is read off its measured clock; before,
+            # it is the provisional one, which no weight may use.
+            self._block_p[block_index] = self.p_high
         return decision
 
     def choose_expert(self, optimizer_step: int) -> str:
@@ -287,6 +311,7 @@ class ExpertRouter:
         self._step_expert = None
         decision = self._decide_block(block_index)
         self._active_expert = decision
+        self._decision_p = self._block_p.get(block_index)
         return decision
 
     def expert_for_batch(self, latent_shape: Sequence[int] | None) -> str:
@@ -305,9 +330,13 @@ class ExpertRouter:
         u = self._block_u.get(self._current_block)
         if latent_shape is not None and u is not None:
             self._last_shape = (1, *(int(d) for d in tuple(latent_shape)[1:]))
-            self._active_expert = HIGH if u < self._p_high_at(self._last_shape) else LOW
+            p_high = self._p_high_at(self._last_shape)
+            self._active_expert = HIGH if u < p_high else LOW
             # The block's later boundaries predict what this batch decided, never the older guess.
             self._block_decisions[self._current_block] = self._active_expert
+            if self._p_high_fn is not None:
+                self._block_p[self._current_block] = p_high
+                self._decision_p = p_high
         self._step_expert = self._active_expert
         return self._active_expert
 
@@ -315,6 +344,12 @@ class ExpertRouter:
     def active_expert(self) -> str:
         """The expert chosen for the current optimizer step."""
         return self._active_expert
+
+    @property
+    def decision_probability(self) -> float | None:
+        """The ``P(high)`` the current block's decision compared its uniform with, read off the
+        batch's measured clock; None without ``p_high_fn`` or before a batch decided it."""
+        return self._decision_p
 
     # ── Per-expert truncated timestep sampling (unbiased marginal) ────────
 
@@ -387,7 +422,7 @@ class ExpertRouter:
 
     def state_dict(self) -> dict[str, Any]:
         """Serialize router state for checkpoint resume (RNG + decisions)."""
-        return {
+        state = {
             "seed": self._seed,
             "p_high": self.p_high,
             "boundary_frac": self.boundary_frac,
@@ -399,6 +434,9 @@ class ExpertRouter:
             "block_u": dict(self._block_u),
             "last_shape": self._last_shape,
         }
+        if self._p_high_fn is not None:
+            state["block_p"] = dict(self._block_p)
+        return state
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
         """Restore router state saved by :meth:`state_dict`."""
@@ -419,6 +457,9 @@ class ExpertRouter:
         # The next step belongs to the last block decided (the one ``active_expert`` names).
         self._current_block = max(self._block_decisions, default=0)
         self._step_expert = None
+        if self._p_high_fn is not None:
+            self._block_p = {int(k): float(v) for k, v in state.get("block_p", {}).items()}
+            self._decision_p = self._block_p.get(self._current_block)
         rng_state = state.get("rng_state")
         if rng_state is not None:
             self._step_rng.set_state(rng_state)

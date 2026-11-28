@@ -56,6 +56,8 @@ class Wan22Trainer(
 
     # Two experts, each for its own part of the noise range.
     validation_timestep_domain = None
+    # The clock an opt-in noise sampler maps to (each expert draws in its own part of it).
+    noise_clock_domain = (0.0, 1000.0)
 
     # ── Setup ────────────────────────────────────────────────────────────
 
@@ -93,7 +95,9 @@ class Wan22Trainer(
         seed = _run_seed(self.config) or 0
         mode = getattr(self, "expert_mode", "both")
         pinned = None if mode == "both" else mode
-        progress_dependent = self.config.get("timestep_sampling") == "radc"
+        # An opt-in noise sampler gives the exact P(high) at the run's progress.
+        p_high_fn = self.noise_p_high_fn(self.driver.boundary)
+        radc = self.config.get("timestep_sampling") == "radc"
         router = ExpertRouter(
             boundary=self.driver.boundary,
             switch_interval=switch_interval,
@@ -101,9 +105,10 @@ class Wan22Trainer(
             seed=seed,
             pinned_expert=pinned,
             reference_latent_shape=(
-                self._routing_reference_shape() if progress_dependent else None
+                self._routing_reference_shape() if radc else None
             ),
-            progress_provider=self._progress if progress_dependent else None,
+            progress_provider=self._progress if radc or p_high_fn is not None else None,
+            p_high_fn=p_high_fn,
         )
         self.expert_router = router
         self.driver.set_router(router)

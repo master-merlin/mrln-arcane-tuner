@@ -90,6 +90,8 @@ def timesteps_for_bands(family, count: int, like: torch.Tensor | None = None) ->
         return float(noise_fraction_of(family, timestep, like))
 
     low, high = float(domain[0]), float(domain[1])
+    if getattr(family, "discrete_timesteps", False):
+        return _whole_steps_for_bands(family, name, domain, count, like)
     grid = torch.linspace(low, high, _GRID_POINTS, dtype=torch.float32)
     measured = [fraction(t) for t in grid]
 
@@ -121,3 +123,32 @@ def timesteps_for_bands(family, count: int, like: torch.Tensor | None = None) ->
             )
         found.append(timestep)
     return torch.tensor(found, dtype=torch.float32)
+
+
+def _whole_steps_for_bands(family, name: str, domain, count: int, like: torch.Tensor | None) -> torch.Tensor:
+    """For a discrete clock: the whole step (long) whose noise fraction is nearest each centre.
+
+    Every step is measured once. The clock's ends need not reach 0 and 1 (DDPM's step 0 is at
+    0.029): each centre is checked on its own, and one no step reaches is refused by name."""
+    steps = torch.arange(int(round(float(domain[0]))), int(round(float(domain[1]))) + 1, dtype=torch.long)
+    per_item = 1 if like is None else max(like[:1].numel(), 1)
+    chunk = max(1, min(_CHUNK, (1 << 22) // per_item))
+    measured = torch.cat([noise_fraction_of(family, part, like).double().cpu() for part in steps.split(chunk)])
+    rising = bool(measured[-1] >= measured[0])
+    ordered = measured if rising else measured.flip(0)
+    if bool((ordered[1:] < ordered[:-1] - _MONOTONIC_SLACK).any()):
+        raise ValueError(
+            f"Validation is unavailable for the {name} family: add_noise over {tuple(domain)} "
+            "is not monotonic in noise fraction."
+        )
+    found = []
+    for centre in band_centres(count).tolist():
+        index = int(torch.argmin((measured - centre).abs()))
+        reached = float(measured[index])
+        if abs(reached - centre) > _CENTRE_TOLERANCE:
+            raise ValueError(
+                f"Validation is unavailable for the {name} family: the nearest timestep "
+                f"to noise fraction {centre:.3f} reaches {reached:.3f}."
+            )
+        found.append(int(steps[index]))
+    return torch.tensor(found, dtype=torch.long)

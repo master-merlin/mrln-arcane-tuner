@@ -150,7 +150,7 @@ def test_the_random_streams_are_untouched():
         ("minimax_h3", "MiniMaxH3Trainer", (0.0, 1.0)),
         ("minimax_h3_image", "MiniMaxH3ImageTrainer", (0.0, 1.0)),
         ("omnigen2", "OmniGen2Trainer", (0.0, 1.0)),
-        ("sdxl", "SDXLTrainer", None),
+        ("sdxl", "SDXLTrainer", (0.0, 999.0)),
         ("hidream_o1", "HiDreamO1Trainer", None),
         ("wan22", "Wan22Trainer", None),
         ("bernini_r", "BerniniRTrainer", None),

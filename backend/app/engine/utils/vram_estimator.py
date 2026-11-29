@@ -18,6 +18,7 @@ import functools
 import importlib
 import inspect
 import json
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -1329,8 +1330,6 @@ class TextEncoderConfigIncomplete(ValueError):
         super().__init__(
             f"Text encoder config '{prefix}' states no {missing} — the quantized encoder is budgeted at its loaded size."
         )
-        self.prefix = prefix
-        self.missing = missing
 
 
 def _positive_int(value: Any) -> int | None:
@@ -1377,13 +1376,11 @@ def _t5_wo_params(config: dict[str, Any]) -> int:
 
     Raises ``KeyError`` naming the first field the config does not state as a positive number.
     """
-    values = []
-    for name in ("num_layers", "d_model", "d_ff"):
-        value = _positive_int(config.get(name))
+    values = [_positive_int(config.get(name)) for name in ("num_layers", "d_model", "d_ff")]
+    for name, value in zip(("num_layers", "d_model", "d_ff"), values):
         if value is None:
             raise KeyError(name)
-        values.append(value)
-    return values[0] * values[1] * values[2]
+    return math.prod(values)
 
 
 #: Text-encoder classes that keep parameters unquantized under QuantizationFactory BEYOND their
@@ -1394,6 +1391,17 @@ _TE_KEPT_PARAMS: dict[str, Any] = {
 }
 
 _TE_PREFIX = re.compile(r"te\d*")
+
+
+def _te_extra_params(class_name: str, config: dict[str, Any], label: str) -> int:
+    """What ``_TE_KEPT_PARAMS`` lists for ``class_name`` (0 for a class it does not list)."""
+    extra = _TE_KEPT_PARAMS.get(class_name)
+    if extra is None:
+        return 0
+    try:
+        return extra(config)
+    except KeyError as exc:
+        raise TextEncoderConfigIncomplete(label, str(exc.args[0])) from exc
 
 
 def _te_class_name(arch: dict[str, Any], prefix: str) -> str | None:
@@ -1412,20 +1420,15 @@ def _te_unquantized_params(arch: dict[str, Any]) -> int:
     no encoder config at all.
     """
     prefixes = sorted(
-        {key.split(".", 1)[0] for key in arch if "." in key and _TE_PREFIX.fullmatch(key.split(".", 1)[0])}
+        {head for key in arch if (head := key.partition(".")[0]) != key and _TE_PREFIX.fullmatch(head)}
     )
     if not prefixes:
         raise TextEncoderConfigIncomplete("te", "vocab_size")
     total = 0
     for prefix in prefixes:
-        config = {key[len(prefix) + 1:]: value for key, value in arch.items() if key.startswith(f"{prefix}.")}
+        config = _sub_config(arch, prefix)
         total += _te_embedding_params(config, prefix)
-        extra = _TE_KEPT_PARAMS.get(_te_class_name(arch, prefix) or "")
-        if extra is not None:
-            try:
-                total += extra(config)
-            except KeyError as exc:
-                raise TextEncoderConfigIncomplete(prefix, str(exc.args[0])) from exc
+        total += _te_extra_params(_te_class_name(arch, prefix) or "", config, prefix)
     return total
 
 
@@ -1456,14 +1459,8 @@ def te_unquantized_params_of(module: Any) -> int:
         weight = None
     if weight is None:
         raise TextEncoderConfigIncomplete(name, "input embedding")
-    total = int(weight.numel())
-    extra = _TE_KEPT_PARAMS.get(name)
-    if extra is not None:
-        try:
-            total += extra(module.config.to_dict())
-        except KeyError as exc:
-            raise TextEncoderConfigIncomplete(name, str(exc.args[0])) from exc
-    return total
+    extra = _te_extra_params(name, module.config.to_dict(), name) if name in _TE_KEPT_PARAMS else 0
+    return int(weight.numel()) + extra
 
 
 def quantized_te_report(module: Any, scheme: str) -> dict[str, Any]:

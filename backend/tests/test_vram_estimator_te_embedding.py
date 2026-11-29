@@ -25,6 +25,7 @@ from app.engine.utils.vram_estimator import (
     quantized_te_mb,
 )
 from tests.test_vram_estimator_te_kept_modules import _FAMILIES, _definition
+from tests.test_vram_estimator_te_kept_modules import _caching_peak as _peak
 
 MIB = 1024 * 1024
 SCHEMES = ("nvfp4", "fp8", "nf4", "int4", "int5", "int6", "int7", "int8")
@@ -33,10 +34,6 @@ _REFUSAL = "Text encoder config '{prefix}' states no {missing} — the quantized
 
 def _report(defn, config: dict):
     return VRAMEstimator.estimate(defn, config, check_fit=False)
-
-
-def _peak(defn, scheme: str) -> float:
-    return _report(defn, {"te_quantization": scheme}).caching_peak_mb
 
 
 def _te_warnings(report) -> list[str]:
@@ -316,8 +313,13 @@ def test_the_embedding_share_is_charged_at_the_loaded_precision(rel, scheme):
     u = min(_oracle_count(defn.architecture_params) * bpp / MIB, full)
     want = rest + (full - u) * ((_QUANT_BITS[scheme] / 8) / bpp) + u
     assert _peak(defn, scheme) == pytest.approx(want, rel=1e-9)
+
+
+@pytest.mark.parametrize("rel", _priced())
+def test_none_and_bf16_leave_the_encoder_as_loaded(rel):
+    defn = _DEFS[rel]
     stripped = _stripped(defn)
-    assert none_peak == _peak(defn, "bf16") == _peak(stripped, "none") == _peak(stripped, "bf16")
+    assert _peak(defn, "none") == _peak(defn, "bf16") == _peak(stripped, "none") == _peak(stripped, "bf16")
 
 
 @pytest.mark.parametrize("scheme", SCHEMES)

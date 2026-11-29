@@ -376,6 +376,22 @@ def test_an_estimate_without_an_inventory_says_so(no_card, scheme, monkeypatch):
     assert _NO_INVENTORY_WARNING not in k5.warnings
 
 
+@pytest.mark.parametrize("class_name", [["FluxTransformer2DModel"], {"name": "FluxTransformer2DModel"}], ids=["list", "dict"])
+def test_a_malformed_class_name_still_gets_the_warning_and_one_log_line(no_card, monkeypatch, class_name):
+    from structlog.testing import capture_logs
+
+    from app.engine.utils import vram_estimator
+    from app.engine.utils.vram_estimator import _NO_INVENTORY_WARNING
+
+    monkeypatch.setattr(vram_estimator, "_NO_INVENTORY_LOGGED", set())
+    defn = _by_id("flux1-schnell")
+    defn.architecture_params = {**defn.architecture_params, "transformer._class_name": class_name}
+    with capture_logs() as logs:
+        reports = [VRAMEstimator.estimate(defn, {"quantization": "none"}, check_fit=False) for _ in range(2)]
+    assert all(_NO_INVENTORY_WARNING in r.warnings for r in reports)
+    assert len([r for r in logs if r["event"] == "vram_estimate_no_transformer_inventory"]) == 1
+
+
 def test_a_definition_without_an_inventory_is_logged_once_per_process(no_card, monkeypatch):
     """Every estimate says it in its report; the log says it once per definition, not per request."""
     from structlog.testing import capture_logs

@@ -662,14 +662,16 @@ class VRAMEstimator:
             report.model_weights_mb = _uninventoried_weights_mb(full_mb, native_bpp, effective_bpp)
             report.warnings.append(_NO_INVENTORY_WARNING)
             # Every report says it; the log says it once per definition per process.
-            logged_as = (getattr(definition, "id", None), family, arch.get("transformer._class_name"))
+            # Keyed on reprs: a malformed definition (a list or dict as its class) still logs once.
+            stated_class = arch.get("transformer._class_name")
+            logged_as = (repr(getattr(definition, "id", None)), repr(family), repr(stated_class))
             if logged_as not in _NO_INVENTORY_LOGGED:
                 _NO_INVENTORY_LOGGED.add(logged_as)
                 logger.warning(
                     "vram_estimate_no_transformer_inventory",
                     family=family,
-                    definition=logged_as[0],
-                    transformer_class=logged_as[2],
+                    definition=getattr(definition, "id", None),
+                    transformer_class=stated_class if isinstance(stated_class, str) else repr(stated_class),
                 )
 
         # ── 1b. Dual-expert (WAN 2.2 MoE) second transformer ─────────────
@@ -1007,9 +1009,9 @@ _NO_INVENTORY_WARNING = (
     "precision for every parameter."
 )
 
-#: The definitions whose missing inventory has been logged in this process: (id, family, class).
-#: Bounded by the registry; a definition's report states the warning on every estimate.
-_NO_INVENTORY_LOGGED: set[tuple[Any, str, Any]] = set()
+#: The definitions whose missing inventory has been logged in this process: the reprs of
+#: (id, family, stated class). Bounded by the registry; every report states the warning.
+_NO_INVENTORY_LOGGED: set[tuple[str, str, str]] = set()
 
 
 def _run_scheme(config: dict[str, Any]) -> str:

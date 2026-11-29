@@ -9,9 +9,9 @@ import pytest
 
 from app.engine.components.radc_controller import constraints
 from app.engine.components.radc_controller.constraints import Limits, feasible_base, total_variation
-from app.engine.components.radc_controller.controller import PolicyValue, RadcController
+from app.engine.components.radc_controller.controller import RadcController
 from app.engine.components.radc_controller.estimate import FEW_PASSES, STALE
-from tests.engine.radc_controller_support import StubBandPolicy
+from app.engine.strategies.band_policy import BandPolicy
 
 K, IMAGES, DRAWS, EVERY, SEED = 8, 6, 2, 100, 3
 BASE = tuple([1.0 / K] * K)
@@ -70,7 +70,7 @@ def test_a_first_pass_only_holds():
     controller = _controller()
     decision = controller.on_validation(bands([1.0] * K, 0), FLAT_FLUSH, 0)
     assert decision.action == "hold" and decision.reasons == (FEW_PASSES,)
-    assert decision.version == 0 and controller.policy == PolicyValue(0, feasible_base(BASE, Limits()))
+    assert decision.version == 0 and controller.policy == BandPolicy(0, feasible_base(BASE, Limits()))
 
 
 def test_a_known_trend_applies_one_bounded_update():
@@ -229,7 +229,8 @@ def test_every_path_that_sets_a_policy_goes_through_the_constraints(monkeypatch)
     assert len(calls) == 5
     floor = Limits().exploration_mass / K
     assert min(restored.policy.probabilities) >= floor - 1e-12
-    StubBandPolicy(*restored.policy.__dict__.values()).validate(K, floor - 1e-12)
+    assert isinstance(restored.policy, BandPolicy)
+    restored.policy.validate(K, floor - 1e-12)
 
 
 def test_the_state_round_trips_through_json():

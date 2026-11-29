@@ -5,7 +5,7 @@ import builtins
 import json
 import math
 
-from app.engine.components.radc_controller.controller import Decision, PolicyValue, RadcController
+from app.engine.components.radc_controller.controller import Decision, RadcController
 from app.engine.components.radc_controller.log import (
     ADVICE_LINE,
     LOG_NAME,
@@ -14,13 +14,14 @@ from app.engine.components.radc_controller.log import (
     line_for_job_log,
     read_decisions,
 )
+from app.engine.strategies.band_policy import BandPolicy
 from tests.engine.radc_controller_support import stream
 
 K = 8
-POLICY = PolicyValue(3, tuple([1.0 / K] * K))
+POLICY = BandPolicy(3, tuple([1.0 / K] * K))
 
 
-def _real_decision() -> tuple[Decision, PolicyValue]:
+def _real_decision() -> tuple[Decision, BandPolicy]:
     controller = RadcController(tuple([1.0 / K] * K), 100, 0)
     decision = None
     for record, flush in stream(lambda n, i, d, b: 1.0 - 0.01 * (b + 1) * n, count=3):

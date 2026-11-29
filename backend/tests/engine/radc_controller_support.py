@@ -1,38 +1,10 @@
-"""Test helpers for the RADC controller: a band policy of the shared contract, a family on a
-linear clock, and a counter of device-to-host reads."""
+"""Test helpers for the RADC controller: a family on a linear clock, stream builders and a
+counter of device-to-host reads."""
 from __future__ import annotations
 
-import math
 from contextlib import contextmanager
-from dataclasses import dataclass
 
 import torch
-
-
-@dataclass(frozen=True)
-class StubBandPolicy:
-    """The band policy contract: one probability per band of the validation grid, clean to noisy."""
-
-    version: int
-    probabilities: tuple[float, ...]
-
-    def validate(self, band_count: int, floor: float) -> None:
-        values = tuple(self.probabilities)
-        if len(values) != band_count:
-            raise ValueError(f"{len(values)} probabilities for {band_count} bands")
-        if not all(math.isfinite(p) for p in values):
-            raise ValueError("a probability is not finite")
-        if any(p < floor for p in values):
-            raise ValueError(f"a probability is below the floor {floor}")
-        if abs(sum(values) - 1.0) > 1e-6:
-            raise ValueError(f"the probabilities sum to {sum(values)}")
-
-    def to_dict(self) -> dict:
-        return {"version": self.version, "probabilities": list(self.probabilities)}
-
-    @classmethod
-    def from_dict(cls, saved: dict) -> "StubBandPolicy":
-        return cls(int(saved["version"]), tuple(float(p) for p in saved["probabilities"]))
 
 
 class LinearFamily:

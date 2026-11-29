@@ -10,7 +10,8 @@ import pytest
 from app.engine.components.radc_controller.constraints import Limits, total_variation
 from app.engine.components.radc_controller.controller import RadcController
 from app.engine.components.radc_controller.estimate import STALE
-from tests.engine.radc_controller_support import StubBandPolicy, flush_of, stream
+from app.engine.strategies.band_policy import BandPolicy
+from tests.engine.radc_controller_support import flush_of, stream
 
 K, EVERY, SEED = 8, 100, 11
 BASE = tuple([1.0 / K] * K)
@@ -154,5 +155,5 @@ def test_every_decision_carries_its_evidence(name):
         assert set(decision.evidence) >= EVIDENCE_KEYS, decision.step
         assert decision.evidence["stages"][0] == "observe"
         assert decision.version == policy.version
-        StubBandPolicy(policy.version, policy.probabilities).validate(K, FLOOR - 1e-12)
+        BandPolicy(policy.version, policy.probabilities).validate(K, FLOOR - 1e-12)
         json.dumps(decision.evidence, allow_nan=False)

@@ -17,7 +17,7 @@ from app.engine.components.radc_controller.constraints import (
     total_variation,
 )
 from app.engine.components.radc_controller.estimate import BandEstimate, Estimate
-from tests.engine.radc_controller_support import StubBandPolicy
+from app.engine.strategies.band_policy import BandPolicy
 
 LIMITS = Limits()
 
@@ -127,7 +127,7 @@ def test_random_candidates_always_give_a_table_that_meets_every_bound():
         table, _ = constrain(candidate, previous, base, LIMITS, cap)
         assert broken_bounds(table, previous, base, LIMITS, cap) == (), (k, candidate)
         assert sum(table) == pytest.approx(1.0, abs=1e-9)
-        StubBandPolicy(1, table).validate(k, floor - 1e-12)
+        BandPolicy(1, table).validate(k, floor - 1e-12)
         cases += 1
 
 

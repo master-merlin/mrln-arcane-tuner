@@ -10,7 +10,8 @@ import math
 import os
 from typing import Any
 
-from app.engine.components.radc_controller.controller import Decision, PolicyValue
+from app.engine.components.radc_controller.controller import Decision
+from app.engine.strategies.band_policy import BandPolicy
 
 LOG_NAME = "radc_controller.jsonl"
 LOG_SCHEMA = 1
@@ -28,7 +29,7 @@ def _finite_or_null(value: Any) -> Any:
     return value
 
 
-def append_decision(output_dir: str, decision: Decision, policy: PolicyValue) -> str | None:
+def append_decision(output_dir: str, decision: Decision, policy: BandPolicy) -> str | None:
     """Appends one line; ``None`` when it is stored, else ``"<path>: <ErrorName>: <text>"``."""
     path = os.path.join(output_dir, LOG_NAME)
     line = {"schema": LOG_SCHEMA, **decision.to_dict(), "probabilities": list(policy.probabilities)}

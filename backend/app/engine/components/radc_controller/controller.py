@@ -10,7 +10,6 @@ improves and held-out validation worsens; it only ever advises a stop. Pure; no 
 from __future__ import annotations
 
 import copy
-import math
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
@@ -24,6 +23,7 @@ from app.engine.components.radc_controller.estimate import (
     change_since,
     estimate,
 )
+from app.engine.strategies.band_policy import BandPolicy
 
 HOLD, APPLY, ACCEPT, REVERT = "hold", "apply", "accept", "revert"
 COOLDOWN = "cooldown"
@@ -41,15 +41,8 @@ GUARDED_FOR_ADVICE = 2
 KEEP_RECORDS = 4
 KEEP_ACCEPTED = 32
 KEEP_DECISIONS = 64
-CONTRACT_SUM = 1e-6
 FLOOR_SLACK = 1e-12
 _RECORD_KEYS = ("step", "band_centres", "image_keys", "noise_draws", "image_band_loss")
-
-
-@dataclass(frozen=True)
-class PolicyValue:
-    version: int
-    probabilities: tuple[float, ...]
 
 
 def _without_seconds(value: Any) -> Any:
@@ -86,19 +79,6 @@ class Decision:
     def from_dict(cls, saved: dict) -> "Decision":
         return cls(int(saved["step"]), str(saved["action"]), int(saved["version"]), tuple(saved["reasons"]),
                    saved.get("evidence") or {}, saved.get("advice"))
-
-
-def check_contract(probabilities: Sequence[float], band_count: int, floor: float) -> None:
-    """The band policy contract: one finite probability per band, none under the floor, summing to 1."""
-    values = tuple(probabilities)
-    if len(values) != band_count:
-        raise ValueError(f"{len(values)} probabilities for {band_count} bands")
-    if not all(isinstance(p, float) and math.isfinite(p) for p in values):
-        raise ValueError("a probability is not finite")
-    if any(p < floor for p in values):
-        raise ValueError(f"a probability is below the floor {floor}")
-    if abs(sum(values) - 1.0) > CONTRACT_SUM:
-        raise ValueError(f"the probabilities sum to {sum(values)}")
 
 
 def _band_dict(band: BandEstimate) -> dict:
@@ -153,7 +133,7 @@ class RadcController:
         self.seed = int(seed)
         self.base = feasible_base(base, limits)
         self._version = -1
-        self._policy: PolicyValue | None = None
+        self._policy: BandPolicy | None = None
         self._accepted: list[dict] = []
         self._records: list[dict] = []
         self._last_flush: dict | None = None
@@ -172,24 +152,25 @@ class RadcController:
         return len(self.base)
 
     @property
-    def policy(self) -> PolicyValue:
+    def policy(self) -> BandPolicy:
         return self._policy
 
-    def _emit(self, candidate, previous, cap, keep_version: int | None = None) -> tuple[PolicyValue, tuple[str, ...]]:
-        """``candidate`` through the constraints and the contract check, installed as the policy
-        under a new version (or ``keep_version`` when the table comes back unchanged)."""
+    def _emit(self, candidate, previous, cap, keep_version: int | None = None) -> tuple[BandPolicy, tuple[str, ...]]:
+        """``candidate`` through the constraints and the band policy contract, installed as the
+        policy under a new version (or ``keep_version`` when the table comes back unchanged)."""
         table, limits_hit = constraints.constrain(candidate, previous, self.base, self.limits, cap)
         table = tuple(float(p) for p in table)
-        check_contract(table, self.band_count, self.limits.floor(self.band_count) - FLOOR_SLACK)
         if keep_version is not None and table == tuple(candidate):
             version = keep_version
         else:
             version = self._version + 1
+        policy = BandPolicy(version, table)
+        policy.validate(self.band_count, self.limits.floor(self.band_count) - FLOOR_SLACK)
         self._version = max(self._version, version)
-        self._policy = PolicyValue(version, table)
+        self._policy = policy
         return self._policy, limits_hit
 
-    def _accept(self, policy: PolicyValue) -> None:
+    def _accept(self, policy: BandPolicy) -> None:
         self._accepted.append({"version": policy.version, "probabilities": list(policy.probabilities)})
         del self._accepted[:-KEEP_ACCEPTED]
 

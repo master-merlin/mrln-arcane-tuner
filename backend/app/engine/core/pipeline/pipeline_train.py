@@ -659,10 +659,56 @@ class PipelineTrainMixin:
         self._emit_status("Validating")
         self.logger_component.pause_step_timer()
         try:
-            validation_pass.run_validation_pass(self, split, step)
+            record = validation_pass.run_validation_pass(self, split, step)
         finally:
             self.logger_component.resume_step_timer()
             self._emit_status("Training")
+        if getattr(self, "radc_controller", None) is not None:
+            self._radc_after_validation(record)
+
+    # ── The opt-in RADC controller ────────────────────────────────────
+
+    _radc_clock = staticmethod(time.perf_counter)  # the one clock of the observer's wall seconds
+
+    def _radc_observe(self, timesteps, like, pred, target, loss, grad_accum: int, batch_items, started: float) -> None:
+        """Adds one micro-batch that ran backward to the observer, reading nothing from the device."""
+        first = batch_items[0] if batch_items else {}
+        bucket = (int(first.get("target_w") or 0), int(first.get("target_h") or 0),
+                  int(first.get("target_frames", 1) or 1))
+        with torch.no_grad():
+            self.radc_observer.observe(timesteps, like, pred, target, loss.detach() * grad_accum, bucket,
+                                       self._radc_clock() - started)
+
+    def _radc_after_validation(self, record: dict) -> None:
+        """Hands the pass and the training sums since the last one to the controller, then sets its
+        table on the sampler (active from the next optimizer step), stores the decision and logs it.
+        A decision that cannot be stored is a warning; the run goes on under the new table."""
+        from app.engine.components.radc_controller.log import ADVICE_LINE, append_decision, line_for_job_log
+        from app.engine.core.pipeline.pipeline_optimization import radc_sampler_policy
+
+        controller, sampler = self.radc_controller, self.noise_sampler
+        decision = controller.on_validation(record, self.radc_observer.flush(), int(record["step"]))
+        policy = controller.policy
+        if radc_sampler_policy(sampler) != policy:
+            sampler.set_policy(policy)
+        reason = append_decision(self.checkpoint_manager.output_dir, decision, policy)
+        line = line_for_job_log(decision).split("\n")[0]
+        log_writer = getattr(self, "_log_writer", None)
+        if log_writer is not None:
+            log_writer.log(line)
+        self.logger.info("radc_controller_decision", step=decision.step, action=decision.action,
+                         version=decision.version, reasons=list(decision.reasons))
+        if decision.advice:
+            self._emit_warning(ADVICE_LINE)
+        if reason:
+            self._emit_warning(f"RADC controller: the decision at step {decision.step} was not stored: {reason}")
+
+    def _radc_checkpoint_state(self) -> dict | None:
+        """What a checkpoint keeps of the controller, or None when it is off."""
+        controller = getattr(self, "radc_controller", None)
+        if controller is None:
+            return None
+        return {"controller": controller.get_state(), "observer": self.radc_observer.snapshot()}
 
     def _iter_training_batches(self, batch_size: int):
         """Infinite bucket-aware batch iterator for the training loop.
@@ -876,6 +922,9 @@ class PipelineTrainMixin:
         # Arm the optional profiler window (no-op unless profile_steps > 0).
         self._maybe_init_profiling()
 
+        # The opt-in RADC controller's observer (None when it is off).
+        radc_observer = getattr(self, "radc_observer", None)
+
         for step in range(start_step, max_steps):
             self.global_step = step
 
@@ -921,6 +970,7 @@ class PipelineTrainMixin:
             did_backward = 0  # count of micro-steps that actually ran backward()
 
             for accum_idx in range(grad_accum):
+                radc_started = self._radc_clock() if radc_observer is not None else 0.0
                 batch_items = next(data_iter)
                 # Video families pay a heavy per-clip PyAV decode that a warm
                 # latent cache turns into pure waste (the pixels are discarded
@@ -1073,6 +1123,10 @@ class PipelineTrainMixin:
                         else:
                             loss.backward()
                     did_backward += 1
+                    if radc_observer is not None:
+                        # Only a micro-batch that ran backward is counted.
+                        self._radc_observe(timesteps, prepared_latents, pred, target, loss, grad_accum,
+                                           batch_items, radc_started)
 
             # 4a. Every micro-step in this accumulation window was NaN/Inf and
             #     skipped: there are no gradients to step on. Stepping anyway

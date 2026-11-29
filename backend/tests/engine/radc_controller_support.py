@@ -37,6 +37,15 @@ def flush_of(means, counts=None, kind="mse", seconds=0.25, bucket="512x512x1") -
     }
 
 
+def record_at(step, loss, images=6, draws=2, bands=8) -> dict:
+    """A validation pass record at ``step``; ``loss(image, draw, band)`` gives each held-out loss."""
+    return {
+        "step": int(step), "band_centres": [(b + 0.5) / bands for b in range(bands)],
+        "image_keys": [f"img{i}" for i in range(images)], "noise_draws": draws, "seconds": 1.0,
+        "image_band_loss": [[[loss(i, d, b) for b in range(bands)] for d in range(draws)] for i in range(images)],
+    }
+
+
 def stream(loss, count=60, images=6, draws=2, bands=8, every=100, skip=(), flush=None, keys=None):
     """``(record, flush)`` for each pass ``n`` in ``range(count)`` not in ``skip``, at step ``n * every``.
 

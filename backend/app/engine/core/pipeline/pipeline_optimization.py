@@ -40,6 +40,12 @@ def checkpoint_components(trainer: Any) -> dict[str, Any]:
     return {**trainer._build_trainable_components(), **noise_sampler_components(trainer)}
 
 
+def radc_sampler_policy(sampler: Any) -> Any:
+    """The band policy the sampler was last given: the pending one, else the active one."""
+    pending = sampler.pending_policy
+    return sampler.active_policy if pending is None else pending
+
+
 def _merge_te_caches(
     base: dict[str, dict] | None, overlay: dict[str, dict] | None
 ) -> dict[str, dict]:
@@ -139,6 +145,9 @@ class PipelineOptimizationMixin:
         #     steps so the controller's universe is the final trainable set
         #     (post-PEFT, post-targeted_layers freeze, post-resume).
         self._configure_adaptive_targeting()
+
+        # 9c. The opt-in RADC controller: after the resume, so it continues the run's tables.
+        self._configure_radc_controller()
 
         # 10. Sampler (for generating sample images during training)
         self.sampler = self._create_sampler()
@@ -560,6 +569,48 @@ class PipelineOptimizationMixin:
             total=controller.total_count,
             rebuild_count=controller.rebuild_count,
         )
+
+    # ── The opt-in RADC controller ───────────────────────────────────────
+
+    def _configure_radc_controller(self) -> None:
+        """Build the band observer and the RADC controller when ``radc_controller_enabled``.
+
+        Off, nothing is built and nothing is read. On, the run needs validation and the
+        band-table noise sampler, and refuses to start without either, naming the setting. The
+        base is the table the sampler starts with; the floor is the larger of the controller's
+        exploration floor and the sampler's ``band_table_floor``. The controller's table is on
+        the sampler before the first step."""
+        self.radc_observer = None
+        self.radc_controller = None
+        if not self.config.get("radc_controller_enabled", False):
+            return
+        from app.engine.components.radc_controller.constraints import Limits
+        from app.engine.components.radc_controller.controller import RadcController
+        from app.engine.components.radc_controller.observer import BandObserver
+
+        if not self.config.get("validation_enabled", False):
+            raise ValueError(
+                "radc_controller_enabled needs validation_enabled: the RADC controller moves the band "
+                "table from the held-out validation passes, and this run measures none"
+            )
+        sampler = getattr(self, "noise_sampler", None)
+        if getattr(sampler, "name", None) != "band_table":
+            raise ValueError(
+                "radc_controller_enabled needs noise_sampler band_table: the RADC controller moves the "
+                f"band table, and this run's noise_sampler is {self.config.get('noise_sampler', 'off')!r}"
+            )
+        bands = sampler.band_count
+        base = sampler.table or [1.0 / bands] * bands
+        every = int(self.config.get("validation_every_n_steps", 500))
+        device = getattr(self, "device", None) or torch.device("cpu")
+        self.radc_observer = BandObserver(self, bands, device)
+        self.radc_controller = RadcController(base, every, _run_seed(self.config) or 0,
+                                              Limits(sampler_floor=sampler.floor))
+        if radc_sampler_policy(sampler) != self.radc_controller.policy:
+            # Before the first step, so the first draws are already under it.
+            sampler.set_policy(self.radc_controller.policy)
+            sampler.begin_optimizer_step(sampler.step)
+        self.logger.info("radc_controller_enabled", bands=bands, version=self.radc_controller.policy.version)
 
     def _adaptive_step_extras(self) -> dict[str, int]:
         """Adaptive counters for the per-step log payload (spec §6).

@@ -250,6 +250,8 @@ UNIVERSAL_FIELDS = frozenset(
         "band_table",
         "band_table_floor",
         "band_table_objective",
+        # moves the band table above, on every family that offers validation
+        "radc_controller_enabled",
     }
 )
 

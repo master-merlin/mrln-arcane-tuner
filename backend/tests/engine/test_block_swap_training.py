@@ -820,7 +820,7 @@ def test_vram_the_swap_frees_its_blocks_in_training_and_the_estimate_matches():
         block_topology=[{"name": "blocks", "count": VRAM_BLOCKS, "approx_vram_mb": block / 2**20}]
     )
     config = {"block_swap_config": {"blocks": round(100 * VRAM_SWAPPED / VRAM_BLOCKS)}}
-    credit_mb = _block_swap_credit_mb(definition, config, 1.0)
+    credit_mb = _block_swap_credit_mb(definition, config, "none", 2, 2, None)
     measured_mb = saved_after_forward / 2**20
     assert abs(credit_mb - measured_mb) <= 0.1 * measured_mb, (credit_mb, measured_mb)
 

@@ -651,8 +651,10 @@ class VRAMEstimator:
         # From the transformer's parameter inventory: what it keeps in float32, what the scheme
         # quantizes, and what no backend touches (norms, convolutions, biases, bare parameters).
         inventory = _primary_inventory(definition)
+        share_cap = 1.0
         try:
             report.model_weights_mb = _primary_weights_mb(full_mb, native_bpp, effective_bpp, run_scheme, inventory)
+            share_cap = _share_cap(full_mb, inventory.off_mb(run_scheme, native_bpp, effective_bpp))
         except InventoryUnavailable:
             report.model_weights_mb = _uninventoried_weights_mb(full_mb, native_bpp, effective_bpp)
             report.warnings.append(_NO_INVENTORY_WARNING)
@@ -662,8 +664,6 @@ class VRAMEstimator:
                 definition=getattr(definition, "id", None),
                 transformer_class=arch.get("transformer._class_name"),
             )
-        kept_extra_bpp = _KEPT_BPP - effective_bpp if run_scheme != "none" else 0.0
-        kept = inventory
 
         # ── 1b. Dual-expert (WAN 2.2 MoE) second transformer ─────────────
         # WAN 2.2 is a Mixture-of-Experts: a high-noise + a low-noise expert,
@@ -694,7 +694,7 @@ class VRAMEstimator:
         # ── 1c. Block swap: swapped blocks live in host RAM ──────────────
         # Additive: a config that swaps nothing subtracts exactly 0.0.
         report.model_weights_mb -= min(
-            _block_swap_credit_mb(definition, config, effective_bpp / native_bpp, kept, kept_extra_bpp),
+            _block_swap_credit_mb(definition, config, run_scheme, native_bpp, effective_bpp, inventory, share_cap),
             report.model_weights_mb,
         )
 
@@ -1059,9 +1059,11 @@ def _uninventoried_weights_mb(full_mb: float, native_bpp: float, effective_bpp: 
 def _block_swap_credit_mb(
     definition: Any,
     config: dict[str, Any],
-    quant_ratio: float,
-    kept: _PrimaryInventory | None = None,
-    kept_extra_bpp: float = 0.0,
+    scheme: str,
+    native_bpp: float,
+    effective_bpp: float,
+    inventory: _PrimaryInventory | None,
+    cap: float = 1.0,
 ) -> float:
     """MB of backbone weights that ``block_swap_config`` moves off the device.
 
@@ -1069,9 +1071,11 @@ def _block_swap_credit_mb(
     that group's blocks; the count is ``round(count * pct / 100)`` — the same
     expression ``PipelineOptimization._configure_block_swapping`` swaps by.
     ``approx_vram_mb`` is the group's stated size of ONE block at the native
-    dtype, so a quantized backbone is credited at ``quant_ratio`` of it. A block's
-    share of ``kept`` (the modules a quantized backbone keeps at ``_KEPT_BPP``)
-    leaves with it at that precision: ``kept_extra_bpp`` more bytes per kept parameter.
+    dtype, so a quantized backbone is credited at ``effective_bpp / native_bpp`` of
+    it. A block leaves with its share of what the weights row charges off that size
+    (``bytes_above`` under the group's ``attr_path``, scaled by the row's own ``cap``):
+    every parameter at the precision it was charged. With no inventory (the row's
+    one-precision branch) the first term alone.
     """
     swap_config = config.get("block_swap_config") or {}
     if not isinstance(swap_config, dict) or not swap_config:
@@ -1088,11 +1092,11 @@ def _block_swap_credit_mb(
             continue
         if pct <= 0 or count <= 0 or block_mb <= 0:
             continue
-        on_card_mb = block_mb * quant_ratio
+        on_card_mb = block_mb * effective_bpp / native_bpp
         attr_path = str(group.get("attr_path") or "")
-        if kept is not None and kept_extra_bpp and attr_path:
-            under = sum(n for name, n, c in kept.params if c == "kept" and name.startswith(f"{attr_path}."))
-            on_card_mb += under / kept.blocks(attr_path, count) * kept_extra_bpp / (1024 * 1024)
+        if inventory is not None and attr_path:
+            above = inventory.bytes_above(scheme, native_bpp, effective_bpp, prefix=f"{attr_path}.")
+            on_card_mb += cap * above / inventory.blocks(attr_path, count) / (1024 * 1024)
         credit += min(round(count * pct / 100), count) * on_card_mb
     return credit
 

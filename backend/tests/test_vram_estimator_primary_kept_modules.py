@@ -360,19 +360,70 @@ def test_the_per_dtype_charge_has_one_caller():
     assert source.count("_uninventoried_weights_mb(") == 2  # its definition and the one caller
 
 
-def test_a_swapped_kandinsky5_block_leaves_with_its_kept_modules_at_float32(no_card):
-    _assert_runs("int8")
+@pytest.mark.parametrize("scheme", ["none", "bf16", "int8"])
+def test_a_swapped_kandinsky5_block_leaves_with_its_kept_modules_at_float32(no_card, scheme):
+    _assert_runs(scheme)
     defn = _definition(_FAMILIES / K5_PRO)
     model = _meta_instance(defn, _transformer_class(defn))
     group = defn.block_topology[0]
     assert group["name"] == "visual_transformer_blocks"
-    per_block_kept = _kept(model, f"{group['attr_path']}.") / group["count"]
+    prefix = f"{group['attr_path']}."
+    per_block_kept = _kept(model, prefix) / group["count"]
     assert per_block_kept == 37_785_600
     swapped = round(group["count"] * 50 / 100)
-    on_card_block_mb = group["approx_vram_mb"] * 0.5 + per_block_kept * (FP32 - 1) / MIB
-    unswapped = _weights(defn, quantization="int8")
-    swapped_weights = _weights(defn, quantization="int8", block_swap_config={group["name"]: 50})
+    if scheme == "int8":
+        block = model.get_submodule(group["attr_path"])
+        in_block = sum(p.numel() for p in block.parameters()) / group["count"]
+        linear_in_block = _linear_weights_outside_kept(model) - _linear_weights_outside_kept_not_under(model, prefix)
+        other_in_block = in_block - per_block_kept - linear_in_block / group["count"]
+        on_card_block_mb = group["approx_vram_mb"] * 0.5 + (per_block_kept * (FP32 - 1) + other_in_block) / MIB
+    else:
+        on_card_block_mb = group["approx_vram_mb"] + per_block_kept * (FP32 - 2) / MIB
+    unswapped = _weights(defn, quantization=scheme)
+    swapped_weights = _weights(defn, quantization=scheme, block_swap_config={group["name"]: 50})
     assert unswapped - swapped_weights == pytest.approx(swapped * on_card_block_mb, abs=1e-6)
+
+
+def _linear_weights_outside_kept_not_under(model: torch.nn.Module, prefix: str) -> int:
+    declared = list(getattr(type(model), "_keep_in_fp32_modules", None) or [])
+    return sum(
+        module.weight.numel()
+        for name, module in model.named_modules()
+        if isinstance(module, torch.nn.Linear)
+        and not f"{name}.".startswith(prefix)
+        and not any(m in f"{name}.weight".split(".") for m in declared)
+    )
+
+
+def test_every_weight_path_agrees_on_one_group(no_card):
+    from app.engine.utils import vram_estimator as ve
+
+    _assert_runs(*_RUN_SCHEMES)
+    defn = _definition(_FAMILIES / K5_PRO)
+    inventory = ve._primary_inventory(defn)
+    group = defn.block_topology[0]
+    for scheme in _RUN_SCHEMES:
+        e = 2 if scheme == "none" else _QUANT_BITS[scheme] / 8
+        unswapped = _weights(defn, quantization=scheme)
+        gone = unswapped - _weights(defn, quantization=scheme, block_swap_config={group["name"]: 100})
+        want = group["count"] * group["approx_vram_mb"] * e / 2 + inventory.bytes_above(
+            scheme, 2, e, prefix=f"{group['attr_path']}."
+        ) / MIB
+        assert gone == pytest.approx(want, abs=1e-6), scheme
+
+
+def test_a_capped_share_leaves_with_its_blocks_and_no_more():
+    from app.engine.utils.vram_estimator import _block_swap_credit_mb, _primary_weights_mb, _share_cap
+
+    inventory = _kept_only_inventory(1_048_576)
+    row = _primary_weights_mb(1.0, 2, 2, "none", inventory)
+    cap = _share_cap(1.0, inventory.off_mb("none", 2, 2))
+    definition = SimpleNamespace(
+        block_topology=[{"name": "blocks", "attr_path": "blocks", "count": 1, "approx_vram_mb": 1.0}]
+    )
+    credit = _block_swap_credit_mb(definition, {"block_swap_config": {"blocks": 100}}, "none", 2, 2, inventory, cap)
+    assert credit == 2.0
+    assert credit <= row
 
 
 # ── The class: every registered definition whose transformer declares kept modules ──
@@ -558,3 +609,16 @@ def test_every_registered_definition_is_either_covered_or_listed():
         cls = _transformer_class(defn)
         assert cls is not None, f"{defn.id}: class unresolved and not listed"
         assert not getattr(cls, "_keep_in_fp32_modules", None)
+
+
+def _swappable() -> list[Path]:
+    return [p for p in _inventoried() if _definition(p).block_topology]
+
+
+@pytest.mark.parametrize("path", _swappable(), ids=lambda p: p.stem)
+def test_a_full_swap_never_goes_below_zero(no_card, path):
+    _assert_runs("none", "int8")
+    defn = _definition(path)
+    every = {g["name"]: 100 for g in defn.block_topology if isinstance(g, dict) and g.get("name")}
+    for scheme in ("none", "int8"):
+        assert _weights(defn, quantization=scheme, block_swap_config=every) >= 0

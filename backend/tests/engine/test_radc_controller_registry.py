@@ -70,7 +70,9 @@ class _Recorder:
 
         def recording(batch_size, latents=None):
             drawn = real(batch_size, latents)
-            self.calls.append(drawn.detach().float().reshape(-1))
+            # Kept in the family's own dtype, as training hands them to the observer:
+            # a discrete scheduler's ``add_noise`` indexes by integer timesteps.
+            self.calls.append(drawn.detach().reshape(-1))
             self.experts.append(None if router is None else router.active_expert)
             return drawn
 

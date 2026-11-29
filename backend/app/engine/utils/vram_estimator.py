@@ -1437,6 +1437,48 @@ def quantized_te_mb(full_mb: float, unquantized_params: int, loaded_bpp: float, 
     return (full_mb - kept_mb) * ((_QUANT_BITS[scheme] / 8) / loaded_bpp) + kept_mb
 
 
+def te_unquantized_params_of(module: Any) -> int:
+    """What a live text encoder keeps unquantized: the count ``_te_unquantized_params`` reads from its config.
+
+    Its input embedding's parameters, plus what ``_TE_KEPT_PARAMS`` lists for its class. A class's
+    other declared-float32 modules are in neither count. Raises ``TextEncoderConfigIncomplete``
+    when the module has no input embedding.
+    """
+    name = type(module).__name__
+    try:
+        weight = getattr(module.get_input_embeddings(), "weight", None)
+    except (AttributeError, NotImplementedError):
+        weight = None
+    if weight is None:
+        raise TextEncoderConfigIncomplete(name, "input embedding")
+    total = int(weight.numel())
+    extra = _TE_KEPT_PARAMS.get(name)
+    if extra is not None:
+        try:
+            total += extra(module.config.to_dict())
+        except KeyError as exc:
+            raise TextEncoderConfigIncomplete(name, str(exc.args[0])) from exc
+    return total
+
+
+def quantized_te_report(module: Any, scheme: str) -> dict[str, Any]:
+    """The before / after MB of quantizing a live text encoder to ``scheme``, priced by ``quantized_te_mb``.
+
+    An encoder that cannot be priced keeps ``after_mb == before_mb`` and says why under ``unpriced``.
+    """
+    params = list(module.parameters())
+    if not params:
+        return {"before_mb": 0.0, "after_mb": 0.0, "savings_pct": 0}
+    loaded_bpp = params[0].element_size()
+    before_mb = sum(p.numel() * p.element_size() for p in params) / (1024 * 1024)
+    try:
+        after_mb = quantized_te_mb(before_mb, te_unquantized_params_of(module), loaded_bpp, scheme)
+    except TextEncoderConfigIncomplete as exc:
+        return {"before_mb": before_mb, "after_mb": before_mb, "savings_pct": 0, "unpriced": str(exc)}
+    savings = round((1 - after_mb / before_mb) * 100, 1) if before_mb > 0 else 0
+    return {"before_mb": before_mb, "after_mb": after_mb, "savings_pct": savings}
+
+
 def _te_quant_scheme(config: dict[str, Any]) -> str:
     """The scheme the job quantizes its text encoders to: none while it trains them."""
     if config.get("train_text_encoder"):

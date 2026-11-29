@@ -405,6 +405,108 @@ def test_an_unbuilt_encoder_is_listed_with_a_reason():
         assert failures, f"{definition_id} builds now: take it off _UNBUILT_REASONS"
 
 
+def _under_te(class_name: str, config: dict) -> dict:
+    return {**{f"te.{key}": value for key, value in config.items()}, "te.architectures": [class_name]}
+
+
+def _tiny_umt5():
+    from transformers import UMT5Config, UMT5EncoderModel
+
+    return UMT5EncoderModel(UMT5Config(vocab_size=64, d_model=16, d_ff=32, num_layers=2, num_heads=2, d_kv=8))
+
+
+def _tiny_clip():
+    from transformers import CLIPTextConfig, CLIPTextModel
+
+    return CLIPTextModel(
+        CLIPTextConfig(
+            vocab_size=64,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            max_position_embeddings=8,
+        )
+    )
+
+
+def _before_mb(module) -> float:
+    return sum(p.numel() * p.element_size() for p in module.parameters()) / MIB
+
+
+@pytest.mark.parametrize(("build", "want"), [(_tiny_umt5, 64 * 16 + 2 * 16 * 32), (_tiny_clip, 64 * 16)])
+def test_the_config_path_and_the_live_path_agree(build, want):
+    from app.engine.utils.vram_estimator import quantized_te_report, te_unquantized_params_of
+
+    module = build()
+    arch = _under_te(type(module).__name__, module.config.to_dict())
+    count = te_unquantized_params_of(module)
+    assert count == _te_unquantized_params(arch) == want
+    bpp = next(module.parameters()).element_size()
+    report = quantized_te_report(module, "int8")
+    assert report["before_mb"] == pytest.approx(_before_mb(module), rel=1e-12)
+    assert report["after_mb"] == pytest.approx(quantized_te_mb(report["before_mb"], count, bpp, "int8"), rel=1e-12)
+    assert "unpriced" not in report
+
+
+def test_a_class_with_declared_float32_norms_counts_the_same_on_both_paths():
+    from torch import nn
+
+    from app.engine.factories.quantization import fp32_module_names
+    from app.engine.utils.vram_estimator import te_unquantized_params_of
+
+    class _Config:
+        def to_dict(self) -> dict:
+            return {"vocab_size": 64, "hidden_size": 16}
+
+    class _NormedEncoder(nn.Module):
+        _keep_in_fp32_modules = ["norm"]
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = _Config()
+            self.embed = nn.Embedding(64, 16)
+            self.norm = nn.LayerNorm(16)
+            self.proj = nn.Linear(16, 16)
+
+        def get_input_embeddings(self) -> nn.Module:
+            return self.embed
+
+    module = _NormedEncoder()
+    assert fp32_module_names(module) == {"norm"}
+    arch = _under_te("_NormedEncoder", module.config.to_dict())
+    assert te_unquantized_params_of(module) == 1024 == _te_unquantized_params(arch)
+
+
+def test_a_module_without_an_input_embedding_is_reported_unpriced():
+    from torch import nn
+
+    from app.engine.utils.vram_estimator import quantized_te_report
+
+    report = quantized_te_report(nn.Sequential(nn.Linear(4, 4)), "int8")
+    assert report["after_mb"] == report["before_mb"]
+    assert "unpriced" in report
+    assert report["savings_pct"] == 0
+
+
+def test_only_one_function_prices_a_quantized_text_encoder():
+    import inspect
+
+    import app.engine.utils.vram_estimator as estimator
+    from app.engine.core.pipeline.pipeline_loading import PipelineLoadingMixin
+
+    source = inspect.getsource(estimator)
+    assert "te_effective_bpp" not in source
+    assert "_te_kept_params" not in source
+    loading = inspect.getsource(PipelineLoadingMixin._quantize_text_encoders)
+    assert "quantized_te_report(" in loading
+    assert "estimate_vram(" not in loading
+    start = source.index("# ── 7. ")
+    end = source.index("# ── 7b. ")
+    assert start < end
+    assert "_QUANT_BITS" not in source[start:end]
+
+
 def test_declared_float32_norms_are_not_in_the_count():
     defn = _definition("microsoft_lens/definitions/lens_base.yaml")
     assert defn.architecture_params["te.architectures"] == ["GptOssForCausalLM"]

@@ -15,7 +15,6 @@ device, not the seam): a 96 GB card with 41 GB held.
 
 from __future__ import annotations
 
-import contextlib
 from types import SimpleNamespace
 
 import pytest
@@ -25,9 +24,8 @@ from app.core.logger import setup_logging
 from app.core.stats import definition_stats_service as svc
 from app.core.system_monitor import SystemMonitor
 from app.engine.models.registry import registry
-from app.engine.utils import vram_estimator as _vram_estimator_module
 from app.engine.utils.vram_estimator import VRAMEstimator
-from tests.support.structlog_capture import logging_restored_ctx
+from tests.support.structlog_capture import capture_structlog, logging_restored_ctx
 
 _DEF = "sdxl_base_1.0"
 _CONFIG = {"quantization": "none"}
@@ -52,45 +50,9 @@ def _estimate_lines(logs: list[dict]) -> list[dict]:
     return [e for e in logs if e.get("event") == "vram_estimate"]
 
 
-def _drop_cached_bind() -> None:
-    """Forget the estimator proxy's cached ``bind`` (see below for why).
-
-    A cached bind holds the processor LIST INSTANCE that was configured when it
-    was made, so it must be dropped both BEFORE a capture (so the capture's list
-    is the one bound) and AFTER any test that reconfigured logging (so the next
-    ordinary capture is not stranded on a list nobody configures any more).
-    """
-    _vram_estimator_module.logger.__dict__.pop("bind", None)
-
-
-@contextlib.contextmanager
-def capture_estimate_logs():
-    """``capture_logs`` on its own does not always see ``vram_estimate``.
-
-    ``setup_logging`` configures with ``cache_logger_on_first_use=True``
-    (app/core/logger.py:234), so the estimator's module-level proxy
-    (app/engine/utils/vram_estimator.py:24) freezes a bound logger — and with
-    it the processor LIST INSTANCE that was configured at that moment — the
-    first time anything in the process logs (structlog/_config.py:385-389).
-    ``capture_logs`` installs itself by refilling the CURRENTLY configured list
-    IN PLACE (structlog/testing.py:86-93), whereas ``configure(processors=...)``
-    rebinds ``_CONFIG.default_processors`` to a NEW list
-    (structlog/_config.py:246-247). So any ``setup_logging`` between the first
-    log call and the capture strands the frozen logger on a list the capture
-    never touches, and the capture comes back empty — which xdist worker that
-    lands in is luck (LANE-111: red on CI, green locally, same commit).
-
-    Dropping the proxy's cached ``bind`` makes it re-bind against whatever list
-    is configured now, i.e. the one the capture is holding.
-    """
-    _drop_cached_bind()
-    with capture_logs() as logs:
-        yield logs
-
-
 def test_the_calibration_estimate_carries_no_fit_verdict(card_held_by_the_job):
     defn = registry._definitions[_DEF]
-    with capture_estimate_logs() as logs:
+    with capture_structlog() as logs:
         analytic = svc._analytic_vram(defn, dict(_CONFIG))
     assert analytic is not None
     assert analytic["fit_known"] is False, "a fit verdict was computed against the finishing job's own memory"
@@ -110,7 +72,7 @@ def test_the_analytic_breakdown_the_ratios_divide_by_is_unchanged(card_held_by_t
 def test_the_preflight_estimate_still_judges_fit_against_free_memory(card_held_by_the_job):
     """Positive control: the estimate the UI asks for keeps its verdict."""
     defn = registry._definitions[_DEF]
-    with capture_estimate_logs() as logs:
+    with capture_structlog() as logs:
         report = VRAMEstimator.estimate(defn, dict(_CONFIG)).to_dict()
     assert report["fit_known"] is True and report["fits"] is False
     assert report["available_mb"] == 887
@@ -139,7 +101,7 @@ def test_the_estimate_log_is_captured_across_a_logging_reconfiguration(
     VRAMEstimator.estimate(defn, dict(_CONFIG))  # freezes the module logger's bind
     setup_logging(include_file_handler=False)  # strands it on the previous list
 
-    with capture_estimate_logs() as logs:
+    with capture_structlog() as logs:
         report = VRAMEstimator.estimate(defn, dict(_CONFIG)).to_dict()
 
     assert report["fit_known"] is True and report["fits"] is False
@@ -155,7 +117,7 @@ def test_a_reconfiguration_inside_the_capture_window_loses_the_event(
 
     The test above reconfigures BEFORE the capture, and dropping the proxy's
     cached ``bind`` repairs that. Reconfiguring AFTER the capture is installed
-    cannot be repaired from inside the helper, by construction:
+    cannot be repaired from inside ``capture_structlog``, by construction:
     ``capture_logs`` installs itself by refilling the CURRENTLY configured
     processor list IN PLACE (structlog/testing.py:86-93), while
     ``configure(processors=...)`` rebinds ``_CONFIG.default_processors`` to a
@@ -177,7 +139,7 @@ def test_a_reconfiguration_inside_the_capture_window_loses_the_event(
     defn = registry._definitions[_DEF]
     VRAMEstimator.estimate(defn, dict(_CONFIG))  # freezes the module logger's bind
 
-    with capture_estimate_logs() as logs:
+    with capture_structlog() as logs:
         setup_logging(include_file_handler=False)  # orphans the capture's list
         report = VRAMEstimator.estimate(defn, dict(_CONFIG)).to_dict()
 
@@ -186,7 +148,7 @@ def test_a_reconfiguration_inside_the_capture_window_loses_the_event(
     # no-op call.
     assert report["fit_known"] is True and report["fits"] is False
     assert not _estimate_lines(logs), (        "capture_logs survived a reconfiguration inside its own window: the "
-        "structlog limitation this test pins has lifted, so the helper and the "
+        "structlog limitation this test pins has lifted, so capture_structlog and the "
         "docstrings that cite structlog/testing.py:86-93 can be revisited"
     )
 
@@ -211,10 +173,11 @@ def test_an_ordinary_capture_after_this_fixture_still_sees_the_event(card_held_b
     with logging_restored_ctx():
         VRAMEstimator.estimate(defn, dict(_CONFIG))  # freezes the module logger's bind
         setup_logging(include_file_handler=False)  # strands it on the previous list
-        with capture_estimate_logs() as inside:
+        with capture_structlog() as inside:
             VRAMEstimator.estimate(defn, dict(_CONFIG))
         assert _estimate_lines(inside), "the regression test's own shape stopped capturing"
 
+    # Raw on purpose: the innocent later caller; a self-repairing capture here would prove nothing.
     with capture_logs() as after:  # ORDINARY: no bind-dropping of its own
         VRAMEstimator.estimate(defn, dict(_CONFIG))
 

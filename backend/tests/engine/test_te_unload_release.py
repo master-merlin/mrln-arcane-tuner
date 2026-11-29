@@ -228,12 +228,12 @@ class _StubDriverNoOverride(IModelDriver):
 
 
 def test_base_release_warns_when_family_forgot_override():
-    from structlog.testing import capture_logs
+    from tests.support.structlog_capture import capture_structlog
 
     driver = _StubDriverNoOverride()
     driver.text_encoder = object()
 
-    with capture_logs() as logs:
+    with capture_structlog() as logs:
         driver.release_text_encoders()
 
     # The base is a NO-OP by design (it doesn't know the family's attrs) --

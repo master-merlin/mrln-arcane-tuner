@@ -17,9 +17,9 @@ import random
 
 import structlog
 import torch
-from structlog.testing import capture_logs
 
 from app.engine.core.pipeline.pipeline_base import PipelineBaseMixin
+from tests.support.structlog_capture import capture_structlog
 
 
 class _Harness(PipelineBaseMixin):
@@ -151,7 +151,7 @@ def test_non_numeric_string_seed_warns_and_proceeds_unseeded():
     random.seed(2026)
     torch.manual_seed(2026)
     t = _make(seed="abc")
-    with capture_logs() as logs:
+    with capture_structlog() as logs:
         t._apply_run_seed()  # must not raise
     after = _draw()
 
@@ -171,7 +171,7 @@ def test_whitespace_only_string_seed_warns_and_proceeds_unseeded():
     random.seed(2026)
     torch.manual_seed(2026)
     t = _make(seed="   ")
-    with capture_logs() as logs:
+    with capture_structlog() as logs:
         t._apply_run_seed()  # must not raise
     after = _draw()
 
@@ -196,7 +196,7 @@ def test_float_shaped_string_seed_is_rejected_not_truncated():
     random.seed(2026)
     torch.manual_seed(2026)
     t = _make(seed="12.5")
-    with capture_logs() as logs:
+    with capture_structlog() as logs:
         t._apply_run_seed()  # must not raise
     after = _draw()
 

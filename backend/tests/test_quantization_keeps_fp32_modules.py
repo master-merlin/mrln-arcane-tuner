@@ -16,7 +16,6 @@ runs where CUDA is present and is skipped with its reason otherwise.
 
 from __future__ import annotations
 
-import contextlib
 import copy
 import os
 
@@ -30,6 +29,7 @@ from app.engine.factories.quantizers import bitsandbytes as bnb_backend
 from app.engine.factories.quantizers.bitsandbytes import BitsAndBytesBackend
 from app.engine.factories.quantizers.quanto import QuantoBackend
 from app.engine.factories.quantizers.torchao import TorchAOBackend
+from tests.support.structlog_capture import capture_structlog
 
 WIDTH = 256  # int4's group size (128) and nvfp4's block (16) both divide it
 
@@ -314,26 +314,13 @@ def test_either_attribute_and_either_dtype_give_the_same_exclusion(
 # ── The log line ─────────────────────────────────────────────────────────
 
 
-@contextlib.contextmanager
-def _captured_logs():
-    """Every structlog event of the quantization module (as test_quantization.py captures them)."""
-    from structlog.testing import capture_logs
-
-    quantization_module.logger.__dict__.pop("bind", None)
-    try:
-        with capture_logs() as logs:
-            yield logs
-    finally:
-        quantization_module.logger.__dict__.pop("bind", None)
-
-
 def _kept_lines(logs) -> list[dict]:
     return [e for e in logs if e.get("event") == "quantization_kept_fp32_modules"]
 
 
 def test_the_log_line_names_the_kept_top_level_modules_once(monkeypatch):
     _ready("torchao", "int8", "cpu", monkeypatch)
-    with _captured_logs() as logs:
+    with capture_structlog() as logs:
         QuantizationFactory.quantize(_toy(), "int8", backend_name="torchao", device="cpu")
     lines = _kept_lines(logs)
     assert len(lines) == 1
@@ -344,7 +331,7 @@ def test_the_log_line_names_the_kept_top_level_modules_once(monkeypatch):
 def test_a_model_without_a_declaration_logs_no_kept_line(monkeypatch):
     _ready("torchao", "int8", "cpu", monkeypatch)
     model = nn.Sequential(nn.Linear(WIDTH, WIDTH), nn.SiLU(), nn.Linear(WIDTH, WIDTH)).requires_grad_(False)
-    with _captured_logs() as logs:
+    with capture_structlog() as logs:
         QuantizationFactory.quantize(model, "int8", backend_name="torchao", device="cpu")
     assert _kept_lines(logs) == []
     assert not _plain_tensors(model[0]) and not _plain_tensors(model[2])
@@ -366,7 +353,7 @@ def test_an_entry_that_quantized_a_declared_module_is_stale_and_a_fresh_one_hits
     old = TorchAOBackend.quantize(_toy(), scheme, device="cpu")
     assert not _plain_tensors(old.get_submodule("time_embedder.linear_2"))
     QuantizationFactory.save_quantized(old, path, scheme, source_param_count=_source_count())
-    with _captured_logs() as logs:
+    with capture_structlog() as logs:
         assert QuantizationFactory.load_quantized(_toy(), path, scheme) is None
     stale = [e for e in logs if e.get("event") == "quantized_cache_stale_representation"]
     assert len(stale) == 1
@@ -375,7 +362,7 @@ def test_an_entry_that_quantized_a_declared_module_is_stale_and_a_fresh_one_hits
     fresh = QuantizationFactory.quantize(_toy(), scheme, backend_name="torchao", device="cpu")
     os.remove(os.path.join(path, "metadata.json"))
     QuantizationFactory.save_quantized(fresh, path, scheme, source_param_count=_source_count())
-    with _captured_logs() as logs:
+    with capture_structlog() as logs:
         loaded = QuantizationFactory.load_quantized(_toy(), path, scheme)
     assert loaded is not None
     assert not [e for e in logs if e.get("event") == "quantized_cache_stale_representation"]

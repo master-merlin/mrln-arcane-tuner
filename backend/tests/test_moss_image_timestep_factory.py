@@ -13,12 +13,12 @@ import importlib
 import shutil
 
 import pytest
-import structlog
 import torch
 import yaml
 
 from app.engine.models.registry import registry
 from app.engine.strategies.timestep_sampling import TimestepSampler
+from tests.support.structlog_capture import capture_structlog
 from tests.test_moss_image_contracts import BASE_ID, FAMILY_DIR, SFT_ID, _bare_trainer, _driver
 
 TRAINER_MODULE = "app.engine.models.families.moss_image.trainer"
@@ -100,7 +100,7 @@ def test_moss_image_no_family_shift_on_flux_shift():
         {**trainer.config, "timestep_sampling": "flux_shift", "flux_shift_patchify_factor": 2},
         latents=lat)
     torch.manual_seed(0)
-    with structlog.testing.capture_logs() as logs:
+    with capture_structlog() as logs:
         got = trainer.sample_timesteps(2, lat) / 1000.0
 
     assert torch.allclose(got, expected), (

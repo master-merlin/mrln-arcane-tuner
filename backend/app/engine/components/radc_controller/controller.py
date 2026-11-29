@@ -41,7 +41,6 @@ GUARDED_FOR_ADVICE = 2
 KEEP_RECORDS = 4
 KEEP_ACCEPTED = 32
 KEEP_DECISIONS = 64
-FLOOR_SLACK = 1e-12
 _RECORD_KEYS = ("step", "band_centres", "image_keys", "noise_draws", "image_band_loss")
 
 
@@ -165,7 +164,9 @@ class RadcController:
         else:
             version = self._version + 1
         policy = BandPolicy(version, table)
-        policy.validate(self.band_count, self.limits.floor(self.band_count) - FLOOR_SLACK)
+        # The floor is at least the sampler's band_table_floor, so a table that passes here
+        # passes the sampler's own check; nothing below the floor is allowed.
+        policy.validate(self.band_count, self.limits.floor(self.band_count))
         self._version = max(self._version, version)
         self._policy = policy
         return self._policy, limits_hit

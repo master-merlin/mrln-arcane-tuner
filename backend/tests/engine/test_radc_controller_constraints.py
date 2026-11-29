@@ -116,18 +116,19 @@ def test_random_candidates_always_give_a_table_that_meets_every_bound():
     cases = 0
     while cases < 2000:
         k = rng.randint(2, 32)
-        floor = LIMITS.exploration_mass / k
-        base = feasible_base(_random_table(rng, k), LIMITS)
+        limits = Limits(sampler_floor=rng.uniform(0.0, 1.0 / k)) if rng.random() < 0.5 else LIMITS
+        floor = limits.floor(k)
+        base = feasible_base(_random_table(rng, k), limits)
         mix = rng.random() * 0.2
         previous = tuple((1 - mix) * b + mix * r for b, r in zip(base, _random_table(rng, k)))
-        if broken_bounds(previous, previous, base, LIMITS, None):
+        if broken_bounds(previous, previous, base, limits, None):
             continue
         cap = total_variation(previous, base) * (1 + rng.random()) if rng.random() < 0.5 else None
         candidate = [rng.random() ** 4 * (0 if rng.random() < 0.2 else 1) for _ in range(k)]
-        table, _ = constrain(candidate, previous, base, LIMITS, cap)
-        assert broken_bounds(table, previous, base, LIMITS, cap) == (), (k, candidate)
+        table, _ = constrain(candidate, previous, base, limits, cap)
+        assert broken_bounds(table, previous, base, limits, cap) == (), (k, candidate)
         assert sum(table) == pytest.approx(1.0, abs=1e-9)
-        BandPolicy(1, table).validate(k, floor - 1e-12)
+        BandPolicy(1, table).validate(k, floor)
         cases += 1
 
 
@@ -152,6 +153,34 @@ def test_fewer_than_two_known_bands_propose_nothing():
     assert propose(base, _estimate([0.3, None, None, None]), LIMITS) is None
     assert propose(base, _estimate([None] * 4), LIMITS) is None
     assert propose(base, _estimate([0.0, -0.1, None, None]), LIMITS) is None
+
+
+def _with_a_low_last_band(k, last):
+    """A base whose last band is ``last``, the one before it twice that, the rest even."""
+    rest = (1.0 - 3 * last) / (k - 2)
+    return (*([rest] * (k - 2)), 2 * last, last)
+
+
+def test_a_floor_bound_table_never_lands_under_the_sampler_floor():
+    base = _with_a_low_last_band(8, 0.0105)
+    table, limits = constrain((*base[:-1], 0.0), base, base, LIMITS)
+    assert "floor" in limits
+    assert min(table) == pytest.approx(0.01, abs=1e-9)
+    BandPolicy(1, table).validate(8, 0.01)
+
+
+def test_the_sampler_floor_lifts_the_controller_floor():
+    limits = Limits(sampler_floor=0.01)
+    assert limits.floor(16) == 0.01 and limits.floor(4) == LIMITS.exploration_mass / 4
+    base = _with_a_low_last_band(16, 0.012)
+    previous, hit = base, ()
+    for _ in range(20):
+        previous, hit = constrain((*base[:-1], 0.0), previous, base, limits)
+        assert min(previous) >= 0.01
+        BandPolicy(1, previous).validate(16, 0.01)
+    assert "floor" in hit
+    lifted = feasible_base((*([0.995 / 15] * 15), 0.005), limits)
+    BandPolicy(0, lifted).validate(16, 0.01)
 
 
 def test_a_base_with_an_empty_band_is_lifted_to_the_floor():

@@ -233,6 +233,16 @@ def test_every_path_that_sets_a_policy_goes_through_the_constraints(monkeypatch)
     restored.policy.validate(K, floor - 1e-12)
 
 
+def test_the_sampler_floor_holds_on_every_emit_path():
+    limits = Limits(sampler_floor=0.01)
+    base = (*([0.995 / 15] * 15), 0.005)
+    controller = RadcController(base, EVERY, SEED, limits)
+    controller.policy.validate(16, 0.01)
+    state = controller.get_state()
+    state["policy"] = {"version": 0, "probabilities": [0.3, 0.001, *([0.699 / 14] * 14)]}
+    RadcController.from_state(state).policy.validate(16, 0.01)
+
+
 def test_the_state_round_trips_through_json():
     passes, flushes = _long_stream(10)
     controller = _controller()

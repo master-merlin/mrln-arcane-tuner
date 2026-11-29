@@ -1,7 +1,7 @@
 """Proposals for the band table and the bounds every emitted table meets at once.
 
-Four bounds, each a convex set the (feasible) base lies in: ``floor`` (every band at least
-``exploration_mass / K``), ``change`` (at most ``max_change`` in total variation from the anchor),
+Four bounds, each a convex set the (feasible) base lies in: ``floor`` (every band at least the
+larger of ``exploration_mass / K`` and the sampler's own floor, held exactly), ``change`` (at most ``max_change`` in total variation from the anchor),
 ``smoothness`` (no band boosted more than ``max_step`` times its neighbour, relative to the base)
 and, when given, ``cap`` (at most ``cap`` in total variation from the base). They are never
 applied one after another: :func:`constrain` moves along one line inside their common set.
@@ -28,9 +28,10 @@ class Limits:
     max_change: float = 0.10
     feedback_weight: float = 0.5
     max_step: float = 2.0
+    sampler_floor: float = 0.0  # the band-table sampler's band_table_floor, which it holds exactly
 
     def floor(self, bands: int) -> float:
-        return self.exploration_mass / bands
+        return max(self.exploration_mass / bands, self.sampler_floor)
 
 
 def total_variation(a: Sequence[float], b: Sequence[float]) -> float:
@@ -52,9 +53,10 @@ def roughness(table: Sequence[float], base: Sequence[float]) -> float:
 
 
 def broken_bounds(table, anchor, base, limits: Limits, cap: float | None) -> tuple[str, ...]:
-    """The bounds ``table`` breaks, each checked with a slack of 1e-12."""
+    """The bounds ``table`` breaks: the floor exactly (the sampler refuses a band a hair under
+    it), the others with a slack of 1e-12."""
     broken = []
-    if min(table) < limits.floor(len(table)) - SLACK:
+    if min(table) < limits.floor(len(table)):
         broken.append(FLOOR)
     if total_variation(table, anchor) > limits.max_change + SLACK:
         broken.append(CHANGE)
@@ -84,6 +86,9 @@ def _normalised(table) -> tuple[float, ...]:
 
 
 def _toward(start, end, share: float) -> tuple[float, ...]:
+    """The point ``share`` of the way from ``start`` to ``end``; the whole way is ``end`` exactly."""
+    if share >= 1.0:
+        return tuple(float(b) for b in end)
     return tuple(a + share * (b - a) for a, b in zip(start, end, strict=True))
 
 
@@ -120,10 +125,10 @@ def feasible_base(base: Sequence[float], limits: Limits) -> tuple[float, ...]:
         raise ValueError(f"the base table {list(base)} is no table of probabilities")
     table = _normalised(base)
     floor = limits.floor(bands)
-    if min(table) >= floor - SLACK:
+    if min(table) >= floor:
         return table
     uniform = tuple([1.0 / bands] * bands)
-    share = _smallest_share(table, uniform, lambda t: min(t) >= floor - SLACK)
+    share = _smallest_share(table, uniform, lambda t: min(t) >= floor)
     return _toward(table, uniform, share)
 
 

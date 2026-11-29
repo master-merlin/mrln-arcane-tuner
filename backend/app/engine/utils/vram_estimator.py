@@ -18,6 +18,7 @@ import functools
 import importlib
 import inspect
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -824,24 +825,25 @@ class VRAMEstimator:
         # ── 7. Caching peak (TE on GPU during embedding generation) ─────
         te_bpp = _bytes_per_param(_precision_for(precision, "text_encoder"))
         te_quant = config.get("te_quantization", "none")
-        if te_quant != "none" and te_quant in _QUANT_BITS:
-            te_effective_bpp = _QUANT_BITS[te_quant] / 8
-        else:
-            te_effective_bpp = te_bpp
+        # The job skips quantizing an encoder it trains (``_quantize_text_encoders``).
+        te_scheme = _te_quant_scheme(config)
 
         te_disk_mb = _get_component_disk_mb(size_mb, "text_encoder")
         if te_disk_mb > 0:
-            te_mb = te_disk_mb * (te_effective_bpp / te_bpp)
+            te_full_mb = te_disk_mb
         else:
-            te_total_params_b = _get_te_params(family)
-            te_mb = (te_total_params_b * 1e9 * te_effective_bpp) / (1024 * 1024)
-        # What a quantized text encoder keeps unquantized (T5's declared-float32 ``wo`` and its
-        # input embedding, no Linear) stays at the encoder's loaded precision.
-        te_kept_params = _te_kept_params(arch) if te_quant not in ("none", "bf16") else 0
-        if te_kept_params and te_effective_bpp != te_bpp:
-            te_full_mb = te_disk_mb if te_disk_mb > 0 else (te_total_params_b * 1e9 * te_bpp) / (1024 * 1024)
-            te_kept_mb = min((te_kept_params * te_bpp) / (1024 * 1024), te_full_mb)
-            te_mb = (te_full_mb - te_kept_mb) * (te_effective_bpp / te_bpp) + te_kept_mb
+            te_full_mb = (_get_te_params(family) * 1e9 * te_bpp) / (1024 * 1024)
+        if te_full_mb <= 0 or te_scheme in ("none", "bf16"):
+            te_mb = te_full_mb
+        else:
+            # What a quantized encoder keeps unquantized (its input embedding, no Linear, and
+            # T5's declared-float32 ``wo``) stays at the encoder's loaded precision. An encoder
+            # whose config cannot say how much that is gets no quantized price at all.
+            try:
+                te_mb = quantized_te_mb(te_full_mb, _te_unquantized_params(arch), te_bpp, te_scheme)
+            except TextEncoderConfigIncomplete as exc:
+                te_mb = te_full_mb
+                report.warnings.append(str(exc))
 
         # During caching: TE on GPU + VAE might be loaded too
         vae_disk_mb = _get_component_disk_mb(size_mb, "vae")
@@ -1315,47 +1317,131 @@ def _get_te_params(family: str) -> float:
     return 0.35  # default ~350M for unknown families
 
 
-def _t5_kept_params(config: dict[str, Any]) -> int:
-    """What a quantized T5 or UMT5 encoder keeps at its loaded precision.
+class TextEncoderConfigIncomplete(ValueError):
+    """A text encoder's config states too little to price its quantized size."""
 
-    ``wo``, which the model declares float32: one ``d_ff × d_model`` matrix (no bias) per layer.
-    And the input embedding ``shared`` (``vocab_size × d_model``), which is no Linear, so no backend
-    quantizes it; the encoder's ``embed_tokens`` is tied to it, so it is counted once.
+    def __init__(self, prefix: str, missing: str) -> None:
+        super().__init__(
+            f"Text encoder config '{prefix}' states no {missing} — the quantized encoder is budgeted at its loaded size."
+        )
+        self.prefix = prefix
+        self.missing = missing
+
+
+def _positive_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        return None
+    return int(value)
+
+
+def _sub_config(config: dict[str, Any], name: str) -> dict[str, Any]:
+    """``config[name]`` as a dict, completed by its flattened ``name.<field>`` keys."""
+    dotted = {key[len(name) + 1:]: value for key, value in config.items() if key.startswith(f"{name}.")}
+    nested = config.get(name)
+    return {**dotted, **nested} if isinstance(nested, dict) else dotted
+
+
+def _te_config_field(config: dict[str, Any], names: tuple[str, ...]) -> int | None:
+    """The first positive value of ``names``: top level first, then ``text_config``, then ``text_config_dict``."""
+    for source in (config, _sub_config(config, "text_config"), _sub_config(config, "text_config_dict")):
+        for name in names:
+            value = _positive_int(source.get(name))
+            if value is not None:
+                return value
+    return None
+
+
+def _te_embedding_params(config: dict[str, Any], prefix: str) -> int:
+    """``vocab_size × width`` of a text encoder's input embedding, from its config.
+
+    The input embedding is no Linear, so no quantization backend converts it: it stays at the
+    encoder's loaded precision whatever its class. Raises ``TextEncoderConfigIncomplete`` when the
+    config states no positive vocabulary or width.
     """
-    d_model = int(config["d_model"])
-    return int(config["num_layers"]) * d_model * int(config["d_ff"]) + int(config["vocab_size"]) * d_model
+    vocab = _te_config_field(config, ("vocab_size",))
+    if vocab is None:
+        raise TextEncoderConfigIncomplete(prefix, "vocab_size")
+    width = _te_config_field(config, ("hidden_size", "d_model"))
+    if width is None:
+        raise TextEncoderConfigIncomplete(prefix, "hidden_size")
+    return vocab * width
 
 
-#: Text-encoder classes that keep part of their parameters unquantized under QuantizationFactory,
-#: with that parameter count from the encoder's config. A class not listed here is charged
-#: entirely at the quantized size.
+def _t5_wo_params(config: dict[str, Any]) -> int:
+    """T5's and UMT5's ``wo``, which the model declares float32: one ``d_ff × d_model`` matrix (no bias) per layer.
+
+    Raises ``KeyError`` naming the first field the config does not state as a positive number.
+    """
+    values = []
+    for name in ("num_layers", "d_model", "d_ff"):
+        value = _positive_int(config.get(name))
+        if value is None:
+            raise KeyError(name)
+        values.append(value)
+    return values[0] * values[1] * values[2]
+
+
+#: Text-encoder classes that keep parameters unquantized under QuantizationFactory BEYOND their
+#: input embedding (which every class keeps), with that parameter count from the encoder's config.
 _TE_KEPT_PARAMS: dict[str, Any] = {
-    "T5EncoderModel": _t5_kept_params,
-    "UMT5EncoderModel": _t5_kept_params,
+    "T5EncoderModel": _t5_wo_params,
+    "UMT5EncoderModel": _t5_wo_params,
 }
 
+_TE_PREFIX = re.compile(r"te\d*")
 
-def _te_kept_params(arch: dict[str, Any]) -> int:
+
+def _te_class_name(arch: dict[str, Any], prefix: str) -> str | None:
+    classes = arch.get(f"{prefix}.architectures")
+    name = classes[0] if isinstance(classes, list) and classes else arch.get(f"{prefix}._class_name")
+    return name if isinstance(name, str) else None
+
+
+def _te_unquantized_params(arch: dict[str, Any]) -> int:
     """The parameters every text encoder of a definition keeps unquantized, summed.
 
     Each encoder's config sits in ``architecture_params`` under its own prefix (``te.``,
-    ``te2.``, ...), its class in ``<prefix>.architectures`` or ``<prefix>._class_name``. An
-    encoder of an unlisted class, or whose config lacks a field the count needs, adds 0.
+    ``te2.``, ...), its class in ``<prefix>.architectures`` or ``<prefix>._class_name``: its input
+    embedding, plus what ``_TE_KEPT_PARAMS`` lists for its class. Raises
+    ``TextEncoderConfigIncomplete`` for the first encoder it cannot price, and when ``arch`` states
+    no encoder config at all.
     """
-    prefixes = {key.split(".", 1)[0] for key in arch if key.startswith("te") and "." in key}
+    prefixes = sorted(
+        {key.split(".", 1)[0] for key in arch if "." in key and _TE_PREFIX.fullmatch(key.split(".", 1)[0])}
+    )
+    if not prefixes:
+        raise TextEncoderConfigIncomplete("te", "vocab_size")
     total = 0
-    for prefix in sorted(prefixes):
-        classes = arch.get(f"{prefix}.architectures")
-        name = classes[0] if isinstance(classes, list) and classes else arch.get(f"{prefix}._class_name")
-        count = _TE_KEPT_PARAMS.get(name) if isinstance(name, str) else None
-        if count is None:
-            continue
+    for prefix in prefixes:
         config = {key[len(prefix) + 1:]: value for key, value in arch.items() if key.startswith(f"{prefix}.")}
-        try:
-            total += count(config)
-        except (KeyError, TypeError, ValueError):
-            continue
+        total += _te_embedding_params(config, prefix)
+        extra = _TE_KEPT_PARAMS.get(_te_class_name(arch, prefix) or "")
+        if extra is not None:
+            try:
+                total += extra(config)
+            except KeyError as exc:
+                raise TextEncoderConfigIncomplete(prefix, str(exc.args[0])) from exc
     return total
+
+
+def quantized_te_mb(full_mb: float, unquantized_params: int, loaded_bpp: float, scheme: str) -> float:
+    """MB of a text encoder of ``full_mb`` at its loaded precision once quantized to ``scheme``.
+
+    The only place a quantized text encoder is priced: ``unquantized_params`` (its input embedding
+    and what its class keeps float32) stay at ``loaded_bpp``, the rest takes the scheme's bits.
+    ``none``, ``bf16`` and an unknown scheme leave the encoder as loaded.
+    """
+    if scheme in ("none", "bf16") or scheme not in _QUANT_BITS:
+        return full_mb
+    kept_mb = min(unquantized_params * loaded_bpp / (1024 * 1024), full_mb)
+    return (full_mb - kept_mb) * ((_QUANT_BITS[scheme] / 8) / loaded_bpp) + kept_mb
+
+
+def _te_quant_scheme(config: dict[str, Any]) -> str:
+    """The scheme the job quantizes its text encoders to: none while it trains them."""
+    if config.get("train_text_encoder"):
+        return "none"
+    return config.get("te_quantization", "none")
 
 
 def _get_vae_params(family: str) -> float:

@@ -147,7 +147,7 @@ class RadcController:
         self._cooldown = 0
         self._guard = False
         self._guarded_in_row = 0
-        policy, _ = self._emit(self.base, self.base, None)
+        policy, _ = self._emit(self.base, self.base)
         self._accept(policy)
 
     # ── The one emit path ──
@@ -160,12 +160,24 @@ class RadcController:
     def policy(self) -> BandPolicy:
         return self._policy
 
-    def _emit(self, candidate, previous, cap, keep_version: int | None = None,
-              unless_unchanged: bool = False) -> tuple[BandPolicy | None, tuple[str, ...]]:
+    def _cap(self) -> float | None:
+        """While the guard is on, the distance from the base no table may pass: the newest
+        accepted table's."""
+        if not self._guard or not self._accepted:
+            return None
+        return total_variation(self._last_accepted, self.base)
+
+    def _emit(self, candidate, previous, keep_version: int | None = None, unless_unchanged: bool = False,
+              restoring: bool = False) -> tuple[BandPolicy | None, tuple[str, ...]]:
         """``candidate`` through the constraints and the band policy contract, installed as the
         policy under a new version (or ``keep_version`` when the table comes back unchanged).
         With ``unless_unchanged``, a table the constraints bring back to the current policy
-        installs nothing and gives ``None``."""
+        installs nothing and gives ``None``.
+
+        The guard's cap is read here, from the controller's own state, so no path can install a
+        table past it by leaving it out. Only ``restoring`` a saved table is exempt: that table
+        was installed under the cap of its own pass, and the next pass judges it."""
+        cap = None if restoring else self._cap()
         table, limits_hit = constraints.constrain(candidate, previous, self.base, self.limits, cap)
         table = tuple(float(p) for p in table)
         if unless_unchanged and total_variation(table, self._policy.probabilities) < UNCHANGED:
@@ -191,7 +203,7 @@ class RadcController:
         through the one emit path; a table the constraints must repair gets the next version."""
         table = tuple(float(p) for p in policy.probabilities)
         self._version = max(self._version, int(policy.version))
-        emitted, _ = self._emit(table, table, None, keep_version=int(policy.version))
+        emitted, _ = self._emit(table, table, keep_version=int(policy.version), restoring=True)
         self._accepted = []
         self._accept(emitted)
 
@@ -229,7 +241,7 @@ class RadcController:
         self._update_guard(est, flush)
         self._last_flush = copy.deepcopy(flush)
         advice = STOP if self._guarded_in_row >= GUARDED_FOR_ADVICE else None
-        cap = total_variation(self._last_accepted, self.base) if self._guard else None
+        cap = self._cap()
         evidence: dict[str, Any] = {
             "stages": stages, "estimate": _estimate_dict(est), "flush": copy.deepcopy(flush), "candidate": None,
             "limits": [], "cap": cap, "guard": self._guard, "parent": None, "baseline_step": None, "change": None,
@@ -250,7 +262,7 @@ class RadcController:
             else:
                 stages.append("constrain")
                 parent = self._accepted[-1]["version"]
-                policy, limits_hit = self._emit(candidate, self._policy.probabilities, cap, unless_unchanged=True)
+                policy, limits_hit = self._emit(candidate, self._policy.probabilities, unless_unchanged=True)
                 evidence.update(candidate=list(candidate), limits=list(limits_hit))
                 if policy is None:
                     # The limits (the guard's cap, say) leave the table as it is: no trial.
@@ -275,31 +287,31 @@ class RadcController:
                         change=_band_dict(change))
         known = change.value is not None
         if known and change.value < 0:
-            return self._revert(stages, evidence, cap, WORSE)
+            return self._revert(stages, evidence,WORSE)
         if cap is not None and total_variation(self._policy.probabilities, self.base) > cap + constraints.SLACK:
             # The guard caps the distance from the base at the accepted table's: a trial beyond
             # it is neither kept open nor accepted, whatever its change.
-            return self._revert(stages, evidence, cap, constraints.CAP)
+            return self._revert(stages, evidence,constraints.CAP)
         if known and trial["passes"] >= ACCEPT_AFTER:
             stages.append("accept")
-            policy, limits_hit = self._emit(self._policy.probabilities, self._policy.probabilities, cap,
+            policy, limits_hit = self._emit(self._policy.probabilities, self._policy.probabilities,
                                             keep_version=self._policy.version)
             self._accept(policy)
             self._trial = None
             evidence.update(limits=list(limits_hit))
             return ACCEPT, (BETTER,)
         if not known and trial["passes"] >= UNPROVEN_AFTER:
-            return self._revert(stages, evidence, cap, UNPROVEN)
+            return self._revert(stages, evidence,UNPROVEN)
         return HOLD, (TRIAL_OPEN,) + ((change.reason,) if change.reason else ())
 
-    def _revert(self, stages: list, evidence: dict, cap, reason: str) -> tuple[str, tuple[str, ...]]:
+    def _revert(self, stages: list, evidence: dict, reason: str) -> tuple[str, tuple[str, ...]]:
         stages.append("revert")
         # Anchored on the accepted table itself, which met every bound when it was accepted (the
         # cap is its own distance from the base): it comes back exactly. Anchoring on the trial
         # would first repair a trial beyond the cap toward the base, and the change bound measured
         # from there could clip the way back to a mixture no pass ever validated. The trial was
         # built from this table within the change bound, so the step back is within it too.
-        _, limits_hit = self._emit(self._last_accepted, self._last_accepted, cap)
+        _, limits_hit = self._emit(self._last_accepted, self._last_accepted)
         self._trial = None
         self._cooldown = COOLDOWN_PASSES
         evidence.update(candidate=list(self._last_accepted), limits=list(limits_hit))
@@ -348,5 +360,5 @@ class RadcController:
         self._guard = bool(saved["guard"])
         self._guarded_in_row = int(saved["guarded_in_row"])
         policy = BandPolicy.from_dict(saved["policy"])
-        self._emit(policy.probabilities, policy.probabilities, None, keep_version=policy.version)
+        self._emit(policy.probabilities, policy.probabilities, keep_version=policy.version, restoring=True)
         return self

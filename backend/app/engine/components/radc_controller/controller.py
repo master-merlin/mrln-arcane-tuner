@@ -276,9 +276,13 @@ class RadcController:
         known = change.value is not None
         if known and change.value < 0:
             return self._revert(stages, evidence, cap, WORSE)
+        if cap is not None and total_variation(self._policy.probabilities, self.base) > cap + constraints.SLACK:
+            # The guard caps the distance from the base at the accepted table's: a trial beyond
+            # it is neither kept open nor accepted, whatever its change.
+            return self._revert(stages, evidence, cap, constraints.CAP)
         if known and trial["passes"] >= ACCEPT_AFTER:
             stages.append("accept")
-            policy, limits_hit = self._emit(self._policy.probabilities, self._policy.probabilities, None,
+            policy, limits_hit = self._emit(self._policy.probabilities, self._policy.probabilities, cap,
                                             keep_version=self._policy.version)
             self._accept(policy)
             self._trial = None

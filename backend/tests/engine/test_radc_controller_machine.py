@@ -170,6 +170,45 @@ def test_training_better_and_held_out_worse_cannot_move_further_from_base():
     assert guarded >= 2
 
 
+def test_an_open_trial_beyond_the_guard_cap_is_never_accepted():
+    """A noisy pass delays the acceptance; the pass that would accept turns the guard on with the
+    accepted table at the base: the trial lies beyond the cap and goes back to the accepted table."""
+    passes = [bands(_improving(n), 100 * n) for n in range(3)]
+    passes += [bands([0.8] * K, 300), rec(400, lambda i, d, b: 0.6 if d == 0 else 1.05), bands([0.85] * K, 500)]
+    flushes = [flush_of([2.0 - 0.05 * n] * K) for n in range(len(passes))]
+    controller = _controller()
+    decisions = []
+    for record, flush in zip(passes, flushes):
+        accepted = controller.get_state()["accepted"][-1]["probabilities"]
+        decision = controller.on_validation(record, flush, record["step"])
+        decisions.append(decision)
+        if decision.evidence["guard"]:
+            assert decision.evidence["cap"] == pytest.approx(total_variation(accepted, BASE), abs=1e-15)
+            assert total_variation(controller.policy.probabilities, BASE) <= total_variation(accepted, BASE) + 1e-9
+            assert total_variation(controller.get_state()["accepted"][-1]["probabilities"], BASE) \
+                <= total_variation(accepted, BASE) + 1e-9
+    assert [d.action for d in decisions[:3]] == ["hold", "hold", "apply"]
+    assert decisions[-1].evidence["guard"] and decisions[-1].evidence["cap"] == 0.0, "no guarded pass: vacuous"
+    assert decisions[-1].action == "revert" and decisions[-1].reasons == ("cap",)
+    assert controller.policy.probabilities == feasible_base(BASE, Limits())
+    assert controller.get_state()["trial"] is None
+
+
+def test_an_open_trial_beyond_the_guard_cap_is_not_held():
+    """The guard turns on at the trial's first pass, whose change from the baseline is unknown
+    (draw spread): the trial does not stay open beyond the cap."""
+    passes, _ = _guarded_stream(4)
+    passes[3] = rec(300, lambda i, d, b: (1.0 - 0.03 * (b + 1) if b < 4 else 1.15) + (0.01 if d else -0.01))
+    flushes = [FLAT_FLUSH, FLAT_FLUSH, FLAT_FLUSH, flush_of([0.9] * K)]
+    controller = _controller()
+    decisions = _feed(controller, passes, flushes)
+    assert decisions[2].action == "apply"
+    assert decisions[-1].evidence["change"]["value"] is None, "a known change: not the open-trial path"
+    assert decisions[-1].evidence["guard"] and decisions[-1].evidence["cap"] == 0.0, "no guarded pass: vacuous"
+    assert decisions[-1].action == "revert" and decisions[-1].reasons == ("cap",)
+    assert total_variation(controller.policy.probabilities, BASE) <= 1e-12
+
+
 def test_a_proposal_the_guard_caps_to_the_current_table_holds():
     passes, flushes = _guarded_stream(3)
     controller = _controller()

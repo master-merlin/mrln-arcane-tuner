@@ -412,8 +412,9 @@ starting table. A changed table is a trial: it is kept once validation is
 known to be better than before it (at the earliest after 2 passes), reverted at
 once when validation is known to be worse, and reverted after 4 passes that
 prove neither. A new table takes effect between optimizer steps, never inside
-one: the pass of step `s` runs after step `s + 1` has begun, so the new table
-is first drawn at step `s + 2`. When the training loss
+one: the pass after step `s` decides before step `s + 1` begins, so step
+`s + 1` is the first to draw a trial's table, or the table a revert brings
+back. When the training loss
 falls while validation gets worse two passes in a row, the job log advises
 stopping; nothing stops the run. Each decision is a line in
 `radc_controller.jsonl` in the job's output folder, with its reasons and

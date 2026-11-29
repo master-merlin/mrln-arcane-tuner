@@ -128,6 +128,39 @@ def test_the_policy_changes_only_between_optimizer_steps(tmp_path):
     assert len({v for versions in by_step.values() for v in versions}) > 1, "no table changed: vacuous"
 
 
+def apply_then_worse(n, image, draw, band):
+    """Every band improves to 1.0 at pass 2 (the controller applies a trial there), then every
+    band is far worse at pass 3 (it reverts there)."""
+    return 1.0 + (2 - n) * 0.02 * (band + 1) if n <= 2 else 1.4
+
+
+def record_draw_versions(trainer):
+    """``(step, active version)`` of every draw the sampler makes."""
+    sampler, seen = trainer.noise_sampler, []
+    real_draw = sampler.draw
+
+    def recording(n, device, *, progress, where):
+        seen.append((trainer.global_step, sampler.active_policy.version))
+        return real_draw(n, device, progress=progress, where=where)
+
+    sampler.draw = recording
+    return seen
+
+
+def test_the_step_after_a_pass_draws_under_that_pass_s_decision(tmp_path):
+    trainer = _RadcLoop(tmp_path, ON, steps=6, loss=apply_then_worse)
+    seen = record_draw_versions(trainer)
+    _run(trainer)
+    decisions = _decisions(tmp_path)
+    assert [d["action"] for d in decisions[2:4]] == ["apply", "revert"], decisions
+    accepted = trainer.radc_controller.get_state()["accepted"][-1]["probabilities"]
+    assert trainer.noise_sampler.active_policy.probabilities == tuple(accepted)
+    by_step = dict(seen)
+    for decision in decisions:
+        if decision["step"] + 1 in by_step:
+            assert by_step[decision["step"] + 1] == decision["version"], (decision, seen)
+
+
 def test_the_loop_adds_no_device_read_per_micro_batch(tmp_path):
     trainer = _RadcLoop(tmp_path, ON, steps=3, grad_accum=4)
     reads = []

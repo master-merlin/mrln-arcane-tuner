@@ -439,6 +439,18 @@ class PipelineTrainMixin:
         if sampler is not None:
             sampler.begin_optimizer_step(step + 1)
 
+    def _begin_next_step(self, step: int) -> None:
+        """After optimizer step ``step``: latch the noise policy, then let the driver's hook route
+        the next step (a dual-expert router reads the policy, so the latch comes first).
+
+        The driver hook is a no-op by default; multi-model families (WAN 2.2 dual-expert MoE)
+        advance their router here and set the active expert for the NEXT step (swapping it onto
+        the GPU). Wrapped in getattr so this stays safe for any driver/trainer shape."""
+        self._latch_noise_policy(step)
+        driver = getattr(self, "driver", None)
+        if driver is not None and hasattr(driver, "on_optimizer_step"):
+            driver.on_optimizer_step(step)
+
     def _contrastive_guidance_target(
         self,
         noisy_input: torch.Tensor,
@@ -673,9 +685,10 @@ class PipelineTrainMixin:
     def _radc_after_validation(self, record: dict) -> None:
         """Hands the pass and the training sums since the last one to the controller, then sets its
         table on the sampler, stores the decision and logs it. The table is pending until the
-        sampler latches it at an optimizer step's start; the pass of step ``s`` runs after step
-        ``s + 1`` has latched, so the new table is first drawn at step ``s + 2``. A decision that
-        cannot be stored is a warning; the run goes on under the new table."""
+        sampler latches it between optimizer steps; with the controller on, the loop latches after
+        the pass of step ``s``, so step ``s + 1`` draws under this decision's table: a trial's
+        first step and a revert's first step are the next one. A decision that cannot be stored
+        is a warning; the run goes on under the new table."""
         from app.engine.components.radc_controller.log import ADVICE_LINE, append_decision, line_for_job_log
 
         controller, sampler = self.radc_controller, self.noise_sampler
@@ -1202,19 +1215,14 @@ class PipelineTrainMixin:
             if self.ema_handler:
                 self.ema_handler.step()
 
-            # 6a-0. A noise policy set during this step becomes the next step's, before the
-            # driver's hook routes the next step (a dual-expert router reads the policy). The
-            # step log names the policy this step drew under, read before the latch.
+            # 6a. The step log names the policy this step drew under, read before the latch.
+            # The latch and the driver's hook (``_begin_next_step``) wait for this step's
+            # validation pass when the RADC controller is on, so the table its decision sets is
+            # the next step's; otherwise they run here, as they always have.
             noise_step_log = self.noise_sampler_step_log()
-            self._latch_noise_policy(step)
-
-            # 6a. Driver per-step hook (default no-op). Multi-model families
-            # (WAN 2.2 dual-expert MoE) advance their router here → set the
-            # active expert for the NEXT step (and swap it onto the GPU). Wrapped
-            # in getattr so this stays safe for any driver/trainer shape.
-            driver = getattr(self, "driver", None)
-            if driver is not None and hasattr(driver, "on_optimizer_step"):
-                driver.on_optimizer_step(step)
+            radc_on = getattr(self, "radc_controller", None) is not None
+            if not radc_on:
+                self._begin_next_step(step)
 
             # 6a-2. Adaptive layer targeting. Between analysis events this is a
             # single integer compare inside the controller; the hook is skipped
@@ -1370,6 +1378,8 @@ class PipelineTrainMixin:
             # 7a. Held-out validation (no-op unless enabled): after the step's
             # tensors are gone, and before a save of this step.
             self._maybe_validate(step, max_steps)
+            if radc_on:
+                self._begin_next_step(step)
 
             # 7b. Adaptive rebuild exit (spec §5). The active set has shrunk
             # enough to be worth restarting over: save a full resumable

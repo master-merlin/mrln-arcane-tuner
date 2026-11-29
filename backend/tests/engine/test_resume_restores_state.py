@@ -298,6 +298,28 @@ def test_a_resumed_controller_decides_as_the_run_that_never_stopped(tmp_path):
     assert events == [{"schema": 1, "event": "resume", "step": 7}]
 
 
+@pytest.mark.parametrize("stop_at, action", [(3, "apply"), (4, "revert")])
+def test_a_resume_after_a_decision_draws_its_first_step_under_it(tmp_path, stop_at, action):
+    """A stop right after the pass that applied (or reverted) a table: the resumed run's first
+    step draws under that decision's table, as the unbroken run's does."""
+    (tmp_path / "first").mkdir()
+    (tmp_path / "resumed").mkdir()
+    first = _controlled(lifecycle._RadcLoop(tmp_path / "first", lifecycle.ON, steps=6,
+                                            loss=lifecycle.apply_then_worse))
+    first.checkpoint_manager = CheckpointManager(str(tmp_path / "first"))
+    _run_with_stop(first, stop_at)
+    decision = _decision_lines(tmp_path / "first")[-1]
+    assert (decision["step"], decision["action"]) == (stop_at - 1, action)
+    folder = tmp_path / "first" / f"checkpoint-{stop_at - 1:06d}"
+    resumed = _controlled(lifecycle._RadcLoop(tmp_path / "resumed", lifecycle.ON, steps=6,
+                                              loss=lifecycle.apply_then_worse, resume_from=folder,
+                                              global_step=stop_at - 1))
+    seen = lifecycle.record_draw_versions(resumed)
+    _run_with_stop(resumed, None)
+    assert decision["version"] == first.radc_controller.policy.version
+    assert seen[0] == (stop_at, decision["version"])
+
+
 def _saved_controller(tmp_path):
     """A controller that applied a table (version 1), with its observer's open sums."""
     trainer = lifecycle._RadcLoop(tmp_path, lifecycle.ON, steps=1)

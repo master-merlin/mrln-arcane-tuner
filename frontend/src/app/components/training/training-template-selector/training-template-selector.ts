@@ -282,13 +282,14 @@ export class TrainingTemplateSelectorComponent implements OnInit {
     }
   }
 
-  /** Set the active template without triggering an auto-save of the (about to
-   *  be patched) form. The caller's own patch settles inside the suppression
-   *  window, matching the dynamic-config's loadExternalConfig timing. */
+  /** Set the adopted template as the save-target without touching the auto-save
+   *  suppression. The form that called `adoptExternalTemplate` latched it before
+   *  its patch and releases it through its own numbered release, the one owner of
+   *  that release; until this runs, `_pendingAdopt` keeps every save away from the
+   *  previously-active id. A release of its own here, started by an adopt that
+   *  resolved late, would clear the suppression in the middle of a later apply. */
   private _setActiveTemplateQuietly(id: string): void {
-    this.suppressAutoSave.set(true);
     this.activeTemplateId.set(id);
-    setTimeout(() => this.suppressAutoSave.set(false), 1500);
   }
 
   /**
@@ -341,11 +342,14 @@ export class TrainingTemplateSelectorComponent implements OnInit {
 
   applyTemplate(tplId: string, auto = false) {
     const previous = this.activeTemplateId();
-    this.suppressAutoSave.set(true);
     this.activeTemplateId.set(tplId);
 
+    // An unlisted id applies nothing, so it leaves the suppression as it is: it may belong
+    // to an apply still settling, which only the form's release ends.
     const tpl = this.filteredTemplates().find(t => t.id === tplId);
-    if (!tpl) { this.suppressAutoSave.set(false); return; }
+    if (!tpl) return;
+    // Latched before the form patches; the form releases it (its numbered release).
+    this.suppressAutoSave.set(true);
 
     // A user-driven selection updates the persisted active template so a later
     // reload restores it. The one-time `auto` apply on load must NOT persist —

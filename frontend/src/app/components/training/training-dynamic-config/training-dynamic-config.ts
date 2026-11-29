@@ -714,7 +714,8 @@ export class TrainingDynamicConfigComponent {
   // Track the current definition_id reactively
   currentDefinitionId = signal<string>('');
 
-  // Model change → target layers modal
+  // While a template or job applies: the model-change effects (target layers modal,
+  // family switch) stand aside. Seeding is gated separately by `_seedingBlocked`.
   private _isTemplateApplying = false;
   // Set once a Jobs-screen handoff (Reload / Save template) has been applied,
   // so the selector's one-time `auto` template apply yields to it.
@@ -892,8 +893,8 @@ export class TrainingDynamicConfigComponent {
     // change driven by such a template never clobbers the template's values even
     // if the HTTP response lands after the block has been released, unless a
     // reset (the Default template, a rebuild) handed the form back since.
-    const blockedAtRequest = this._seedingBlocked;
-    const resetsAtRequest = this._resets;
+    // The block this request was made under, named by the reset count (-1: none).
+    const blockedUnder = this._seedingBlocked ? this._resets : -1;
     this.modelCapabilitiesService.getCapabilities(definitionId).subscribe({
       next: (caps) => {
         if (request !== this._capabilitiesRequest) return; // superseded by a later selection
@@ -902,7 +903,7 @@ export class TrainingDynamicConfigComponent {
         // Fill pristine controls from the definition's per-definition defaults.
         // Skipped when this load was triggered as part of applying a template
         // (the template's values must win), unless the form was reset since.
-        const blocked = blockedAtRequest && this._resets === resetsAtRequest;
+        const blocked = blockedUnder === this._resets;
         if (!blocked && caps?.defaults) {
           this.applyDefinitionDefaults(caps.defaults);
         }
@@ -1402,6 +1403,18 @@ export class TrainingDynamicConfigComponent {
     }
   }
 
+  /**
+   * Opens the guard for a Jobs-screen handoff that carries values (reload, save template):
+   * the template guard, the seeding block and the selector's auto-save suppression, released
+   * together by `_releaseApplyGuardLater`.
+   */
+  private _beginExternalApply(): void {
+    this._externalConfigApplied = true;
+    this._isTemplateApplying = true;
+    this._seedingBlocked = true;
+    this.templateSelector?.suppressAutoSave.set(true);
+  }
+
   /** Counts template/job applies: only the latest apply's timer releases the guard. */
   private _applyGeneration = 0;
 
@@ -1632,13 +1645,8 @@ export class TrainingDynamicConfigComponent {
    * immediately rewrite the template.
    */
   applyExistingTemplate(templateId: string, name: string, config: TrainingConfig, definitionId: string) {
-    this._externalConfigApplied = true;
-    this._isTemplateApplying = true;
-    this._seedingBlocked = true;
-    if (this.templateSelector) {
-      this.templateSelector.suppressAutoSave.set(true);
-      this.templateSelector.adoptExternalTemplate(templateId, name, config, definitionId);
-    }
+    this._beginExternalApply();
+    this.templateSelector?.adoptExternalTemplate(templateId, name, config, definitionId);
 
     const resumePath = this.form.get('resume_from_checkpoint')?.value;
 
@@ -1662,12 +1670,7 @@ export class TrainingDynamicConfigComponent {
 
   loadExternalConfig(config: TrainingConfig) {
     // Suppress auto-save so patching the form doesn't create a new template
-    this._externalConfigApplied = true;
-    this._isTemplateApplying = true;
-    this._seedingBlocked = true;
-    if (this.templateSelector) {
-      this.templateSelector.suppressAutoSave.set(true);
-    }
+    this._beginExternalApply();
 
     // Preserve session-specific fields that should not be overwritten by templates
     const resumePath = this.form.get('resume_from_checkpoint')?.value;

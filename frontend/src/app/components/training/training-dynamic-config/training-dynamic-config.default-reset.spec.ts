@@ -98,6 +98,7 @@ const value = (c: Form, key: string) => c.form.get(key)?.value;
 const timestep = (c: Form) => ({
     mode: value(c, 'timestep_sampling'), mu: value(c, 'logit_normal_mu'), sigma: value(c, 'logit_normal_sigma'),
 });
+const muSigma = (c: Form) => [value(c, 'logit_normal_mu'), value(c, 'logit_normal_sigma')];
 
 /** A user edit: the value, and the control marked edited. A list gets new rows, one marked edited. */
 function edit(c: Form, key: string, v: unknown) {
@@ -130,9 +131,10 @@ function applyTemplate(c: Form, config: Record<string, unknown>) {
 
 const pickDefault = (c: Form) => c.onTemplateApplied({ config: {}, isDefault: true });
 
+beforeEach(() => vi.useFakeTimers());
+afterEach(() => vi.useRealTimers());
+
 describe('TrainingDynamicConfig: a reset hands every field back to the model defaults', () => {
-    beforeEach(() => vi.useFakeTimers());
-    afterEach(() => vi.useRealTimers());
 
     it('the Default template after an edit shows the model default, not the schema default', () => {
         const { c } = build();
@@ -207,11 +209,11 @@ describe('TrainingDynamicConfig: a reset hands every field back to the model def
         load(c, 'moss-image-base');
         edit(c, 'logit_normal_mu', 0.5);
         applyTemplate(c, { logit_normal_sigma: 0.8 });
-        expect([value(c, 'logit_normal_mu'), value(c, 'logit_normal_sigma')]).toEqual([0.5, 0.8]);
+        expect(muSigma(c)).toEqual([0.5, 0.8]);
         c.applyDefinitionDefaults(MOSS);
-        expect([value(c, 'logit_normal_mu'), value(c, 'logit_normal_sigma')]).toEqual([0.5, 0.8]);
+        expect(muSigma(c)).toEqual([0.5, 0.8]);
         pickDefault(c);
-        expect([value(c, 'logit_normal_mu'), value(c, 'logit_normal_sigma')]).toEqual([1.09, 0.95]);
+        expect(muSigma(c)).toEqual([1.09, 0.95]);
     });
 
     it('a model switch on the same form keeps an edit', () => {
@@ -230,7 +232,7 @@ describe('TrainingDynamicConfig: a reset hands every field back to the model def
         fixture.componentRef.setInput('schema', { ...SCHEMA });
         fixture.detectChanges();
         c.applyDefinitionDefaults(MOSS);
-        expect([value(c, 'logit_normal_mu'), value(c, 'logit_normal_sigma')]).toEqual([1.09, 0.95]);
+        expect(muSigma(c)).toEqual([1.09, 0.95]);
         expect(c.form.dirty).toBe(false);
     });
 
@@ -246,16 +248,13 @@ describe('TrainingDynamicConfig: a reset hands every field back to the model def
         routes[route](c, { logit_normal_mu: 0.3 });
         vi.advanceTimersByTime(1600);
         load(c, 'moss-image-base');
-        expect([value(c, 'logit_normal_mu'), value(c, 'logit_normal_sigma')]).toEqual([0.3, 0.95]);
+        expect(muSigma(c)).toEqual([0.3, 0.95]);
         pickDefault(c);
-        expect([value(c, 'logit_normal_mu'), value(c, 'logit_normal_sigma')]).toEqual([1.09, 0.95]);
+        expect(muSigma(c)).toEqual([1.09, 0.95]);
     });
 });
 
 describe('TrainingDynamicConfig: a reset while a capabilities answer is in flight', () => {
-    beforeEach(() => vi.useFakeTimers());
-    afterEach(() => vi.useRealTimers());
-
     function held() {
         const pending: Record<string, Subject<unknown>> = {};
         const { c } = build({ getCapabilities: (id: string) => (pending[id] = new Subject<unknown>()) });
@@ -311,9 +310,9 @@ describe('TrainingDynamicConfig: a reset while a capabilities answer is in fligh
         load('moss-image-base');
         c.onTemplateApplied({ config: { logit_normal_mu: 0.3 }, isDefault: false });
         answer('moss-image-base');
-        expect([value(c, 'logit_normal_mu'), value(c, 'logit_normal_sigma')]).toEqual([0.3, 1.0]);
+        expect(muSigma(c)).toEqual([0.3, 1.0]);
         vi.advanceTimersByTime(1600);
-        expect([value(c, 'logit_normal_mu'), value(c, 'logit_normal_sigma')]).toEqual([0.3, 1.0]);
+        expect(muSigma(c)).toEqual([0.3, 1.0]);
     });
 
     it('an answer that errors after the Default template leaves the schema defaults', () => {
@@ -327,9 +326,6 @@ describe('TrainingDynamicConfig: a reset while a capabilities answer is in fligh
 });
 
 describe('TrainingDynamicConfig: overlapping template applies', () => {
-    beforeEach(() => vi.useFakeTimers());
-    afterEach(() => vi.useRealTimers());
-
     it('the Default template timer does not release a later template guard', () => {
         const { c } = build();
         pickDefault(c);
@@ -340,6 +336,6 @@ describe('TrainingDynamicConfig: overlapping template applies', () => {
         expect(value(c, 'logit_normal_sigma')).toBe(1.0); // still guarded
         vi.advanceTimersByTime(1000); // 2600 ms
         c.applyDefinitionDefaults(MOSS);
-        expect([value(c, 'logit_normal_mu'), value(c, 'logit_normal_sigma')]).toEqual([0.3, 0.95]);
+        expect(muSigma(c)).toEqual([0.3, 0.95]);
     });
 });

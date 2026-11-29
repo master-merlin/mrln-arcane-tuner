@@ -340,6 +340,16 @@ describe('TrainingDynamicConfig: distillation handling', () => {
         });
     }
 
+    it('a typed guidance target goes back to the model default on the Default template', () => {
+        const { c, select } = build();
+        select('both-default');
+        pick(c, 'distillation_guidance_scale', '3.0');
+        c.onTemplateApplied({ config: {}, isDefault: true });
+        const payload = submitted(c);
+        expect(payload['distillation_guidance_scale']).toBe(2.5);
+        expect(payload['distillation_guidance_schedule']).toBe('sigma');
+    });
+
     it("a guidance target and schedule from the model's defaults still follow the handling", () => {
         const { c, select } = build();
         select('both-default');

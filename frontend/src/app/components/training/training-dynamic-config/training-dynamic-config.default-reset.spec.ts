@@ -1,0 +1,253 @@
+import { signal } from '@angular/core';
+import { TestBed } from '@angular/core/testing';
+import { FormControl } from '@angular/forms';
+import { of } from 'rxjs';
+
+import { TrainingDynamicConfigComponent } from './training-dynamic-config';
+import { DatasetService } from '../../../services/dataset';
+import { DatasetStore } from '../../../state/dataset.store';
+import { ToastService } from '../../../services/toast';
+import { SystemService } from '../../../services/system.service';
+import { JobService } from '../../../services/job';
+import { ConfigHelpService } from '../../../services/config-help.service';
+import { ModelService } from '../../../services/model.service';
+import { RegistryStore } from '../../../state/registry.store';
+import { ModelCapabilitiesService } from '../../../services/model-capabilities.service';
+import type { SchemaNode } from '../schema-node';
+
+/**
+ * The Default template means "the selected model's default settings". A field the user edited
+ * before picking it must show that model's default afterwards, not the schema default: the reset
+ * hands every control back to the automatic seeding (nothing edited, restored or seed-owned is
+ * left), and the model's defaults go back in.
+ */
+const SCHEMA: SchemaNode = {
+    type: 'object',
+    properties: {
+        definition_id: { type: 'string', default: '' },
+        model_family: { type: 'string', default: 'flux2' },
+        learning_rate: { type: 'number', default: 1e-4 },
+        datasets: {
+            type: 'array',
+            minItems: 1,
+            items: { type: 'object', properties: { dataset_name: { type: 'string', default: '' } } },
+        },
+        timestep_sampling: {
+            type: 'string',
+            enum: ['logit_normal', 'uniform', 'sigmoid', 'cosmap', 'mode', 'flux_shift', 'radc', 'model_shift', 'fixed_sigmas'],
+            default: 'logit_normal',
+            group: 'STRATEGY',
+        },
+        logit_normal_mu: { type: 'number', default: 0.0, group: 'STRATEGY', depends_on: 'timestep_sampling:logit_normal' },
+        logit_normal_sigma: { type: 'number', default: 1.0, group: 'STRATEGY', depends_on: 'timestep_sampling:logit_normal' },
+        flux_shift_max: { type: 'number', default: 1.16, group: 'STRATEGY', depends_on: 'timestep_sampling:flux_shift' },
+        radc_uniform_prob: { type: 'number', default: 0.0, group: 'STRATEGY', depends_on: 'timestep_sampling:radc' },
+        fixed_sigmas: {
+            anyOf: [{ type: 'array', items: { type: 'number' } }, { type: 'null' }],
+            default: null,
+            group: 'STRATEGY',
+            depends_on: 'timestep_sampling:fixed_sigmas',
+        },
+    },
+} as unknown as SchemaNode;
+
+// resolve_capabilities(...)["defaults"], as the backend returns them (timestep keys and one other).
+const MOSS = { learning_rate: 1e-4, timestep_sampling: 'logit_normal', logit_normal_mu: 1.09, logit_normal_sigma: 0.95 };
+const FLUX2 = { learning_rate: 1e-4 };
+const FLUX3 = { learning_rate: 1e-4, timestep_sampling: 'uniform' };
+const H3_IMAGE = { learning_rate: 1e-4, timestep_sampling: 'fixed_sigmas', fixed_sigmas: [1.0, 0.75, 0.25] };
+
+const DEFAULTS_BY_ID: Record<string, Record<string, unknown>> = {
+    'moss-image-base': MOSS,
+    'flux2-dev': FLUX2,
+    'flux3-image-klein-base': FLUX3,
+    'minimax-h3-image-t2i': H3_IMAGE,
+};
+
+function build(capabilities: { getCapabilities: (id: string) => unknown } = {
+    getCapabilities: (id: string) => of({ defaults: DEFAULTS_BY_ID[id] }),
+}) {
+    TestBed.configureTestingModule({
+        imports: [TrainingDynamicConfigComponent],
+        providers: [
+            { provide: DatasetService, useValue: { listDatasets: () => of([]) } },
+            { provide: DatasetStore, useValue: {} },
+            { provide: ToastService, useValue: { error: () => {}, success: () => {} } },
+            { provide: SystemService, useValue: {} },
+            { provide: JobService, useValue: { estimate: () => of(null) } },
+            { provide: ConfigHelpService, useValue: { getConfigHelp: () => of({}) } },
+            { provide: ModelService, useValue: { getGlobalSettings: () => of({ default_model_path: '' }) } },
+            { provide: RegistryStore, useValue: { loadFor: () => Promise.resolve(), byId: () => () => null } },
+            { provide: ModelCapabilitiesService, useValue: capabilities },
+        ],
+    });
+    TestBed.overrideComponent(TrainingDynamicConfigComponent, { set: { template: '', imports: [] } });
+    const fixture = TestBed.createComponent(TrainingDynamicConfigComponent);
+    fixture.componentRef.setInput('schema', SCHEMA);
+    fixture.detectChanges(); // runs the effect -> buildForm()
+    return { fixture, c: fixture.componentInstance };
+}
+
+type Form = TrainingDynamicConfigComponent;
+
+/** The selected definition's capabilities answer, through the real loading path. */
+const load = (c: Form, id: string) =>
+    (c as unknown as { _loadFieldCapabilities(id: string): void })._loadFieldCapabilities(id);
+
+const value = (c: Form, key: string) => c.form.get(key)?.value;
+const timestep = (c: Form) => ({
+    mode: value(c, 'timestep_sampling'), mu: value(c, 'logit_normal_mu'), sigma: value(c, 'logit_normal_sigma'),
+});
+
+/** A user edit: the value, and the control marked edited. A list gets new rows, one marked edited. */
+function edit(c: Form, key: string, v: unknown) {
+    const control = c.form.get(key)!;
+    if (Array.isArray(v)) {
+        const rows = c.getFormArray(key);
+        rows.clear();
+        for (const item of v) rows.push(new FormControl(item));
+        rows.at(0).markAsDirty();
+        return;
+    }
+    control.setValue(v);
+    control.markAsDirty();
+}
+
+function submitted(c: Form): Record<string, unknown> {
+    let payload: Record<string, unknown> | undefined;
+    const sub = c.configSubmitted.subscribe((cfg: Record<string, unknown>) => { payload = cfg; });
+    c.onSubmit();
+    sub.unsubscribe();
+    if (!payload) throw new Error('the form did not submit');
+    return payload;
+}
+
+/** Apply a template the way the selector does, then let the 1.5 s template guard lapse. */
+function applyTemplate(c: Form, config: Record<string, unknown>) {
+    c.onTemplateApplied({ config, isDefault: false });
+    vi.advanceTimersByTime(1600);
+}
+
+const pickDefault = (c: Form) => c.onTemplateApplied({ config: {}, isDefault: true });
+
+describe('TrainingDynamicConfig: a reset hands every field back to the model defaults', () => {
+    beforeEach(() => vi.useFakeTimers());
+    afterEach(() => vi.useRealTimers());
+
+    it('the Default template after an edit shows the model default, not the schema default', () => {
+        const { c } = build();
+        load(c, 'moss-image-base');
+        expect(timestep(c)).toEqual({ mode: 'logit_normal', mu: 1.09, sigma: 0.95 });
+        edit(c, 'logit_normal_mu', 0.5);
+        pickDefault(c);
+        expect(timestep(c)).toEqual({ mode: 'logit_normal', mu: 1.09, sigma: 0.95 });
+        expect(c.form.get('logit_normal_mu')!.dirty).toBe(false);
+        expect(c.form.dirty).toBe(false);
+        expect(submitted(c)['logit_normal_mu']).toBe(1.09);
+    });
+
+    it('the reset alone leaves nothing edited', () => {
+        const { c } = build();
+        edit(c, 'logit_normal_mu', 0.5);
+        c.resetFormToDefaults();
+        expect(value(c, 'logit_normal_mu')).toBe(0.0);
+        expect(c.form.dirty).toBe(false);
+        c.applyDefinitionDefaults(MOSS);
+        expect(value(c, 'logit_normal_mu')).toBe(1.09);
+        expect(value(c, 'logit_normal_sigma')).toBe(0.95);
+    });
+
+    it('the reset alone leaves nothing restored', () => {
+        const { c } = build();
+        applyTemplate(c, { logit_normal_mu: 0.3 });
+        c.resetFormToDefaults();
+        c.applyDefinitionDefaults(MOSS);
+        expect(value(c, 'logit_normal_mu')).toBe(1.09);
+    });
+
+    it('the reset alone schedules no auto-save', () => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
+        const { fixture, c } = build();
+        c.form.get('definition_id')!.setValue('moss-image-base');
+        fixture.detectChanges();
+        vi.advanceTimersByTime(3000);
+        const selector = { suppressAutoSave: signal(false), triggerAutoSave: vi.fn() };
+        (c as unknown as { templateSelector: unknown }).templateSelector = selector;
+        edit(c, 'logit_normal_mu', 0.5);
+        vi.advanceTimersByTime(1300);
+        expect(selector.triggerAutoSave).toHaveBeenCalledTimes(1); // the pipeline is live
+        c.resetFormToDefaults();
+        vi.advanceTimersByTime(3000);
+        expect(selector.triggerAutoSave).toHaveBeenCalledTimes(1);
+    });
+
+    it('an edited list goes back to the model list', () => {
+        const { c } = build();
+        load(c, 'minimax-h3-image-t2i');
+        expect(c.getFormArray('fixed_sigmas').value).toEqual([1.0, 0.75, 0.25]);
+        edit(c, 'fixed_sigmas', [0.5]);
+        pickDefault(c);
+        expect(c.getFormArray('fixed_sigmas').value).toEqual([1.0, 0.75, 0.25]);
+        expect(c.getFormArray('fixed_sigmas').dirty).toBe(false);
+    });
+
+    it('after the Default template a model switch re-seeds the field', () => {
+        const { c } = build();
+        load(c, 'moss-image-base');
+        edit(c, 'logit_normal_mu', 0.5);
+        pickDefault(c);
+        expect(timestep(c)).toEqual({ mode: 'logit_normal', mu: 1.09, sigma: 0.95 });
+        vi.advanceTimersByTime(1600);
+        load(c, 'flux2-dev');
+        expect(timestep(c)).toEqual({ mode: 'logit_normal', mu: 0.0, sigma: 1.0 });
+    });
+
+    it('a template with values keeps an edit it does not name, and the Default template hands both back', () => {
+        const { c } = build();
+        load(c, 'moss-image-base');
+        edit(c, 'logit_normal_mu', 0.5);
+        applyTemplate(c, { logit_normal_sigma: 0.8 });
+        expect([value(c, 'logit_normal_mu'), value(c, 'logit_normal_sigma')]).toEqual([0.5, 0.8]);
+        c.applyDefinitionDefaults(MOSS);
+        expect([value(c, 'logit_normal_mu'), value(c, 'logit_normal_sigma')]).toEqual([0.5, 0.8]);
+        pickDefault(c);
+        expect([value(c, 'logit_normal_mu'), value(c, 'logit_normal_sigma')]).toEqual([1.09, 0.95]);
+    });
+
+    it('a model switch on the same form keeps an edit', () => {
+        const { c } = build();
+        edit(c, 'logit_normal_mu', 0.5);
+        load(c, 'moss-image-base');
+        expect(value(c, 'logit_normal_mu')).toBe(0.5);
+        load(c, 'flux2-dev');
+        expect(value(c, 'logit_normal_mu')).toBe(0.5);
+        expect(c.form.get('logit_normal_mu')!.dirty).toBe(true);
+    });
+
+    it('a rebuilt form has nothing edited', () => {
+        const { fixture, c } = build();
+        edit(c, 'logit_normal_mu', 0.5);
+        fixture.componentRef.setInput('schema', { ...SCHEMA });
+        fixture.detectChanges();
+        c.applyDefinitionDefaults(MOSS);
+        expect([value(c, 'logit_normal_mu'), value(c, 'logit_normal_sigma')]).toEqual([1.09, 0.95]);
+        expect(c.form.dirty).toBe(false);
+    });
+
+    const routes: Record<string, (c: Form, config: Record<string, unknown>) => void> = {
+        importTemplate: (c, config) => c.importTemplate('restored', config, ''),
+        applyExistingTemplate: (c, config) => c.applyExistingTemplate('tpl-1', 'restored', config, ''),
+        loadExternalConfig: (c, config) => c.loadExternalConfig(config),
+    };
+
+    it.each(Object.keys(routes))('%s restores a value the Default template later hands back', (route) => {
+        const { c } = build();
+        edit(c, 'logit_normal_mu', 0.5);
+        routes[route](c, { logit_normal_mu: 0.3 });
+        vi.advanceTimersByTime(1600);
+        load(c, 'moss-image-base');
+        expect([value(c, 'logit_normal_mu'), value(c, 'logit_normal_sigma')]).toEqual([0.3, 0.95]);
+        pickDefault(c);
+        expect([value(c, 'logit_normal_mu'), value(c, 'logit_normal_sigma')]).toEqual([1.09, 0.95]);
+    });
+});

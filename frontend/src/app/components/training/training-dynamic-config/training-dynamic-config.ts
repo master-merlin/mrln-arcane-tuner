@@ -858,6 +858,8 @@ export class TrainingDynamicConfigComponent {
           this.form.valueChanges.pipe(
             takeUntilDestroyed(this.destroyRef),
           ).subscribe((newVal) => {
+            // A reset is not an edit: its own writes never persist.
+            if (this._resetting) return;
             const defId = this.form.get('definition_id')?.value;
             if (defId) {
               this.templateAutosave.schedule(newVal, defId);
@@ -1035,7 +1037,7 @@ export class TrainingDynamicConfigComponent {
 
   /** Top-level keys a template or job restore wrote (`patchFormRecursive` on the form). Seeding
    *  never touches them, first seeding included and even when the restored value equals the schema
-   *  default, until the Default template's reset or a form rebuild hands them back (`_clearSeedRecords`). */
+   *  default, until the Default template's reset or a form rebuild hands them back (`_handBackToSeeding`). */
   private _restoredKeys = new Set<string>();
 
   private static _sameValue(a: unknown, b: unknown): boolean {
@@ -1052,11 +1054,20 @@ export class TrainingDynamicConfigComponent {
     return owned;
   }
 
-  /** The Default template's reset, and a form rebuild (`buildForm`): every control is the seeding's again. */
-  private _clearSeedRecords(): void {
+  /**
+   * The one place provenance is handed back: every control is the seeding's again, with no seeded
+   * or restored record and nothing marked edited (arrays and the form itself included). Called
+   * only at the end of `resetFormToDefaults()` and by `buildForm()`, so a caller cannot reset the
+   * values and keep the marker. `markAsPristine` emits no `valueChanges`.
+   */
+  private _handBackToSeeding(): void {
     this._seededDefaults.clear();
     this._restoredKeys.clear();
+    this.form.markAsPristine();
   }
+
+  /** True while `resetFormToDefaults()` writes: the auto-save pipeline schedules nothing from it. */
+  private _resetting = false;
 
   /**
    * Seed a list-of-primitives control (e.g. `fixed_sigmas`) from a definition default, by the
@@ -1340,8 +1351,7 @@ export class TrainingDynamicConfigComponent {
     this._isTemplateApplying = true;
     try {
       if (event.isDefault) {
-        // Default hands every control back to the seeding: no restored or seeded record survives.
-        this._clearSeedRecords();
+        // The reset itself hands every control back to the seeding (`_handBackToSeeding`).
         this.resetFormToDefaults();
         this._reapplyModelDefaults();
         // The reset drops the knob dict back to `{}`; the card re-materializes
@@ -1399,7 +1409,22 @@ export class TrainingDynamicConfigComponent {
     this.syncDistillationControls();
   }
 
+  /**
+   * Every control back to its schema default, and handed back to the seeding: nothing is left
+   * edited, restored or seed-owned when it returns (`_handBackToSeeding`). Its own writes never
+   * schedule an auto-save.
+   */
   resetFormToDefaults() {
+    this._resetting = true;
+    try {
+      this._resetValuesToSchemaDefaults();
+      this._handBackToSeeding();
+    } finally {
+      this._resetting = false;
+    }
+  }
+
+  private _resetValuesToSchemaDefaults(): void {
     const schema = this.schema();
     const props = schema?.properties || {};
 
@@ -1699,7 +1724,7 @@ export class TrainingDynamicConfigComponent {
     }
     this.form = this.fb.group(group);
     // Every provenance record names a control of the form it was made on: a rebuilt form has none.
-    this._clearSeedRecords();
+    this._handBackToSeeding();
     this.properties.set(properties);
     this.nestedItemPropsMap.set(nestedItemPropsMap);
 

@@ -503,7 +503,11 @@ _CALIB_MAX = 4.0
 #: class, not T5/UMT5's only (Qwen3 at int8: 371 MB more). An encoder whose
 #: config states no vocabulary or width is budgeted at its loaded size with a
 #: warning, and an encoder the job trains is never priced quantized.
-VRAM_FORMULA_VERSION = 6
+#: v7 — the transformer is charged per parameter class for the scheme the job runs: its kept
+#: modules at float32 unquantized too (Kandinsky 5 Pro: 4.5 GB more at ``none``), what no backend
+#: quantizes (norms, convolutions, biases, bare parameters) as loaded, ``bf16`` as loaded (a
+#: float32 model at 4 bytes, not 2), and a scheme no backend offers as the fallback that runs.
+VRAM_FORMULA_VERSION = 7
 
 #: Bytes per parameter of a module the transformer declares in ``_keep_in_fp32_modules``:
 #: diffusers loads it in float32 whatever ``torch_dtype`` the loader asks for, and the
@@ -624,40 +628,42 @@ class VRAMEstimator:
         # LoRA / optimizer / gradient rows down with it.
         native_bpp = _bytes_per_param(_precision_for(precision, primary_key))
 
+        # The requested scheme is charged as the scheme the job runs: ``bf16`` is no conversion
+        # (the factory returns the module as loaded), and a scheme no backend offers here runs as
+        # its fallback.
         quant_scheme = config.get("quantization", "none")
-        if quant_scheme != "none" and quant_scheme in _QUANT_BITS:
-            effective_bpp = _QUANT_BITS[quant_scheme] / 8
+        run_scheme = _run_scheme(config)
+        if run_scheme != "none" and run_scheme in _QUANT_BITS:
+            effective_bpp = _QUANT_BITS[run_scheme] / 8
         else:
             effective_bpp = native_bpp
 
         # Use model_size_mb if available (most accurate), else fall back to param estimate
         primary_disk_mb = _get_component_disk_mb(size_mb, primary_key)
         if primary_disk_mb > 0:
-            # Scale on-disk size by quantization ratio
-            report.model_weights_mb = primary_disk_mb * (effective_bpp / native_bpp)
+            full_mb = primary_disk_mb
             primary_params_b = (primary_disk_mb * 1024 * 1024) / (native_bpp * 1e9)
         else:
             primary_params_b = _get_primary_params(family, arch, primary_key)
-            model_bytes = primary_params_b * 1e9 * effective_bpp
-            report.model_weights_mb = model_bytes / (1024 * 1024)
+            full_mb = primary_params_b * 1e9 * native_bpp / (1024 * 1024)
 
-        # ── 1a. What a quantized transformer keeps unquantized ───────────
-        # The modules its class declares in ``_keep_in_fp32_modules`` are loaded in
-        # float32 and never quantized; they stay at ``_KEPT_BPP``, the rest is quantized.
-        kept = (
-            _primary_inventory(definition)
-            if quant_scheme not in ("none", "bf16") and quant_scheme in _QUANT_BITS
-            else None
-        )
-        kept_total = sum(n for _, n, c in kept.params if c == "kept") if kept is not None else 0
-        kept_extra_bpp = 0.0
-        if kept_total:
-            full_mb = primary_disk_mb if primary_disk_mb > 0 else primary_params_b * 1e9 * native_bpp / (1024 * 1024)
-            kept_mb = min(kept_total * native_bpp / (1024 * 1024), full_mb)
-            report.model_weights_mb = (full_mb - kept_mb) * (effective_bpp / native_bpp) + kept_mb * (
-                _KEPT_BPP / native_bpp
+        # ── 1a. Every parameter at the precision the loader and quantizer leave it in ──
+        # From the transformer's parameter inventory: what it keeps in float32, what the scheme
+        # quantizes, and what no backend touches (norms, convolutions, biases, bare parameters).
+        inventory = _primary_inventory(definition)
+        try:
+            report.model_weights_mb = _primary_weights_mb(full_mb, native_bpp, effective_bpp, run_scheme, inventory)
+        except InventoryUnavailable:
+            report.model_weights_mb = _uninventoried_weights_mb(full_mb, native_bpp, effective_bpp)
+            report.warnings.append(_NO_INVENTORY_WARNING)
+            logger.warning(
+                "vram_estimate_no_transformer_inventory",
+                family=family,
+                definition=getattr(definition, "id", None),
+                transformer_class=arch.get("transformer._class_name"),
             )
-            kept_extra_bpp = _KEPT_BPP - effective_bpp
+        kept_extra_bpp = _KEPT_BPP - effective_bpp if run_scheme != "none" else 0.0
+        kept = inventory
 
         # ── 1b. Dual-expert (WAN 2.2 MoE) second transformer ─────────────
         # WAN 2.2 is a Mixture-of-Experts: a high-noise + a low-noise expert,
@@ -983,6 +989,71 @@ class VRAMEstimator:
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+class InventoryUnavailable(Exception):
+    """The transformer has no parameter inventory: its class is not stated, found or buildable."""
+
+
+_NO_INVENTORY_WARNING = (
+    "No parameter inventory for this model's transformer: the weights estimate assumes one "
+    "precision for every parameter."
+)
+
+
+def _run_scheme(config: dict[str, Any]) -> str:
+    """The scheme the job runs for the requested ``quantization``; ``none`` for no conversion.
+
+    ``none`` and ``bf16`` convert nothing. With a card, the job's own call decides
+    (``QuantizationFactory.validate_and_fallback``). Without one the hardware cannot be asked:
+    the first of the scheme and its fallback chain that a registered backend offers, else
+    ``none``. A resolver that raises (an unknown backend name) leaves the requested scheme.
+    """
+    scheme = str(config.get("quantization", "none") or "none").lower().strip()
+    if scheme in ("none", "bf16"):
+        return "none"
+    try:
+        import torch
+
+        from app.engine.factories.quantization import _FALLBACK_MAP, QuantizationFactory
+
+        if torch.cuda.is_available():
+            backend = str(config.get("quantization_backend", "auto") or "auto")
+            run = QuantizationFactory.validate_and_fallback(scheme, backend)[1]
+        else:
+            offered = {s for b in QuantizationFactory._backends.values() for s in b.supported_schemes()}
+            run = next((s for s in [scheme, *_FALLBACK_MAP.get(scheme, [])] if s in offered), "none")
+    except Exception:  # the estimator must answer for every input
+        return scheme
+    return "none" if run in ("none", "bf16") else run
+
+
+def _share_cap(full_mb: float, off_mb: float) -> float:
+    """The share of the inventory's off-size parameters the stated size can hold: at most all of it."""
+    return 1.0 if off_mb <= 0 else min(1.0, full_mb / off_mb)
+
+
+def _primary_weights_mb(
+    full_mb: float,
+    native_bpp: float,
+    effective_bpp: float,
+    scheme: str,
+    inventory: _PrimaryInventory | None,
+) -> float:
+    """MB the transformer holds once the job runs ``scheme``: the stated size at ``effective_bpp``
+    per parameter, plus what each parameter class holds beyond that (``bytes_above``), capped
+    so the off-size share never exceeds the stated size. Raises ``InventoryUnavailable``."""
+    if inventory is None:
+        raise InventoryUnavailable
+    cap = _share_cap(full_mb, inventory.off_mb(scheme, native_bpp, effective_bpp))
+    return full_mb * effective_bpp / native_bpp + cap * inventory.bytes_above(
+        scheme, native_bpp, effective_bpp
+    ) / (1024 * 1024)
+
+
+def _uninventoried_weights_mb(full_mb: float, native_bpp: float, effective_bpp: float) -> float:
+    """One precision for every parameter: only for a transformer with no inventory, with a warning."""
+    return full_mb * effective_bpp / native_bpp
 
 
 def _block_swap_credit_mb(

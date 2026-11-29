@@ -198,31 +198,170 @@ def test_off_mb_is_the_native_size_of_what_bytes_above_charges(scheme, native, e
 # ── Kandinsky 5 Pro, the reported case ─────────────────────────────────────
 
 
-def test_kandinsky5_pro_at_int8_covers_its_parameter_inventory():
+@pytest.fixture
+def no_card(monkeypatch):
+    """No card: no installed backend or device decides the scheme, so each named scheme stands."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+
+def _assert_runs(*schemes: str) -> None:
+    from app.engine.utils.vram_estimator import _run_scheme
+
+    for scheme in schemes:
+        want = "none" if scheme == "bf16" else scheme
+        assert _run_scheme({"quantization": scheme}) == want, scheme
+
+
+def test_kandinsky5_pro_unquantized_is_charged_its_float32_kept_modules(no_card):
+    _assert_runs("none")
     defn = _definition(_FAMILIES / K5_PRO)
-    cls = _transformer_class(defn)
-    assert cls is not None and cls._keep_in_fp32_modules
-    model = _meta_instance(defn, cls)
-    total = sum(p.numel() for p in model.parameters())
-    kept = _kept(model)
+    assert _weights(defn, quantization="none") == pytest.approx(36833 + 2_381_539_328 * 2 / MIB, abs=1e-6)
+
+
+def test_bf16_is_charged_as_loaded(no_card):
+    _assert_runs("none", "bf16")
+    sdxl = next(_definition(p) for p in _DEFS if _definition(p).id == "sdxl_base_1.0")
+    assert _weights(sdxl, quantization="none") == 5135.0
+    assert _weights(sdxl, quantization="bf16") == 5135.0
+    k5 = _definition(_FAMILIES / K5_PRO)
+    assert _weights(k5, quantization="bf16") == _weights(k5, quantization="none")
+
+
+def _k5_classes() -> tuple[int, int, int]:
+    """Kandinsky 5 Pro's total, kept and quantized-Linear-weight element counts, counted in the test."""
+    defn = _definition(_FAMILIES / K5_PRO)
+    model = _meta_instance(defn, _transformer_class(defn))
+    return sum(p.numel() for p in model.parameters()), _kept(model), _linear_weights_outside_kept(model)
+
+
+def test_kandinsky5_pro_at_int8_covers_its_parameter_inventory(no_card):
+    _assert_runs("int8")
+    defn = _definition(_FAMILIES / K5_PRO)
+    total, kept, linear = _k5_classes()
     assert kept == 2_381_539_328
     int8 = _QUANT_BITS["int8"] / 8
-    inventory_mb = ((total - kept) * int8 + kept * FP32) / MIB  # 25,230.4 MiB
+    inventory_mb = (linear * int8 + kept * FP32 + (total - kept - linear) * 2) / MIB
     # The stated on-disk size (36,833 MB) is the inventory rounded to whole MB, so the
     # estimate may sit that rounding (half a MB at int8) below the inventory, never more.
     assert _weights(defn, quantization="int8") >= inventory_mb - 1.0
 
 
-def test_kandinsky5_pro_charges_the_kept_share_once_at_float32():
+def test_kandinsky5_pro_charges_the_kept_share_once_at_float32(no_card):
+    _assert_runs("int8")
     defn = _definition(_FAMILIES / K5_PRO)
-    model = _meta_instance(defn, _transformer_class(defn))
-    kept = _kept(model)
+    total, kept, linear = _k5_classes()
     disk_mb = defn.model_size_mb["transformer"]
-    want = (disk_mb - kept * 2 / MIB) * 0.5 + kept * FP32 / MIB
+    # Everything that is no quantized Linear weight stays as loaded: kept at 4 bytes, the rest at 2.
+    want = disk_mb * 0.5 + (kept * (FP32 - 1) + (total - kept - linear) * (2 - 1)) / MIB
     assert _weights(defn, quantization="int8") == pytest.approx(want, abs=1e-6)
 
 
-def test_a_swapped_kandinsky5_block_leaves_with_its_kept_modules_at_float32():
+def test_an_unsupported_width_is_charged_as_the_scheme_it_runs_as(no_card):
+    from app.engine.utils.vram_estimator import _run_scheme
+
+    defn = _definition(_FAMILIES / K5_PRO)
+    for scheme in ("int5", "int6", "int7"):
+        assert _run_scheme({"quantization": scheme}) == "int4"
+    int4 = _weights(defn, quantization="int4")
+    assert _weights(defn, quantization="int5") == _weights(defn, quantization="int6") == _weights(
+        defn, quantization="int7"
+    ) == int4
+
+
+@pytest.mark.parametrize(
+    ("forced", "requested", "same_as"), [(("bitsandbytes", "nf4"), "int6", "nf4"), (("auto", "none"), "nvfp4", "none")]
+)
+def test_a_fallback_the_card_forces_is_the_scheme_charged(monkeypatch, forced, requested, same_as):
+    from app.engine.factories.quantization import QuantizationFactory
+    from app.engine.utils.vram_estimator import _run_scheme
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(QuantizationFactory, "validate_and_fallback", classmethod(lambda cls, s, b="auto": forced))
+    assert _run_scheme({"quantization": requested}) == forced[1]
+    defn = _definition(_FAMILIES / K5_PRO)
+    assert _weights(defn, quantization=requested) == _weights(defn, quantization=same_as)
+
+
+def test_an_unknown_backend_leaves_the_requested_scheme(monkeypatch):
+    from app.engine.utils.vram_estimator import _run_scheme
+
+    defn = _definition(_FAMILIES / K5_PRO)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    _assert_runs("int8")
+    plain = _weights(defn, quantization="int8")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    assert _run_scheme({"quantization": "int8", "quantization_backend": "nope"}) == "int8"
+    assert _weights(defn, quantization="int8", quantization_backend="nope") == plain
+
+
+def test_sdxl_at_int4_charges_linear_biases_as_bf16(no_card):
+    _assert_runs("int4", "nf4")
+    sdxl = next(_definition(p) for p in _DEFS if _definition(p).id == "sdxl_base_1.0")
+    model = _meta_instance(sdxl, _transformer_class(sdxl))
+    n, e = 4, 0.5  # float32 on disk; int4 and nf4 both hold half a byte per quantized weight
+    linear_weights = _linear_weights_outside_kept(model)
+    bias_count = sum(
+        m.bias.numel() for m in model.modules() if isinstance(m, torch.nn.Linear) and m.bias is not None
+    )
+    assert bias_count > 0 and _kept(model) == 0
+    total = sum(p.numel() for p in model.parameters())
+    rest = total - linear_weights - bias_count
+    full = sdxl.model_size_mb["unet"]
+    biases_at_4 = full * e / n + (bias_count * (4 - e) + rest * (n - e)) / MIB
+    int4 = _weights(sdxl, quantization="int4")
+    assert int4 == pytest.approx(biases_at_4 - bias_count * 2 / MIB, abs=1e-6)
+    assert _weights(sdxl, quantization="nf4") - int4 == pytest.approx(bias_count * 2 / MIB, abs=1e-6)
+
+
+def _kept_only_inventory(numel: int):
+    from app.engine.utils.vram_estimator import _PrimaryInventory
+
+    return _PrimaryInventory(params=(("blocks.0.w", numel, "kept"),), lengths=(("blocks", 1),))
+
+
+def test_the_share_cap_keeps_the_row_within_the_stated_size():
+    from app.engine.utils.vram_estimator import _primary_weights_mb, _share_cap
+
+    inventory = _kept_only_inventory(1_048_576)
+    assert _primary_weights_mb(1.0, 2, 2, "none", inventory) == 2.0  # uncapped: 1.0 + 2.0
+    assert _share_cap(10.0, 0.0) == 1.0
+
+
+def test_the_weights_helper_refuses_without_an_inventory():
+    from app.engine.utils.vram_estimator import InventoryUnavailable, _primary_weights_mb
+
+    with pytest.raises(InventoryUnavailable):
+        _primary_weights_mb(100.0, 2, 1, "int8", None)
+
+
+@pytest.mark.parametrize("scheme", ["none", "int8"])
+def test_an_estimate_without_an_inventory_says_so(no_card, scheme):
+    from structlog.testing import capture_logs
+
+    from app.engine.utils.vram_estimator import _NO_INVENTORY_WARNING, _uninventoried_weights_mb
+
+    _assert_runs(scheme)
+    schnell = next(_definition(p) for p in _DEFS if _definition(p).id == "flux1-schnell")
+    with capture_logs() as logs:
+        report = VRAMEstimator.estimate(schnell, {"quantization": scheme}, check_fit=False)
+    assert report.warnings.count(_NO_INVENTORY_WARNING) == 1
+    e = 2 if scheme == "none" else _QUANT_BITS[scheme] / 8
+    assert report.model_weights_mb == _uninventoried_weights_mb(schnell.model_size_mb["transformer"], 2, e)
+    records = [r for r in logs if r["event"] == "vram_estimate_no_transformer_inventory"]
+    assert len(records) == 1 and records[0]["log_level"] == "warning"
+    k5 = VRAMEstimator.estimate(_definition(_FAMILIES / K5_PRO), {"quantization": scheme}, check_fit=False)
+    assert _NO_INVENTORY_WARNING not in k5.warnings
+
+
+def test_the_per_dtype_charge_has_one_caller():
+    from app.engine.utils import vram_estimator
+
+    source = Path(vram_estimator.__file__).read_text(encoding="utf-8")
+    assert source.count("_uninventoried_weights_mb(") == 2  # its definition and the one caller
+
+
+def test_a_swapped_kandinsky5_block_leaves_with_its_kept_modules_at_float32(no_card):
+    _assert_runs("int8")
     defn = _definition(_FAMILIES / K5_PRO)
     model = _meta_instance(defn, _transformer_class(defn))
     group = defn.block_topology[0]
@@ -234,20 +373,6 @@ def test_a_swapped_kandinsky5_block_leaves_with_its_kept_modules_at_float32():
     unswapped = _weights(defn, quantization="int8")
     swapped_weights = _weights(defn, quantization="int8", block_swap_config={group["name"]: 50})
     assert unswapped - swapped_weights == pytest.approx(swapped * on_card_block_mb, abs=1e-6)
-
-
-@pytest.mark.parametrize("scheme", ["none", "bf16"])
-def test_an_unquantized_transformer_is_charged_as_before(scheme):
-    defn = _definition(_FAMILIES / K5_PRO)
-    plain = _definition(_FAMILIES / K5_PRO)
-    plain.architecture_params = {
-        k: v for k, v in plain.architecture_params.items() if k != "transformer._class_name"
-    }
-    assert _weights(defn, quantization=scheme) == _weights(plain, quantization=scheme)
-    swap = {"visual_transformer_blocks": 50}
-    assert _weights(defn, quantization=scheme, block_swap_config=swap) == _weights(
-        plain, quantization=scheme, block_swap_config=swap
-    )
 
 
 # ── The class: every registered definition whose transformer declares kept modules ──
@@ -281,26 +406,124 @@ def test_the_class_covers_every_family_that_declares_kept_modules():
     assert {"wan21", "wan22", "wan22_ti2v_5b", "bernini_r", "kandinsky5", "krea2", "minimax_h3", "flux3", "minimax_h3_image"} <= families
 
 
-@pytest.mark.parametrize("path", _declaring(), ids=lambda p: p.stem)
-def test_the_estimators_kept_share_is_the_meta_inventory(path):
-    """At int8 the weights row rises by exactly the kept share times (float32 - int8) bytes."""
+#: The run schemes every inventoried definition is checked at (no card patched in, so each stands).
+_RUN_SCHEMES = ("none", "int4", "nf4", "nvfp4", "int8", "fp8")
+#: Bytes per element of the bias of a quantized Linear, where a scheme leaves it at another
+#: precision than it was loaded in: int4 casts the whole layer to bf16, nf4 builds a float32 layer.
+_BIAS_BYTES = {"int4": 2, "nf4": 4}
+
+#: Definitions whose stated primary size (``model_size_mb``, else the family table's parameter
+#: count at the stated precision) differs from the size of the parameters its class builds by
+#: more than 1 MB: ``definition id: (R, why)``, ``R = full_mb - total * n / MiB``. The row keeps
+#: the stated size as its base; each R is measured, and each reason is what the stated number is.
+_DECIMAL = "stated in decimal MB (10^6 bytes), not MiB"
+_TABLE = "no model_size_mb: the family table's parameter count, rounded to 0.1 B"
+_F32_STORED = "the checkpoint stores its float32 modules at 4 bytes (index total_size)"
+_SDXL = "stated float32, sized as the half-precision file"
+_DISK_RESIDUAL_MB: dict[str, tuple[float, str]] = {
+    "minimax-h3-image-t2i": (37.108560, "the checkpoint stores three kept modules in float32"),
+    "minimax-h3-fl2va": (32.844785, _F32_STORED),
+    "minimax-h3-ref2va": (32.844785, _F32_STORED),
+    "minimax-h3-t2va": (32.844785, _F32_STORED),
+    "sdxl_base_1.0": (-4659.096695, _SDXL),
+    "illustrious-xl-v2.0": (-4659.096695, _SDXL),
+    "noobai-xl-v1.1": (-4659.096695, _SDXL),
+    "lumina-image-2.0": (5461.380376, "stated as the float32 checkpoint in decimal MB; loaded bf16"),
+    "chroma1-base": (824.718784, _DECIMAL),
+    "chroma1-hd": (824.718784, _DECIMAL),
+    "ernie-image-base-8b": (677.333740, _DECIMAL + ", rounded to 0.1 GB"),
+    "flux1-dev": (1099.865112, _DECIMAL + ", rounded to 0.1 GB"),
+    "flux1-kontext-dev": (1099.865112, _DECIMAL + ", rounded to 0.1 GB"),
+    "flux2-dev": (2938.968750, _DECIMAL + ", rounded to 0.1 GB"),
+    "flux2-klein-base-9b": (883.980469, _DECIMAL + ", rounded to 0.1 GB"),
+    "flux3-image-klein-base": (516.229004, _DECIMAL),
+    "moss-image-base": (471.265625, _DECIMAL),
+    "moss-image-sft": (471.265625, _DECIMAL),
+    "nucleus-image": (1567.980781, _DECIMAL),
+    "qwen-image-2512": (1932.102417, _DECIMAL + ", rounded to 0.1 GB"),
+    "qwen-image-edit-2509": (1932.102417, _DECIMAL + ", rounded to 0.1 GB"),
+    "qwen-image-edit-2511": (1932.102417, _DECIMAL + ", rounded to 0.1 GB"),
+    "zimage-base": (560.443237, _DECIMAL + ", rounded to 0.1 GB"),
+    "zimage-de-turbo": (560.443237, _DECIMAL + ", rounded to 0.1 GB"),
+    "bernini-r-14b": (21.865112, "stated as the family table's 14.3 B at 2 bytes"),
+    "bernini-r-1.3b": (-36.233521, _TABLE),
+    "hv15-480p-i2v": (-50.751038, _TABLE),
+    "hv15-480p-t2v": (-50.751038, _TABLE),
+    "ideogram4-fp8": (39.504150, _TABLE),
+    "k5-t2v-lite-sft-5s": (-14.692017, _TABLE),
+    "krea2-raw": (-38.286278, _TABLE),
+    "krea2-turbo": (-38.286278, _TABLE),
+    "longcat-image-base": (42.337280, _TABLE),
+    "ltx2-3-base": (45.443359, _TABLE),
+    "ltx2-5-base": (-167.578125, "no model_size_mb: the family table's 18.9 B is LTX-2.3's, below this class"),
+    "ovis-image-base": (56.362671, _TABLE),
+    "prx-sft": (55.901245, _TABLE),
+    "prx-pixel-t2i": (-6.744141, _TABLE),
+    "wan2.1-t2v-14b": (21.950562, _TABLE),
+    "wan2.2-t2v-a14b": (21.950562, _TABLE),
+    "wan2.2-i2v-a14b": (21.169312, _TABLE),
+    # The family table's 14.3 B is the T2V 14B's; these two classes build 16.4 B and 1.4 B.
+    "wan2.1-i2v-14b-720p": (-3995.664185, "no model_size_mb: the family table's 14.3 B is the T2V 14B's"),
+    "wan2.1-i2v-14b-480p": (-3995.664185, "no model_size_mb: the family table's 14.3 B is the T2V 14B's"),
+    "wan2.1-t2v-1.3b": (23713.285522, "no model_size_mb: the family table's 14.3 B is the T2V 14B's"),
+}
+
+
+def _inventoried() -> list[Path]:
+    return [p for p in _DEFS if _definition(p).id not in _UNRESOLVED_REASONS]
+
+
+def test_every_listed_residual_is_an_inventoried_definition():
+    ids = {_definition(p).id for p in _inventoried()}
+    assert set(_DISK_RESIDUAL_MB) <= ids, sorted(set(_DISK_RESIDUAL_MB) - ids)
+
+
+def _in_test_bytes(model: torch.nn.Module, scheme: str, n: float, e: float) -> float:
+    """``sum(numel * bytes)`` of ``model`` once ``scheme`` runs, classed in the test."""
+    declared = list(getattr(type(model), "_keep_in_fp32_modules", None) or [])
+    linears = {name: m for name, m in model.named_modules() if isinstance(m, torch.nn.Linear)}
+    out = 0.0
+    for name, p in model.named_parameters():
+        owner, _, leaf = name.rpartition(".")
+        if any(m in name.split(".") for m in declared):
+            size = FP32
+        elif owner in linears and leaf == "weight":
+            whole_blocks = all(d % 16 == 0 for d in p.shape)
+            size = n if scheme == "nvfp4" and not whole_blocks else e
+        elif owner in linears and leaf == "bias":
+            size = _BIAS_BYTES.get(scheme, n)
+        else:
+            size = n
+        out += p.numel() * size
+    return out
+
+
+@pytest.mark.parametrize("path", _inventoried(), ids=lambda p: p.stem)
+def test_every_run_scheme_charges_the_inventory_for_every_definition(no_card, path):
+    from app.engine.utils import vram_estimator as ve
+
+    _assert_runs(*_RUN_SCHEMES, "bf16")
     defn = _definition(path)
-    kept = _kept(_meta_instance(defn, _transformer_class(defn)))
-    assert kept > 0
-    plain = _definition(path)
-    plain.architecture_params = {
-        k: v for k, v in plain.architecture_params.items() if k != "transformer._class_name"
-    }
-    precision = defn.detected_precision.get("transformer") or defn.detected_precision.get("unet")
-    assert precision == "torch.bfloat16"
-    int8 = _QUANT_BITS["int8"] / 8
-    # Unquantized, nothing moves: the kept share is charged only when the transformer is quantized.
-    assert _weights(defn, quantization="none") == _weights(plain, quantization="none")
-    gained = _weights(defn, quantization="int8") - _weights(plain, quantization="int8")
-    # A dual-expert run with both experts resident (the "auto" default) charges the share twice.
-    resident = round(_weights(plain, quantization="none") / _weights(plain, quantization="none", expert_swap_mode="swap"))
+    inventory = ve._primary_inventory(defn)
+    assert inventory is not None, defn.id
+    model = _meta_instance(defn, _transformer_class(defn))
+    total = sum(p.numel() for p in model.parameters())
+    n = ve._bytes_per_param(ve._precision_for(defn.detected_precision, "unet"))
+    disk_mb = ve._get_component_disk_mb(defn.model_size_mb, "unet")
+    full_mb = disk_mb if disk_mb > 0 else ve._get_primary_params(defn.family, defn.architecture_params) * 1e9 * n / MIB
+    residual = full_mb - total * n / MIB
+    if defn.id in _DISK_RESIDUAL_MB:
+        assert residual == pytest.approx(_DISK_RESIDUAL_MB[defn.id][0], abs=1e-3), defn.id
+    else:
+        assert abs(residual) <= 1.0, f"{defn.id}: stated size sits {residual:.6f} MB from its built parameters"
+    resident = round(_weights(defn, quantization="none") / _weights(defn, quantization="none", expert_swap_mode="swap"))
     assert resident in (1, 2)
-    assert gained == pytest.approx(resident * kept * (FP32 - int8) / MIB, rel=1e-9)
+    assert _weights(defn, quantization="bf16") == _weights(defn, quantization="none")
+    for scheme in _RUN_SCHEMES:
+        e = n if scheme == "none" else _QUANT_BITS[scheme] / 8
+        assert ve._share_cap(full_mb, inventory.off_mb(scheme, n, e)) == 1.0, f"{defn.id}: the cap bites at {scheme}"
+        want = resident * (_in_test_bytes(model, scheme, n, e) / MIB + residual * e / n)
+        assert _weights(defn, quantization=scheme) == pytest.approx(want, abs=1e-6), (defn.id, scheme)
 
 
 @pytest.mark.parametrize("def_id", sorted(_UNRESOLVED_REASONS))

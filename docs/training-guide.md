@@ -408,9 +408,12 @@ images, one draw, an unsteady trend or a gap in the passes it holds and says
 why. Every change is bounded: each band keeps at least its floor (the larger of
 8% shared over the bands and `band_table_floor`), one change moves at most 10%
 of the table, and no band rises more than twice its neighbour against the
-starting table. A changed table is a trial, kept when validation is no worse
-after 2 passes and reverted at once when it gets worse. A new table takes
-effect between optimizer steps, never inside one. When the training loss
+starting table. A changed table is a trial: it is kept once validation is
+known to be better than before it (at the earliest after 2 passes), reverted at
+once when validation is known to be worse, and reverted after 4 passes that
+prove neither. A new table takes effect between optimizer steps, never inside
+one: the pass of step `s` runs after step `s + 1` has begun, so the new table
+is first drawn at step `s + 2`. When the training loss
 falls while validation gets worse two passes in a row, the job log advises
 stopping; nothing stops the run. Each decision is a line in
 `radc_controller.jsonl` in the job's output folder, with its reasons and

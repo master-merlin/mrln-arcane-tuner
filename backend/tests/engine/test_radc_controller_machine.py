@@ -137,6 +137,7 @@ def test_a_steady_trial_is_accepted_after_2_passes():
     trial = controller.policy
     tail = _feed(controller, [bands([level] * K, 300 + 100 * n) for n, level in enumerate((0.99, 0.98))])
     assert [d.action for d in tail] == ["hold", "accept"]
+    assert tail[-1].reasons == ("better than its baseline",)
     assert tail[-1].evidence["stages"] == ["observe", "validate", "accept"]
     assert controller.policy == trial
     assert controller.get_state()["accepted"][-1] == {"version": 1, "probabilities": list(trial.probabilities)}
@@ -167,6 +168,29 @@ def test_training_better_and_held_out_worse_cannot_move_further_from_base():
             assert decision.evidence["cap"] == pytest.approx(total_variation(accepted, BASE), abs=1e-15)
             assert total_variation(controller.policy.probabilities, BASE) <= total_variation(accepted, BASE) + 1e-9
     assert guarded >= 2
+
+
+def test_a_proposal_the_guard_caps_to_the_current_table_holds():
+    passes, flushes = _guarded_stream(3)
+    controller = _controller()
+    decisions = _feed(controller, passes, flushes)
+    decision = decisions[2]
+    assert decision.evidence["guard"] and decision.evidence["cap"] == 0.0
+    assert decision.evidence["candidate"] is not None, "nothing proposed: vacuous"
+    assert decision.action == "hold" and "cap" in decision.reasons
+    assert decision.evidence["stages"] == ["observe", "propose", "constrain"]
+    assert decision.version == 0 and controller.policy.version == 0
+    assert controller.get_state()["trial"] is None
+
+
+def test_a_lifted_base_is_a_new_version():
+    limits = Limits(sampler_floor=0.01)
+    base = (*([0.995 / 15] * 15), 0.005)
+    lifted = RadcController(base, EVERY, SEED, limits)
+    assert lifted.policy.probabilities != base
+    assert lifted.policy.version == 1
+    assert lifted.get_state()["accepted"] == [lifted.policy.to_dict()]
+    assert _controller().policy.version == 0  # a base the bounds take as it is keeps version 0
 
 
 def test_one_noisy_pass_gives_no_stop_advice():
@@ -245,8 +269,30 @@ def test_the_state_round_trips_through_json():
         RadcController.from_state({**state, "schema": 2})
 
 
+def _alternating_stream(count, period=6):
+    """Every band keeps falling; every ``period`` passes the fastest band swaps ends, so the
+    proposed table keeps moving: applies and accepts, over and over."""
+    def rate(n, b):
+        return 0.002 * (b + 1) if (n // period) % 2 == 0 else 0.002 * (K - b)
+    losses = [[math.exp(-sum(rate(j, b) for j in range(n))) for b in range(K)] for n in range(count)]
+    passes = [rec(100 * n, lambda i, d, b, n=n: losses[n][b] * (1 + 0.01 * i) * (1 + 0.001 * d))
+              for n in range(count)]
+    flushes = [flush_of([2.0 - 0.001 * n] * K) for n in range(count)]
+    return passes, flushes
+
+
+def test_a_steady_target_once_reached_holds_without_new_versions():
+    passes, flushes = _long_stream(30)
+    controller = _controller()
+    decisions = _feed(controller, passes, flushes)
+    assert "accept" in [d.action for d in decisions], "nothing accepted: vacuous"
+    last = max(n for n, d in enumerate(decisions) if d.action != "hold")
+    assert last < 20
+    assert all(d.reasons == ("no change",) and d.version == decisions[last].version for d in decisions[last + 1:])
+
+
 def test_histories_are_bounded():
-    passes, flushes = _long_stream(200)
+    passes, flushes = _alternating_stream(200)
     controller = _controller()
     decisions = _feed(controller, passes, flushes)
     assert sum(d.action == "accept" for d in decisions) > 32

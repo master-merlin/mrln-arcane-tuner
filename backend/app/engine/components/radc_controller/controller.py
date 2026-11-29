@@ -29,10 +29,13 @@ HOLD, APPLY, ACCEPT, REVERT = "hold", "apply", "accept", "revert"
 COOLDOWN = "cooldown"
 UNPROVEN = "unproven"
 WORSE = "worse than its baseline"
-NOT_WORSE = "not worse than its baseline"
+BETTER = "better than its baseline"
 TRIAL_OPEN = "trial open"
 NO_PROPOSAL = "no proposal"
+NO_CHANGE = "no change"
 STOP = "stop"
+# A constrained table within this total variation of the current one is no new table.
+UNCHANGED = 1e-9
 
 COOLDOWN_PASSES = 2
 ACCEPT_AFTER = 2
@@ -132,7 +135,9 @@ class RadcController:
         self.every = int(every)
         self.seed = int(seed)
         self.base = feasible_base(base, limits)
-        self._version = -1
+        # A base the floor lifts is another table than the one it came from (the sampler's v0),
+        # so it takes the next version: a version names one table.
+        self._version = -1 if self.base == tuple(float(p) for p in base) else 0
         self._policy: BandPolicy | None = None
         self._accepted: list[dict] = []
         self._records: list[dict] = []
@@ -155,11 +160,16 @@ class RadcController:
     def policy(self) -> BandPolicy:
         return self._policy
 
-    def _emit(self, candidate, previous, cap, keep_version: int | None = None) -> tuple[BandPolicy, tuple[str, ...]]:
+    def _emit(self, candidate, previous, cap, keep_version: int | None = None,
+              unless_unchanged: bool = False) -> tuple[BandPolicy | None, tuple[str, ...]]:
         """``candidate`` through the constraints and the band policy contract, installed as the
-        policy under a new version (or ``keep_version`` when the table comes back unchanged)."""
+        policy under a new version (or ``keep_version`` when the table comes back unchanged).
+        With ``unless_unchanged``, a table the constraints bring back to the current policy
+        installs nothing and gives ``None``."""
         table, limits_hit = constraints.constrain(candidate, previous, self.base, self.limits, cap)
         table = tuple(float(p) for p in table)
+        if unless_unchanged and total_variation(table, self._policy.probabilities) < UNCHANGED:
+            return None, limits_hit
         if keep_version is not None and table == tuple(candidate):
             version = keep_version
         else:
@@ -240,12 +250,16 @@ class RadcController:
             else:
                 stages.append("constrain")
                 parent = self._accepted[-1]["version"]
-                policy, limits_hit = self._emit(candidate, self._policy.probabilities, cap)
-                stages.append("apply")
-                self._trial = {"version": policy.version, "parent": parent, "baseline": reduced, "passes": 0}
-                evidence.update(candidate=list(candidate), limits=list(limits_hit), parent=parent,
-                                baseline_step=int(reduced["step"]))
-                action, reasons = APPLY, tuple(limits_hit)
+                policy, limits_hit = self._emit(candidate, self._policy.probabilities, cap, unless_unchanged=True)
+                evidence.update(candidate=list(candidate), limits=list(limits_hit))
+                if policy is None:
+                    # The limits (the guard's cap, say) leave the table as it is: no trial.
+                    action, reasons = HOLD, tuple(limits_hit) or (NO_CHANGE,)
+                else:
+                    stages.append("apply")
+                    self._trial = {"version": policy.version, "parent": parent, "baseline": reduced, "passes": 0}
+                    evidence.update(parent=parent, baseline_step=int(reduced["step"]))
+                    action, reasons = APPLY, tuple(limits_hit)
 
         decision = Decision(int(step), action, self._policy.version, tuple(reasons), evidence, advice)
         self._decisions.append(decision.summary())
@@ -269,7 +283,7 @@ class RadcController:
             self._accept(policy)
             self._trial = None
             evidence.update(limits=list(limits_hit))
-            return ACCEPT, (NOT_WORSE,)
+            return ACCEPT, (BETTER,)
         if not known and trial["passes"] >= UNPROVEN_AFTER:
             return self._revert(stages, evidence, cap, UNPROVEN)
         return HOLD, (TRIAL_OPEN,) + ((change.reason,) if change.reason else ())

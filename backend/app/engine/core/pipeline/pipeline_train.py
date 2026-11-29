@@ -672,8 +672,10 @@ class PipelineTrainMixin:
 
     def _radc_after_validation(self, record: dict) -> None:
         """Hands the pass and the training sums since the last one to the controller, then sets its
-        table on the sampler (active from the next optimizer step), stores the decision and logs it.
-        A decision that cannot be stored is a warning; the run goes on under the new table."""
+        table on the sampler, stores the decision and logs it. The table is pending until the
+        sampler latches it at an optimizer step's start; the pass of step ``s`` runs after step
+        ``s + 1`` has latched, so the new table is first drawn at step ``s + 2``. A decision that
+        cannot be stored is a warning; the run goes on under the new table."""
         from app.engine.components.radc_controller.log import ADVICE_LINE, append_decision, line_for_job_log
 
         controller, sampler = self.radc_controller, self.noise_sampler

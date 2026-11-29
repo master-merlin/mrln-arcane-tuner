@@ -143,11 +143,11 @@ _FLOW_TIMESTEP_NAMES = frozenset({"timestep_sampling", "timestep_uniform_prob", 
 _FLOW_TIMESTEP_PREFIXES = ("radc_", "flux_shift_", "model_shift_", "logit_normal_")
 # Named like the curriculum but no timestep-sampling parameter: it moves the band table of the
 # opt-in noise sampler, which every family's measured clock takes.
-_NOT_FLOW_TIMESTEP = frozenset({"radc_controller_enabled"})
+NOT_FLOW_TIMESTEP = frozenset({"radc_controller_enabled"})
 FLOW_TIMESTEP_FIELDS: tuple[str, ...] = tuple(
     name
     for name in BaseTrainingConfig.model_fields
-    if (name in _FLOW_TIMESTEP_NAMES or name.startswith(_FLOW_TIMESTEP_PREFIXES)) and name not in _NOT_FLOW_TIMESTEP
+    if (name in _FLOW_TIMESTEP_NAMES or name.startswith(_FLOW_TIMESTEP_PREFIXES)) and name not in NOT_FLOW_TIMESTEP
 )
 
 # The run-config fields of distillation handling, shown only for a definition that declares a

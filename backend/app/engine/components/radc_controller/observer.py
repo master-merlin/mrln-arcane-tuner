@@ -100,7 +100,12 @@ class BandObserver:
         if values == 0 or values % items:
             self._outside_known += items
             return
-        fractions = noise_fraction_of(self.family, timesteps.detach(), like).to(self.device)
+        # Measured as validation measures (measure_fractions): float32 with autocast off, so a
+        # fraction just under a band edge is not rounded onto it by the latents' own dtype. On the
+        # device: no read.
+        reference = like[:1].detach().float()
+        with torch.autocast(device_type=reference.device.type, enabled=False):
+            fractions = noise_fraction_of(self.family, timesteps.detach(), reference).to(self.device)
         fractions = fractions.reshape(items, -1).amax(dim=1).double()
         valid = (fractions >= 0) & (fractions <= 1)  # NaN is neither
         index = band_index(torch.where(valid, fractions, 0.0), self.band_count)

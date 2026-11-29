@@ -53,13 +53,16 @@ def test_a_non_finite_evidence_value_is_written_as_null(tmp_path):
 
 
 def test_each_action_has_its_job_log_line():
-    def decision(action, reasons=(), advice=None, version=3):
-        return Decision(100, action, version, tuple(reasons), {}, advice)
+    def decision(action, reasons=(), advice=None, version=3, evidence=None):
+        return Decision(100, action, version, tuple(reasons), evidence or {}, advice)
     assert line_for_job_log(decision("hold", ["stale validation"])) == "RADC controller: hold (stale validation)"
     assert line_for_job_log(decision("apply")) == "RADC controller: applied table v3"
     assert line_for_job_log(decision("accept")) == "RADC controller: accepted table v3"
     assert line_for_job_log(decision("revert", ["unproven"], version=5)) == \
         "RADC controller: reverted to table v5 (unproven)"
+    # A revert names the accepted table it returns to, and the version that table now runs as.
+    assert line_for_job_log(decision("revert", ["worse than its baseline"], version=5, evidence={"parent": 1})) == \
+        "RADC controller: reverted to table v1 (as v5) (worse than its baseline)"
     assert ADVICE_LINE == \
         "RADC controller: advice: validation is getting worse while training improves; consider stopping"
     assert line_for_job_log(decision("hold", ["cooldown"], advice="stop")) == "RADC controller: hold (cooldown)"

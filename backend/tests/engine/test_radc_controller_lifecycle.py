@@ -202,6 +202,15 @@ def test_enabled_without_validation_is_refused():
         _Stub({**ON, "noise_sampler": "off"})._configure_radc_controller()
 
 
+@pytest.mark.parametrize("draws", [None, 1])
+def test_enabled_with_one_noise_draw_is_refused(draws):
+    config = {**ON, "validation_noise_draws": draws}
+    if draws is None:
+        del config["validation_noise_draws"]  # the schema's default, 1
+    with pytest.raises(ValueError, match="radc_controller_enabled needs validation_noise_draws of 2 or more"):
+        _Stub(config)._configure_radc_controller()
+
+
 def test_the_setting_is_offered_wherever_the_band_table_is():
     from app.engine.core.archetypes import FLOW_TIMESTEP_FIELDS, build_field_visibility, resolve_capabilities
     from app.engine.models.registry import registry

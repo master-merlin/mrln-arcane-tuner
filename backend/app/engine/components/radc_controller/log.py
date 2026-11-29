@@ -84,5 +84,9 @@ def line_for_job_log(decision: Decision) -> str:
     if decision.action == "accept":
         return f"{PREFIX}: accepted table v{decision.version}"
     if decision.action == "revert":
-        return f"{PREFIX}: reverted to table v{decision.version}{reason}"
+        # The accepted table it returns to, which runs on under the next version.
+        parent = (decision.evidence or {}).get("parent")
+        if parent is None:
+            return f"{PREFIX}: reverted to table v{decision.version}{reason}"
+        return f"{PREFIX}: reverted to table v{parent} (as v{decision.version}){reason}"
     return f"{PREFIX}: {decision.action}{reason}"

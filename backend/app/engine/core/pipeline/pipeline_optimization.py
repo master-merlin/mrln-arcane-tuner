@@ -569,8 +569,9 @@ class PipelineOptimizationMixin:
     def _configure_radc_controller(self) -> None:
         """Build the band observer and the RADC controller when ``radc_controller_enabled``.
 
-        Off, nothing is built and nothing is read. On, the run needs validation and the
-        band-table noise sampler, and refuses to start without either, naming the setting. The
+        Off, nothing is built and nothing is read. On, the run needs validation with 2 or more
+        noise draws and the band-table noise sampler, and refuses to start without them, naming
+        the setting. The
         base is the table the sampler starts with; the floor is the larger of the controller's
         exploration floor and the sampler's ``band_table_floor``. A resume continues the saved
         controller (:meth:`_restore_radc_controller`), and the controller's table is on the
@@ -587,6 +588,12 @@ class PipelineOptimizationMixin:
             raise ValueError(
                 "radc_controller_enabled needs validation_enabled: the RADC controller moves the band "
                 "table from the held-out validation passes, and this run measures none"
+            )
+        draws = int(self.config.get("validation_noise_draws", 1))
+        if draws < 2:
+            raise ValueError(
+                "radc_controller_enabled needs validation_noise_draws of 2 or more: the RADC controller "
+                f"moves a band only when the noise draws agree, and this run measures {draws}"
             )
         sampler = getattr(self, "noise_sampler", None)
         if getattr(sampler, "name", None) != "band_table":
@@ -629,6 +636,7 @@ class PipelineOptimizationMixin:
             return
         from app.engine.components.radc_controller.controller import RadcController
         from app.engine.components.radc_controller.log import append_event
+        from app.engine.components.radc_controller.observer import BandObserver
 
         sampler = self.noise_sampler
         sampler_restored = bool(getattr(self, "_noise_sampler_restored", False))
@@ -640,13 +648,26 @@ class PipelineOptimizationMixin:
                 saved = json.load(f).get("radc_controller")
         except (OSError, ValueError) as e:
             why, warn = f"cannot be read ({e})", True
-        controller = None
+        controller = observer = None
         if saved:
             try:
                 controller = RadcController.from_state(saved["controller"])
                 if controller.base != fresh.base or controller.limits != fresh.limits:
                     controller, why, warn = None, "has RADC controller state from other band table settings", True
-            except (KeyError, TypeError, ValueError) as e:
+                elif controller.every != fresh.every or controller.seed != fresh.seed:
+                    # Its stale-pass check and its resampling stand on the interval and seed it
+                    # was saved with: continuing under others would judge passes it never saw.
+                    controller, why, warn = None, (
+                        f"has RADC controller state from other validation settings (every "
+                        f"{controller.every} steps, seed {controller.seed}; this run: every {fresh.every} "
+                        f"steps, seed {fresh.seed})"
+                    ), True
+                elif saved.get("observer"):
+                    # Into a scratch observer, so a bad section leaves the run's own sums empty.
+                    live = self.radc_observer
+                    observer = BandObserver(live.family, live.band_count, live.device, live.max_buckets)
+                    observer.restore(saved["observer"])
+            except (KeyError, TypeError, ValueError, IndexError, RuntimeError) as e:
                 controller, why, warn = None, f"has RADC controller state this version cannot read ({e})", True
         if controller is None:
             start = ""
@@ -666,8 +687,8 @@ class PipelineOptimizationMixin:
                 "to resume. Resume from another checkpoint, or start without radc_controller_enabled"
             )
         self.radc_controller = controller
-        if saved.get("observer"):
-            self.radc_observer.restore(saved["observer"])
+        if observer is not None:
+            self.radc_observer = observer
         step = int(getattr(self, "global_step", 0))
         reason = append_event(self.checkpoint_manager.output_dir, {"event": "resume", "step": step})
         if reason:

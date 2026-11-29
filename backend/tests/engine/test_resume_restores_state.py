@@ -326,9 +326,10 @@ def _checkpoint(tmp_path, *, controller=None, sampler_policy=None):
     return folder
 
 
-def _resume(tmp_path, folder):
+def _resume(tmp_path, folder, **config):
     (tmp_path / "out").mkdir(exist_ok=True)
-    return lifecycle._RadcLoop(tmp_path / "out", lifecycle.ON, steps=4, resume_from=folder, global_step=2)
+    return lifecycle._RadcLoop(tmp_path / "out", {**lifecycle.ON, **config}, steps=4, resume_from=folder,
+                               global_step=2)
 
 
 def test_a_resume_whose_controller_and_sampler_disagree_stops_naming_both_versions(tmp_path):
@@ -410,6 +411,49 @@ def test_a_checkpoint_of_another_controller_schema_starts_fresh_with_a_warning(t
     assert resumed.radc_controller.policy.version == 0
     warnings = [c.args[0] for c in resumed._log_writer.warning.call_args_list]
     assert len(warnings) == 1 and "schema" in warnings[0] and "a fresh controller starts" in warnings[0]
+
+
+@pytest.mark.parametrize("saved_key, saved_value", [("every", 5), ("seed", 7)])
+def test_a_resume_with_another_interval_or_seed_starts_fresh_with_a_warning(tmp_path, saved_key, saved_value):
+    controller, _ = _saved_controller(tmp_path / "saved")
+    assert (controller.every, controller.seed) == (1, 0)  # the run's: every 1 step, seed 0
+    folder = _checkpoint(tmp_path, controller=controller)
+    path = folder / "training_state.json"
+    state = json.loads(path.read_text(encoding="utf-8"))
+    state["radc_controller"]["controller"][saved_key] = saved_value
+    path.write_text(json.dumps(state), encoding="utf-8")
+    resumed = _resume(tmp_path, folder)
+    assert resumed.radc_controller.policy.version == 0
+    assert (resumed.radc_controller.every, resumed.radc_controller.seed) == (1, 0)
+    warnings = [c.args[0] for c in resumed._log_writer.warning.call_args_list]
+    assert len(warnings) == 1 and "other validation settings" in warnings[0]
+    assert "a fresh controller starts" in warnings[0]
+
+
+def test_a_resume_under_another_validation_interval_starts_fresh(tmp_path):
+    controller, _ = _saved_controller(tmp_path / "saved")
+    folder = _checkpoint(tmp_path, controller=controller)
+    resumed = _resume(tmp_path, folder, validation_every_n_steps=2)
+    assert resumed.radc_controller.policy.version == 0 and resumed.radc_controller.every == 2
+
+
+def _corrupt_observer(folder):
+    path = folder / "training_state.json"
+    state = json.loads(path.read_text(encoding="utf-8"))
+    state["radc_controller"]["observer"] = {"bands": 8, "buckets": {"64x64x1": {"count": [1, 2]}}, "outside": 0}
+    path.write_text(json.dumps(state), encoding="utf-8")
+
+
+def test_a_corrupt_observer_section_starts_fresh_with_empty_sums_and_a_warning(tmp_path):
+    controller, _ = _saved_controller(tmp_path / "saved")
+    folder = _checkpoint(tmp_path, controller=controller)
+    _corrupt_observer(folder)
+    resumed = _resume(tmp_path, folder)
+    assert resumed.radc_controller.policy.version == 0
+    assert resumed.radc_observer.snapshot()["buckets"] == {}
+    assert resumed.radc_observer.snapshot()["outside"] == 0
+    warnings = [c.args[0] for c in resumed._log_writer.warning.call_args_list]
+    assert len(warnings) == 1 and "a fresh controller starts" in warnings[0]
 
 
 def test_controller_off_leaves_no_key_in_the_training_state(tmp_path):

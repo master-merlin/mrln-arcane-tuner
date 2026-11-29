@@ -76,6 +76,16 @@ def test_an_edge_fraction_lands_in_the_band_above():
     assert counts == [0, 1, 0, 0, 1, 0, 0, 1]
 
 
+def test_bf16_latents_bin_as_validation_measures_in_float32():
+    # 124.9 rounds to 125.0 in bf16: a fraction just under the first edge, measured in the latents'
+    # own dtype, would land on the edge and in the band above.
+    observer = BandObserver(FAMILY, K, CPU)
+    like = torch.zeros(2, 4, dtype=torch.bfloat16)
+    observer.observe(torch.tensor([124.9, 500.0]), like, None, None, torch.tensor(1.0), (64, 64, 1), 0.0)
+    counts = observer.flush()["buckets"]["64x64x1"]["count"]
+    assert counts == [1, 0, 0, 0, 1, 0, 0, 0]
+
+
 def test_a_reversed_and_a_unit_clock_bin_alike():
     fractions = [0.0, 0.05, 0.3, 0.49, 0.51, 0.8, 0.99, 1.0]
     results = []

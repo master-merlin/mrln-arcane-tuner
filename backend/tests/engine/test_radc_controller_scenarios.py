@@ -46,7 +46,7 @@ def _oscillating(n, i, d, b):
 
 
 def _stale_keys(n):
-    # The first pass measures other images, so the trials fall where the gap opens one.
+    # The first pass measures other images, so the first trial opens at pass 3, just before the gap.
     return [f"first{i}" for i in range(6)] if n == 0 else [f"img{i}" for i in range(6)]
 
 
@@ -54,7 +54,7 @@ STREAMS = {
     "improving": lambda: stream(_improving),
     "shift": lambda: stream(_shifted),
     "missing": lambda: stream(_missing, flush=_missing_flush),
-    "stale": lambda: stream(_improving, skip={20, 21, 22}, keys=_stale_keys),
+    "stale": lambda: stream(_improving, skip={5, 6, 7}, keys=_stale_keys),
     "outliers": lambda: stream(_outliers),
     "oscillating": lambda: stream(_oscillating),
 }
@@ -92,16 +92,16 @@ def test_missing_bands_hold_those_bands():
 def test_stale_validation_holds():
     passes = STREAMS["stale"]()
     controller = RadcController(BASE, EVERY, SEED)
-    _, head = _run(passes[:19], controller)  # passes 0 to 18
+    _, head = _run(passes[:4], controller)  # passes 0 to 3
     assert head[-1][0].action == "apply", "no trial open before the gap: the check would be vacuous"
-    _, tail = _run(passes[19:24], controller)  # passes 19, 23, 24, 25, 26
+    _, tail = _run(passes[4:9], controller)  # passes 4, 8, 9, 10, 11
     steps = [d.step for d, _ in tail]
-    assert steps == [1900, 2300, 2400, 2500, 2600]
+    assert steps == [400, 800, 900, 1000, 1100]
     after_gap = tail[1][0]
     assert after_gap.action == "hold" and STALE in after_gap.reasons
     assert tail[2][0].action not in ("apply",)
     assert tail[2][0].evidence["estimate"]["hold"] == STALE
-    assert tail[3][0].evidence["estimate"]["hold"] is None  # passes 23, 24, 25: no gap in the window
+    assert tail[3][0].evidence["estimate"]["hold"] is None  # passes 8, 9, 10: no gap in the window
 
 
 def test_outliers_move_nothing():

@@ -189,6 +189,7 @@ class PipelineLoadingMixin:
             return
 
         from app.engine.factories.quantization import QuantizationFactory
+        from app.engine.utils.vram_estimator import quantized_te_report
 
         te_quant = self.config.get("te_quantization", "none")
         te_backend = self.config.get("te_quantization_backend", "auto")
@@ -221,7 +222,7 @@ class PipelineLoadingMixin:
                             setattr(self, name, cached)
                             continue
 
-                    te_vram = QuantizationFactory.estimate_vram(te, te_quant, te_backend)
+                    te_vram = quantized_te_report(te, te_quant)
                     self.logger.info("quantizing_te", name=name, backend=te_backend, scheme=te_quant, **te_vram)
                     # Captured BEFORE quantizing — quantize() may mutate in
                     # place. The count is what load_quantized compares against

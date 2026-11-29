@@ -29,6 +29,7 @@ MIB = 1024 * 1024
 XXL_WO = 24 * 4096 * 10240  # num_layers × d_model × d_ff of T5-XXL and UMT5-XXL
 UMT5_XXL_EMBED = 256_384 * 4096  # vocab_size × d_model
 T5_XXL_EMBED = 32_128 * 4096
+CLIP_L_EMBED = 49_408 * 768  # 37_945_344
 
 #: UMT5-XXL at int8 through the app's text-encoder path, quantized disk cache warm: the
 #: max_memory_allocated of one 4-caption batch's encoding after load and quantize, measured on
@@ -81,10 +82,12 @@ def test_an_int8_t5_xxl_keeps_wo_and_its_embedding_at_bf16():
     assert arch["te2.architectures"] == ["T5EncoderModel"]
     assert arch["te2.num_layers"] * arch["te2.d_model"] * arch["te2.d_ff"] == XXL_WO
     assert arch["te2.vocab_size"] * arch["te2.d_model"] == T5_XXL_EMBED
+    assert arch["te.vocab_size"] * arch["te.hidden_size"] == CLIP_L_EMBED
     disk_mb = defn.model_size_mb["text_encoder"]
 
     rest = _caching_peak(defn, "none") - disk_mb
-    kept_mb = (XXL_WO + T5_XXL_EMBED) * 2 / MIB
+    # CLIP-L's input embedding stays at its loaded precision too.
+    kept_mb = (XXL_WO + T5_XXL_EMBED + CLIP_L_EMBED) * 2 / MIB
     want_te = (disk_mb - kept_mb) * ((_QUANT_BITS["int8"] / 8) / 2) + kept_mb
     assert _caching_peak(defn, "int8") == pytest.approx(rest + want_te, abs=1e-6)
 
@@ -94,12 +97,13 @@ def test_wan21_t2v_at_int8_covers_the_measured_residency():
     assert _caching_peak(defn, "int8") >= MEASURED_UMT5_XXL_INT8_RESIDENCY_MB
 
 
-def test_an_encoder_class_not_in_the_table_is_charged_as_before():
+def test_an_encoder_class_not_in_the_table_still_keeps_its_embedding():
     defn = _definition("wan21/definitions/wan21_t2v_14b.yaml")
     defn.architecture_params = {**defn.architecture_params, "te.architectures": ["SomeOtherEncoderModel"]}
     total = _get_te_params(defn.family) * 1e9
     rest = _caching_peak(defn, "none") - total * 2 / MIB
-    assert _caching_peak(defn, "int8") == pytest.approx(rest + total * (_QUANT_BITS["int8"] / 8) / MIB, abs=1e-6)
+    want = rest + (total - UMT5_XXL_EMBED) * 1 / MIB + UMT5_XXL_EMBED * 2 / MIB
+    assert _caching_peak(defn, "int8") == pytest.approx(want, abs=1e-6)
 
 
 def test_an_unquantized_encoder_is_charged_as_before():
@@ -116,10 +120,10 @@ def test_an_unquantized_encoder_is_charged_as_before():
 
 
 def test_the_formula_version_moved_with_the_kept_share():
-    assert VRAM_FORMULA_VERSION == 5
+    assert VRAM_FORMULA_VERSION == 6
 
 
-@pytest.mark.parametrize(("stamp", "applied"), [(4, False), (5, True)])
+@pytest.mark.parametrize(("stamp", "applied"), [(5, False), (6, True)])
 def test_calibration_of_another_formula_version_is_dropped(stamp, applied, monkeypatch):
     import app.core.system_monitor as sysmon
     from app.core.stats import definition_stats_service as svc

@@ -1660,59 +1660,64 @@ export class TrainingDynamicConfigComponent {
    */
   applyExistingTemplate(templateId: string, name: string, config: TrainingConfig, definitionId: string) {
     this._beginExternalApply();
-    this.templateSelector?.adoptExternalTemplate(templateId, name, config, definitionId);
+    try {
+      this.templateSelector?.adoptExternalTemplate(templateId, name, config, definitionId);
 
-    const resumePath = this.form.get('resume_from_checkpoint')?.value;
+      const resumePath = this.form.get('resume_from_checkpoint')?.value;
 
-    const model = this.availableModels().find(m => m.id === definitionId);
-    if (model) {
-      this.selectedFamily.set(model.family ?? '');
+      const model = this.availableModels().find(m => m.id === definitionId);
+      if (model) {
+        this.selectedFamily.set(model.family ?? '');
+      }
+      this.patchFormRecursive(this.form, config);
+
+      if (resumePath) {
+        this.form.get('resume_from_checkpoint')?.setValue(resumePath);
+      }
+
+      this._syncBlockSwapFromForm();
+      this.targetLayersCard?.refreshFromControl();
+      // Re-normalize the adaptive knob dict from the freshly-patched control.
+      this.adaptiveCard?.refreshFromControl();
+    } finally {
+      // ALWAYS arm the one release, even if the patch throws: a latched
+      // suppression would silently drop every later auto-save.
+      this._releaseApplyGuardLater();
     }
-    this.patchFormRecursive(this.form, config);
-
-    if (resumePath) {
-      this.form.get('resume_from_checkpoint')?.setValue(resumePath);
-    }
-
-    this._syncBlockSwapFromForm();
-    this.targetLayersCard?.refreshFromControl();
-    // Re-normalize the adaptive knob dict from the freshly-patched control.
-    this.adaptiveCard?.refreshFromControl();
-
-    this._releaseApplyGuardLater();
   }
 
   loadExternalConfig(config: TrainingConfig) {
     // Suppress auto-save so patching the form doesn't create a new template
     this._beginExternalApply();
+    try {
+      // Preserve session-specific fields that should not be overwritten by templates
+      const resumePath = this.form.get('resume_from_checkpoint')?.value;
 
-    // Preserve session-specific fields that should not be overwritten by templates
-    const resumePath = this.form.get('resume_from_checkpoint')?.value;
-
-    // Switch family + definition to match the config being loaded
-    const defId = config['definition_id'];
-    if (defId) {
-      const model = this.availableModels().find(m => m.id === defId);
-      if (model) {
-        this.selectedFamily.set(model.family ?? '');
+      // Switch family + definition to match the config being loaded
+      const defId = config['definition_id'];
+      if (defId) {
+        const model = this.availableModels().find(m => m.id === defId);
+        if (model) {
+          this.selectedFamily.set(model.family ?? '');
+        }
       }
+      this.patchFormRecursive(this.form, config);
+
+      // Restore session-specific fields
+      if (resumePath) {
+        this.form.get('resume_from_checkpoint')?.setValue(resumePath);
+      }
+
+      // Sync block swap slider values from loaded config
+      this._syncBlockSwapFromForm();
+      // Rebuild target layers tree from the newly-patched control
+      this.targetLayersCard?.refreshFromControl();
+      // Re-normalize the adaptive knob dict from the freshly-patched control.
+      this.adaptiveCard?.refreshFromControl();
+    } finally {
+      // Release auto-save suppression after debounced valueChanges settle, even if the patch throws.
+      this._releaseApplyGuardLater();
     }
-    this.patchFormRecursive(this.form, config);
-
-    // Restore session-specific fields
-    if (resumePath) {
-      this.form.get('resume_from_checkpoint')?.setValue(resumePath);
-    }
-
-    // Sync block swap slider values from loaded config
-    this._syncBlockSwapFromForm();
-    // Rebuild target layers tree from the newly-patched control
-    this.targetLayersCard?.refreshFromControl();
-    // Re-normalize the adaptive knob dict from the freshly-patched control.
-    this.adaptiveCard?.refreshFromControl();
-
-    // Release auto-save suppression after debounced valueChanges settle
-    this._releaseApplyGuardLater();
   }
   buildForm() {
     const schema = this.schema();

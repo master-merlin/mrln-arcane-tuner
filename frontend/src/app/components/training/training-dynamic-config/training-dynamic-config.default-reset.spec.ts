@@ -372,4 +372,23 @@ describe('TrainingDynamicConfig: overlapping template applies', () => {
         vi.advanceTimersByTime(1600);
         expect(selector.suppressAutoSave()).toBe(false);
     });
+
+    it.each(['applyExistingTemplate', 'loadExternalConfig'] as const)(
+        'a handoff whose patch throws (%s) still releases the auto-save suppression',
+        (entry) => {
+            const { c } = build();
+            const selector = {
+                suppressAutoSave: signal(false), triggerAutoSave: vi.fn(), adoptExternalTemplate: vi.fn(),
+            };
+            (c as unknown as { templateSelector: unknown }).templateSelector = selector;
+            vi.spyOn(c, 'patchFormRecursive').mockImplementation(() => { throw new Error('bad saved config'); });
+            const run = () => entry === 'applyExistingTemplate'
+                ? c.applyExistingTemplate('t1', 'T', { datasets: null } as never, '')
+                : c.loadExternalConfig({ datasets: null } as never);
+            expect(run).toThrow('bad saved config');
+            expect(selector.suppressAutoSave()).toBe(true);
+            vi.advanceTimersByTime(1600);
+            expect(selector.suppressAutoSave()).toBe(false);
+        },
+    );
 });

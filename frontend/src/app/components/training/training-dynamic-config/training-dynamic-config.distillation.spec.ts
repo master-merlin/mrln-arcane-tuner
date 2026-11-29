@@ -1,5 +1,5 @@
 import { TestBed } from '@angular/core/testing';
-import { of } from 'rxjs';
+import { of, Subject } from 'rxjs';
 
 import { TrainingDynamicConfigComponent, type DistillationDescriptor } from './training-dynamic-config';
 import { DatasetService } from '../../../services/dataset';
@@ -135,7 +135,13 @@ const BY_DEFINITION: Record<string, ModelCapabilities> = {
     'sdxl_base_1.0': caps(null),
 };
 
-function build() {
+/** `hold`: ids whose capabilities answer waits until `answer(id)`; every other id answers at once. */
+function build({ hold = [] as string[] } = {}) {
+    const pending: Record<string, Subject<ModelCapabilities | null>> = {};
+    const getCapabilities = (id: string) => {
+        if (!hold.includes(id)) return of(BY_DEFINITION[id] ?? null);
+        return (pending[id] = new Subject<ModelCapabilities | null>());
+    };
     TestBed.configureTestingModule({
         imports: [TrainingDynamicConfigComponent],
         providers: [
@@ -147,7 +153,7 @@ function build() {
             { provide: ConfigHelpService, useValue: { getConfigHelp: () => of({}) } },
             { provide: ModelService, useValue: { getGlobalSettings: () => of({ default_model_path: '' }) } },
             { provide: RegistryStore, useValue: { loadFor: () => Promise.resolve(), byId: () => () => null } },
-            { provide: ModelCapabilitiesService, useValue: { getCapabilities: (id: string) => of(BY_DEFINITION[id] ?? null) } },
+            { provide: ModelCapabilitiesService, useValue: { getCapabilities } },
         ],
     });
     TestBed.overrideComponent(TrainingDynamicConfigComponent, { set: { template: '', imports: [] } });
@@ -159,7 +165,8 @@ function build() {
         c.form.get('definition_id')?.setValue(id);
         fixture.detectChanges(); // the capabilities effect loads this definition's descriptor
     };
-    return { c, select };
+    const answer = (id: string) => pending[id].next(BY_DEFINITION[id] ?? null);
+    return { c, select, answer };
 }
 
 function prop(c: TrainingDynamicConfigComponent, key: string): SchemaProp {
@@ -348,6 +355,20 @@ describe('TrainingDynamicConfig: distillation handling', () => {
         const payload = submitted(c);
         expect(payload['distillation_guidance_scale']).toBe(2.5);
         expect(payload['distillation_guidance_schedule']).toBe('sigma');
+    });
+
+    it('the Default template picked before the selected model answers shows no handling of the previous model', () => {
+        const { c, select, answer } = build({ hold: ['cg-only'] });
+        const fields = () => FIELDS.map((key) => c.form.get(key)?.value);
+        select('both-default');
+        expect(fields()).toEqual(['both', 2.5, 'sigma']);
+        select('cg-only');
+        c.onTemplateApplied({ config: {}, isDefault: true });
+        expect(fields()).toEqual([null, null, null]);
+        answer('cg-only');
+        expect(fields()).toEqual(['contrastive_guidance', 3.5, 'constant']);
+        const payload = submitted(c);
+        expect(FIELDS.map((key) => payload[key])).toEqual(['contrastive_guidance', 3.5, 'constant']);
     });
 
     it("a guidance target and schedule from the model's defaults still follow the handling", () => {

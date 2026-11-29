@@ -1,7 +1,7 @@
 import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { FormControl } from '@angular/forms';
-import { of } from 'rxjs';
+import { of, Subject } from 'rxjs';
 
 import { TrainingDynamicConfigComponent } from './training-dynamic-config';
 import { DatasetService } from '../../../services/dataset';
@@ -249,5 +249,79 @@ describe('TrainingDynamicConfig: a reset hands every field back to the model def
         expect([value(c, 'logit_normal_mu'), value(c, 'logit_normal_sigma')]).toEqual([0.3, 0.95]);
         pickDefault(c);
         expect([value(c, 'logit_normal_mu'), value(c, 'logit_normal_sigma')]).toEqual([1.09, 0.95]);
+    });
+});
+
+describe('TrainingDynamicConfig: a reset while a capabilities answer is in flight', () => {
+    beforeEach(() => vi.useFakeTimers());
+    afterEach(() => vi.useRealTimers());
+
+    function held() {
+        const pending: Record<string, Subject<unknown>> = {};
+        const { c } = build({ getCapabilities: (id: string) => (pending[id] = new Subject<unknown>()) });
+        const answer = (id: string) => pending[id].next({ defaults: DEFAULTS_BY_ID[id] });
+        const caps = () => (c as unknown as { capabilities(): { defaults?: unknown } | null }).capabilities();
+        return { c, pending, answer, caps, load: (id: string) => load(c, id) };
+    }
+
+    it('the Default template picked before the selected model answers takes that model defaults, not the previous one', () => {
+        const { c, answer, load } = held();
+        load('moss-image-base');
+        answer('moss-image-base');
+        expect(timestep(c)).toEqual({ mode: 'logit_normal', mu: 1.09, sigma: 0.95 });
+        load('flux3-image-klein-base');
+        pickDefault(c);
+        expect(timestep(c)).toEqual({ mode: 'logit_normal', mu: 0.0, sigma: 1.0 });
+        answer('flux3-image-klein-base');
+        expect(timestep(c)).toEqual({ mode: 'uniform', mu: 0.0, sigma: 1.0 });
+    });
+
+    it('out of order: the earlier model answers after the Default template and is dropped', () => {
+        const { c, answer, caps, load } = held();
+        load('moss-image-base');
+        load('flux3-image-klein-base');
+        pickDefault(c);
+        answer('moss-image-base');
+        expect([value(c, 'timestep_sampling'), value(c, 'logit_normal_mu')]).toEqual(['logit_normal', 0.0]);
+        answer('flux3-image-klein-base');
+        expect(value(c, 'timestep_sampling')).toBe('uniform');
+        expect(caps()?.defaults).toEqual(FLUX3);
+    });
+
+    it('a model picked within 1.5 s of the Default template still gets its defaults', () => {
+        const { c, answer, load } = held();
+        pickDefault(c);
+        vi.advanceTimersByTime(100);
+        load('moss-image-base');
+        answer('moss-image-base');
+        expect(timestep(c)).toEqual({ mode: 'logit_normal', mu: 1.09, sigma: 0.95 });
+    });
+
+    it('a request started under a template is seeded once the Default template resets the form', () => {
+        const { c, answer, load } = held();
+        c.onTemplateApplied({ config: { logit_normal_mu: 0.3 }, isDefault: false });
+        load('moss-image-base');
+        pickDefault(c);
+        answer('moss-image-base');
+        expect(timestep(c)).toEqual({ mode: 'logit_normal', mu: 1.09, sigma: 0.95 });
+    });
+
+    it('a template with values still wins over an answer that lands inside its guard', () => {
+        const { c, answer, load } = held();
+        load('moss-image-base');
+        c.onTemplateApplied({ config: { logit_normal_mu: 0.3 }, isDefault: false });
+        answer('moss-image-base');
+        expect([value(c, 'logit_normal_mu'), value(c, 'logit_normal_sigma')]).toEqual([0.3, 1.0]);
+        vi.advanceTimersByTime(1600);
+        expect([value(c, 'logit_normal_mu'), value(c, 'logit_normal_sigma')]).toEqual([0.3, 1.0]);
+    });
+
+    it('an answer that errors after the Default template leaves the schema defaults', () => {
+        const { c, pending, caps, load } = held();
+        load('moss-image-base');
+        pickDefault(c);
+        expect(() => pending['moss-image-base'].error(new Error('x'))).not.toThrow();
+        expect(timestep(c)).toEqual({ mode: 'logit_normal', mu: 0.0, sigma: 1.0 });
+        expect(caps()).toBeNull();
     });
 });

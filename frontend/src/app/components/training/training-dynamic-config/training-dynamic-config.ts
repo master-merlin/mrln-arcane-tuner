@@ -883,34 +883,51 @@ export class TrainingDynamicConfigComponent {
     const request = ++this._capabilitiesRequest;
     if (!definitionId) {
       this.capabilities.set(null);
+      this._capabilitiesAnswered = request;
       return;
     }
-    // Snapshot the template-apply guard at INVOCATION time. The capabilities
-    // fetch may resolve asynchronously (HTTP) and outlive the 1500ms window in
-    // which `_isTemplateApplying` is true. Capturing here ensures a definition
-    // change driven by an applied template never clobbers the template's values
-    // even if the HTTP response lands after the guard has been released.
-    const applyingTemplate = this._isTemplateApplying;
+    // Snapshot the seeding block at INVOCATION time. The capabilities fetch may
+    // resolve asynchronously (HTTP) and outlive the 1500ms window in which a
+    // template with values blocks seeding. Capturing here ensures a definition
+    // change driven by such a template never clobbers the template's values even
+    // if the HTTP response lands after the block has been released, unless a
+    // reset (the Default template, a rebuild) handed the form back since.
+    const blockedAtRequest = this._seedingBlocked;
+    const resetsAtRequest = this._resets;
     this.modelCapabilitiesService.getCapabilities(definitionId).subscribe({
       next: (caps) => {
         if (request !== this._capabilitiesRequest) return; // superseded by a later selection
         this.capabilities.set(caps);
+        this._capabilitiesAnswered = request;
         // Fill pristine controls from the definition's per-definition defaults.
-        // Skipped entirely when this load was triggered as part of applying a
-        // template (the template's values must win).
-        if (!applyingTemplate && caps?.defaults) {
+        // Skipped when this load was triggered as part of applying a template
+        // (the template's values must win), unless the form was reset since.
+        const blocked = blockedAtRequest && this._resets === resetsAtRequest;
+        if (!blocked && caps?.defaults) {
           this.applyDefinitionDefaults(caps.defaults);
         }
         this.syncDistillationControls();
       },
       error: () => {
-        if (request === this._capabilitiesRequest) this.capabilities.set(null);
+        if (request !== this._capabilitiesRequest) return;
+        this.capabilities.set(null);
+        this._capabilitiesAnswered = request;
       },
     });
   }
 
   /** Counts `_loadFieldCapabilities` calls; a response whose number is not the latest is dropped. */
   private _capabilitiesRequest = 0;
+
+  /** The request number whose answer `capabilities` holds; behind `_capabilitiesRequest` while one is in flight. */
+  private _capabilitiesAnswered = 0;
+
+  /** True only while a template or job that carries values is applying: its values win over seeding.
+   *  The Default template carries none and never sets it. Cleared by `_handBackToSeeding()`. */
+  private _seedingBlocked = false;
+
+  /** Counts `_handBackToSeeding()` calls: an answer requested under a block seeds after a reset. */
+  private _resets = 0;
 
   /**
    * Resolve the schema (JSON-Schema) default for a top-level form key, or
@@ -930,8 +947,8 @@ export class TrainingDynamicConfigComponent {
    * definition defaults > schema defaults.
    *
    * A control is patched ONLY when ALL of:
-   *  (a) we are NOT currently applying a template (template values win — early
-   *      return guards the entire operation);
+   *  (a) no template or job that carries values is applying (`_seedingBlocked`:
+   *      its values win — early return guards the entire operation);
    *  (b) the key maps to a real, non-group form control (backend key); a list
    *      control is seeded only when it is a list of primitives
    *      (`_seedPrimitiveArray`), never an object list such as `datasets`;
@@ -953,8 +970,8 @@ export class TrainingDynamicConfigComponent {
    * and the VRAM estimate is refreshed once afterward via the debounced subject.
    */
   applyDefinitionDefaults(defaults: Record<string, unknown>): void {
-    // (a) Template application owns the form right now — its values win.
-    if (this._isTemplateApplying) return;
+    // (a) A template or job with values owns the form right now — its values win.
+    if (this._seedingBlocked) return;
     if (!defaults) return;
 
     // Suppress auto-save so filling defaults doesn't create/overwrite a template.
@@ -1063,6 +1080,8 @@ export class TrainingDynamicConfigComponent {
   private _handBackToSeeding(): void {
     this._seededDefaults.clear();
     this._restoredKeys.clear();
+    this._seedingBlocked = false;
+    this._resets++;
     this.form.markAsPristine();
   }
 
@@ -1358,6 +1377,7 @@ export class TrainingDynamicConfigComponent {
         // it so the control never holds a partial config.
         this.adaptiveCard?.refreshFromControl();
       } else {
+        this._seedingBlocked = true;
         if (event.definitionId) {
           const model = this.availableModels().find(m => m.id === event.definitionId);
           if (model) {
@@ -1380,6 +1400,7 @@ export class TrainingDynamicConfigComponent {
       // disables every future auto-save (no template would ever be created).
       setTimeout(() => {
         this._isTemplateApplying = false;
+        this._seedingBlocked = false;
         if (this.templateSelector) {
           this.templateSelector.suppressAutoSave.set(false);
         }
@@ -1392,20 +1413,14 @@ export class TrainingDynamicConfigComponent {
    * model's own defaults (`capabilities().defaults`) go back in, and the distillation
    * controls are made valid again. The selector applies Default by itself on load, often
    * just after those defaults landed; without this the reset wiped them on first load.
-   * The template guard is lifted for this one call only: Default carries no values of its
-   * own that the model's defaults could clobber.
+   * Only an answer for the request still current is used: while the selected model's answer
+   * is in flight, `capabilities()` still holds the previous model's, and its `next` handler
+   * seeds (and syncs the distillation controls) when it lands.
    */
   private _reapplyModelDefaults(): void {
+    if (this._capabilitiesAnswered !== this._capabilitiesRequest) return;
     const defaults = this.capabilities()?.defaults;
-    if (defaults) {
-      const applying = this._isTemplateApplying;
-      this._isTemplateApplying = false;
-      try {
-        this.applyDefinitionDefaults(defaults);
-      } finally {
-        this._isTemplateApplying = applying;
-      }
-    }
+    if (defaults) this.applyDefinitionDefaults(defaults);
     this.syncDistillationControls();
   }
 
@@ -1604,6 +1619,7 @@ export class TrainingDynamicConfigComponent {
   applyExistingTemplate(templateId: string, name: string, config: TrainingConfig, definitionId: string) {
     this._externalConfigApplied = true;
     this._isTemplateApplying = true;
+    this._seedingBlocked = true;
     if (this.templateSelector) {
       this.templateSelector.suppressAutoSave.set(true);
       this.templateSelector.adoptExternalTemplate(templateId, name, config, definitionId);
@@ -1628,6 +1644,7 @@ export class TrainingDynamicConfigComponent {
 
     setTimeout(() => {
       this._isTemplateApplying = false;
+      this._seedingBlocked = false;
       if (this.templateSelector) {
         this.templateSelector.suppressAutoSave.set(false);
       }
@@ -1638,6 +1655,7 @@ export class TrainingDynamicConfigComponent {
     // Suppress auto-save so patching the form doesn't create a new template
     this._externalConfigApplied = true;
     this._isTemplateApplying = true;
+    this._seedingBlocked = true;
     if (this.templateSelector) {
       this.templateSelector.suppressAutoSave.set(true);
     }
@@ -1670,6 +1688,7 @@ export class TrainingDynamicConfigComponent {
     // Release auto-save suppression after debounced valueChanges settle
     setTimeout(() => {
       this._isTemplateApplying = false;
+      this._seedingBlocked = false;
       if (this.templateSelector) {
         this.templateSelector.suppressAutoSave.set(false);
       }

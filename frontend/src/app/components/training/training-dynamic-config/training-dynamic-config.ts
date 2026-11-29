@@ -885,6 +885,7 @@ export class TrainingDynamicConfigComponent {
     if (!definitionId) {
       this.capabilities.set(null);
       this._capabilitiesAnswered = request;
+      this._capabilitiesAnsweredFor = '';
       return;
     }
     // Snapshot the seeding block at INVOCATION time. The capabilities fetch may
@@ -900,6 +901,7 @@ export class TrainingDynamicConfigComponent {
         if (request !== this._capabilitiesRequest) return; // superseded by a later selection
         this.capabilities.set(caps);
         this._capabilitiesAnswered = request;
+        this._capabilitiesAnsweredFor = definitionId;
         // Fill pristine controls from the definition's per-definition defaults.
         // Skipped when this load was triggered as part of applying a template
         // (the template's values must win), unless the form was reset since.
@@ -913,6 +915,7 @@ export class TrainingDynamicConfigComponent {
         if (request !== this._capabilitiesRequest) return;
         this.capabilities.set(null);
         this._capabilitiesAnswered = request;
+        this._capabilitiesAnsweredFor = definitionId;
       },
     });
   }
@@ -922,6 +925,10 @@ export class TrainingDynamicConfigComponent {
 
   /** The request number whose answer `capabilities` holds; behind `_capabilitiesRequest` while one is in flight. */
   private _capabilitiesAnswered = 0;
+
+  /** The definition the answer in `capabilities` is for. The request counters move only once the
+   *  capabilities effect runs, so a selection made in the same tick shows here first. */
+  private _capabilitiesAnsweredFor = '';
 
   /** True only while a template or job that carries values is applying: its values win over seeding.
    *  The Default template carries none and never sets it. Cleared by `_handBackToSeeding()`. */
@@ -1366,8 +1373,12 @@ export class TrainingDynamicConfigComponent {
     // reflects the active template. A Jobs-screen handoff (Reload / Save
     // template) takes precedence — if one already landed, ignore the auto apply
     // so it can't clobber the handed-off config (either ordering is safe: a
-    // handoff after this still wins, as it isn't gated).
-    if (event.auto && this._externalConfigApplied) return;
+    // handoff after this still wins, as it isn't gated). The selector latched its
+    // auto-save suppression before emitting, so the yielding apply still releases it.
+    if (event.auto && this._externalConfigApplied) {
+      this._releaseApplyGuardLater();
+      return;
+    }
     this._isTemplateApplying = true;
     try {
       if (event.isDefault) {
@@ -1441,12 +1452,15 @@ export class TrainingDynamicConfigComponent {
    * model's own defaults (`capabilities().defaults`) go back in, and the distillation
    * controls are made valid again. The selector applies Default by itself on load, often
    * just after those defaults landed; without this the reset wiped them on first load.
-   * Only an answer for the request still current is used: while the selected model's answer
-   * is in flight, `capabilities()` still holds the previous model's, and its `next` handler
-   * seeds (and syncs the distillation controls) when it lands.
+   * Only an answer for the request still current, and for the definition now selected, is
+   * used: while the selected model's answer is in flight (or not yet asked for, when the
+   * selection changed in this same tick), `capabilities()` still holds the previous model's,
+   * and the selected model's `next` handler seeds (and syncs the distillation controls) when
+   * it lands.
    */
   private _reapplyModelDefaults(): void {
     if (this._capabilitiesAnswered !== this._capabilitiesRequest) return;
+    if (this._capabilitiesAnsweredFor !== (this.form.get('definition_id')?.value || '')) return;
     const defaults = this.capabilities()?.defaults;
     if (defaults) this.applyDefinitionDefaults(defaults);
     this.syncDistillationControls();

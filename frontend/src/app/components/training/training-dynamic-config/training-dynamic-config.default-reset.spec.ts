@@ -90,9 +90,12 @@ function build(capabilities: { getCapabilities: (id: string) => unknown } = {
 
 type Form = TrainingDynamicConfigComponent;
 
-/** The selected definition's capabilities answer, through the real loading path. */
-const load = (c: Form, id: string) =>
+/** Select a definition and load its capabilities through the real loading path (what the
+ *  capabilities effect does on a selection), without waiting for change detection. */
+function load(c: Form, id: string) {
+    c.form.get('definition_id')!.setValue(id, { emitEvent: false });
     (c as unknown as { _loadFieldCapabilities(id: string): void })._loadFieldCapabilities(id);
+}
 
 const value = (c: Form, key: string) => c.form.get(key)?.value;
 const timestep = (c: Form) => ({
@@ -257,11 +260,26 @@ describe('TrainingDynamicConfig: a reset hands every field back to the model def
 describe('TrainingDynamicConfig: a reset while a capabilities answer is in flight', () => {
     function held() {
         const pending: Record<string, Subject<unknown>> = {};
-        const { c } = build({ getCapabilities: (id: string) => (pending[id] = new Subject<unknown>()) });
+        const { fixture, c } = build({ getCapabilities: (id: string) => (pending[id] = new Subject<unknown>()) });
         const answer = (id: string) => pending[id].next({ defaults: DEFAULTS_BY_ID[id] });
         const caps = () => (c as unknown as { capabilities(): { defaults?: unknown } | null }).capabilities();
-        return { c, pending, answer, caps, load: (id: string) => load(c, id) };
+        return { fixture, c, pending, answer, caps, load: (id: string) => load(c, id) };
     }
+
+    it('the Default template in the same tick as a model switch seeds nothing of the previous model', () => {
+        const { fixture, c, pending, answer, load } = held();
+        load('moss-image-base');
+        answer('moss-image-base');
+        expect(timestep(c)).toEqual({ mode: 'logit_normal', mu: 1.09, sigma: 0.95 });
+        // The switch, then Default, before change detection lets the capabilities effect ask for FLUX.3.
+        c.form.get('definition_id')!.setValue('flux3-image-klein-base');
+        pickDefault(c);
+        expect(pending['flux3-image-klein-base']).toBeUndefined();
+        expect(timestep(c)).toEqual({ mode: 'logit_normal', mu: 0.0, sigma: 1.0 });
+        fixture.detectChanges(); // the effect asks for FLUX.3
+        answer('flux3-image-klein-base');
+        expect(timestep(c)).toEqual({ mode: 'uniform', mu: 0.0, sigma: 1.0 });
+    });
 
     it('the Default template picked before the selected model answers takes that model defaults, not the previous one', () => {
         const { c, answer, load } = held();
@@ -337,5 +355,21 @@ describe('TrainingDynamicConfig: overlapping template applies', () => {
         vi.advanceTimersByTime(1000); // 2600 ms
         c.applyDefinitionDefaults(MOSS);
         expect(muSigma(c)).toEqual([0.3, 0.95]);
+    });
+
+    it('an auto apply that yields to an earlier handoff still releases the auto-save suppression', () => {
+        const { c } = build();
+        const selector = { suppressAutoSave: signal(false), triggerAutoSave: vi.fn() };
+        (c as unknown as { templateSelector: unknown }).templateSelector = selector;
+        c.loadExternalConfig({ logit_normal_mu: 0.3 });
+        expect(selector.suppressAutoSave()).toBe(true);
+        vi.advanceTimersByTime(1600); // the handoff's own release has fired
+        expect(selector.suppressAutoSave()).toBe(false);
+        // The selector latches suppression before it emits its one-time auto apply.
+        selector.suppressAutoSave.set(true);
+        c.onTemplateApplied({ config: {}, isDefault: true, auto: true });
+        expect(value(c, 'logit_normal_mu')).toBe(0.3); // the handoff still wins
+        vi.advanceTimersByTime(1600);
+        expect(selector.suppressAutoSave()).toBe(false);
     });
 });

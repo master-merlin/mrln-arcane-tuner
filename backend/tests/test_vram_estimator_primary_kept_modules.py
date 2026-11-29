@@ -356,11 +356,13 @@ def test_the_weights_helper_refuses_without_an_inventory():
 
 
 @pytest.mark.parametrize("scheme", ["none", "int8"])
-def test_an_estimate_without_an_inventory_says_so(no_card, scheme):
+def test_an_estimate_without_an_inventory_says_so(no_card, scheme, monkeypatch):
     from structlog.testing import capture_logs
 
+    from app.engine.utils import vram_estimator
     from app.engine.utils.vram_estimator import _NO_INVENTORY_WARNING, _uninventoried_weights_mb
 
+    monkeypatch.setattr(vram_estimator, "_NO_INVENTORY_LOGGED", set())
     _assert_runs(scheme)
     schnell = _by_id("flux1-schnell")
     with capture_logs() as logs:
@@ -372,6 +374,23 @@ def test_an_estimate_without_an_inventory_says_so(no_card, scheme):
     assert len(records) == 1 and records[0]["log_level"] == "warning"
     k5 = VRAMEstimator.estimate(_by_id(K5_PRO), {"quantization": scheme}, check_fit=False)
     assert _NO_INVENTORY_WARNING not in k5.warnings
+
+
+def test_a_definition_without_an_inventory_is_logged_once_per_process(no_card, monkeypatch):
+    """Every estimate says it in its report; the log says it once per definition, not per request."""
+    from structlog.testing import capture_logs
+
+    from app.engine.utils import vram_estimator
+    from app.engine.utils.vram_estimator import _NO_INVENTORY_WARNING
+
+    monkeypatch.setattr(vram_estimator, "_NO_INVENTORY_LOGGED", set())
+    schnell = _by_id("flux1-schnell")
+    with capture_logs() as logs:
+        first = VRAMEstimator.estimate(schnell, {"quantization": "none"}, check_fit=False)
+        second = VRAMEstimator.estimate(schnell, {"quantization": "int8"}, check_fit=False)
+    assert _NO_INVENTORY_WARNING in first.warnings and _NO_INVENTORY_WARNING in second.warnings
+    records = [r for r in logs if r["event"] == "vram_estimate_no_transformer_inventory"]
+    assert len(records) == 1
 
 
 def test_the_per_dtype_charge_has_one_caller():

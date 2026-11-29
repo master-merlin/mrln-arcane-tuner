@@ -118,11 +118,15 @@ def test_swapped_blocks_leave_the_device_budget():
     assert swapped.activations_mb == plain.activations_mb
 
 
-def test_swap_credit_follows_the_quantized_block_size():
+def test_swap_credit_follows_the_quantized_block_size(monkeypatch):
     """Each swapped block leaves at half its stated bf16 size, plus what int8 leaves unquantized
-    in it (norms, biases) at bf16: one byte per element more than the quantized size."""
+    in it (norms, biases) at bf16: one byte per element more than the quantized size. No card is
+    patched in, so no installed backend or device makes int8 run as another scheme."""
+    import torch
+
     from app.engine.utils.vram_estimator import _primary_inventory, _run_scheme
 
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     assert _run_scheme({"quantization": "int8"}) == "int8"
     defn = registry.get_definition("minimax-h3-t2va")
     inventory = _primary_inventory(defn)

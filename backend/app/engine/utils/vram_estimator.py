@@ -661,12 +661,16 @@ class VRAMEstimator:
         except InventoryUnavailable:
             report.model_weights_mb = _uninventoried_weights_mb(full_mb, native_bpp, effective_bpp)
             report.warnings.append(_NO_INVENTORY_WARNING)
-            logger.warning(
-                "vram_estimate_no_transformer_inventory",
-                family=family,
-                definition=getattr(definition, "id", None),
-                transformer_class=arch.get("transformer._class_name"),
-            )
+            # Every report says it; the log says it once per definition per process.
+            logged_as = (getattr(definition, "id", None), family, arch.get("transformer._class_name"))
+            if logged_as not in _NO_INVENTORY_LOGGED:
+                _NO_INVENTORY_LOGGED.add(logged_as)
+                logger.warning(
+                    "vram_estimate_no_transformer_inventory",
+                    family=family,
+                    definition=logged_as[0],
+                    transformer_class=logged_as[2],
+                )
 
         # ── 1b. Dual-expert (WAN 2.2 MoE) second transformer ─────────────
         # WAN 2.2 is a Mixture-of-Experts: a high-noise + a low-noise expert,
@@ -1003,6 +1007,10 @@ _NO_INVENTORY_WARNING = (
     "precision for every parameter."
 )
 
+#: The definitions whose missing inventory has been logged in this process: (id, family, class).
+#: Bounded by the registry; a definition's report states the warning on every estimate.
+_NO_INVENTORY_LOGGED: set[tuple[Any, str, Any]] = set()
+
 
 def _run_scheme(config: dict[str, Any]) -> str:
     """The scheme the job runs for the requested ``quantization``; ``none`` for no conversion.
@@ -1247,7 +1255,7 @@ def _inventory_of(model: Any) -> _PrimaryInventory:
     return _PrimaryInventory(tuple(params), lengths)
 
 
-@functools.lru_cache(maxsize=None)  # one entry per (class, config): bounded by the registry
+@functools.lru_cache(maxsize=128)  # keyed on the config JSON, which a definition edit can change
 def _meta_inventory(cls: type, config_json: str) -> _PrimaryInventory | None:
     try:
         import torch

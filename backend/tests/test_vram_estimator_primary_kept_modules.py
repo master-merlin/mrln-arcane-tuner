@@ -601,9 +601,13 @@ def test_an_unresolved_definition_declares_no_kept_module(def_id):
 
 
 def test_every_registered_definition_is_either_covered_or_listed():
+    from app.engine.utils.vram_estimator import _primary_inventory
+
     covered = {_definition(p).id for p in _declaring()}
     for path in _DEFS:
         defn = _definition(path)
+        if defn.id not in _UNRESOLVED_REASONS:
+            assert _primary_inventory(defn) is not None, f"{defn.id}: no inventory and not listed"
         if defn.id in covered or defn.id in _UNRESOLVED_REASONS:
             continue
         cls = _transformer_class(defn)

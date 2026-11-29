@@ -15,8 +15,9 @@ is luck.
 ``sys.modules`` before it opens ``capture_logs``, so each proxy re-binds on the
 capture's list. Two limits stay, each pinned by a test:
 
-- a proxy held on an INSTANCE (not a module attribute) is not reached by the
-  scan; name it with ``also=`` (test_structlog_capture.py);
+- a proxy held on an INSTANCE or a CLASS (``self.logger = ...``, as many
+  engine classes do), not a module attribute, is not reached by the scan;
+  name it with ``also=`` (test_structlog_capture.py);
 - a reconfiguration INSIDE the capture window orphans the capture's own list,
   and nothing done before the capture can reach forward to it
   (``test_a_reconfiguration_inside_the_capture_window_loses_the_event``).
@@ -63,8 +64,13 @@ def capture_structlog(also: Iterable[Any] = ()) -> Iterator[list[dict[str, Any]]
     processor list; see the module docstring for the mechanism and its limits.
     """
     drop_cached_binds(also)
-    with capture_logs() as logs:
-        yield logs
+    try:
+        with capture_logs() as logs:
+            yield logs
+    finally:
+        # Leave no proxy bound to the capture's list, whatever structlog's
+        # teardown does with it: the next caller binds afresh.
+        drop_cached_binds(also)
 
 
 # Every logger whose LEVEL ``setup_logging`` moves: ``config_log_level``

@@ -138,7 +138,7 @@ def test_a_reconfiguration_inside_the_capture_window_loses_the_event(
     assert report["fit_known"] is True and report["fits"] is False
     assert not _estimate_lines(logs), (        "capture_logs survived a reconfiguration inside its own window: the "
         "structlog limitation this test pins has lifted, so capture_structlog and the "
-        "docstrings that cite structlog/testing.py:86-93 can be revisited"
+        "limits in tests/support/structlog_capture.py's module docstring can be revisited"
     )
 
 

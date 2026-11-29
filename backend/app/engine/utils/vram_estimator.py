@@ -651,10 +651,13 @@ class VRAMEstimator:
         # From the transformer's parameter inventory: what it keeps in float32, what the scheme
         # quantizes, and what no backend touches (norms, convolutions, biases, bare parameters).
         inventory = _primary_inventory(definition)
-        share_cap = 1.0
+        share_cap = (
+            _share_cap(full_mb, inventory.off_mb(run_scheme, native_bpp, effective_bpp)) if inventory is not None else 1.0
+        )
         try:
-            report.model_weights_mb = _primary_weights_mb(full_mb, native_bpp, effective_bpp, run_scheme, inventory)
-            share_cap = _share_cap(full_mb, inventory.off_mb(run_scheme, native_bpp, effective_bpp))
+            report.model_weights_mb = _primary_weights_mb(
+                full_mb, native_bpp, effective_bpp, run_scheme, inventory, share_cap
+            )
         except InventoryUnavailable:
             report.model_weights_mb = _uninventoried_weights_mb(full_mb, native_bpp, effective_bpp)
             report.warnings.append(_NO_INVENTORY_WARNING)
@@ -1039,13 +1042,16 @@ def _primary_weights_mb(
     effective_bpp: float,
     scheme: str,
     inventory: _PrimaryInventory | None,
+    cap: float | None = None,
 ) -> float:
     """MB the transformer holds once the job runs ``scheme``: the stated size at ``effective_bpp``
     per parameter, plus what each parameter class holds beyond that (``bytes_above``), capped
-    so the off-size share never exceeds the stated size. Raises ``InventoryUnavailable``."""
+    so the off-size share never exceeds the stated size (``cap``, the ``_share_cap`` of the
+    inventory; computed here when not given). Raises ``InventoryUnavailable``."""
     if inventory is None:
         raise InventoryUnavailable
-    cap = _share_cap(full_mb, inventory.off_mb(scheme, native_bpp, effective_bpp))
+    if cap is None:
+        cap = _share_cap(full_mb, inventory.off_mb(scheme, native_bpp, effective_bpp))
     return full_mb * effective_bpp / native_bpp + cap * inventory.bytes_above(
         scheme, native_bpp, effective_bpp
     ) / (1024 * 1024)
@@ -1137,7 +1143,7 @@ class _PrimaryInventory:
         if cls == "linear_no_nvfp4":
             return native_bpp if scheme == "nvfp4" else effective_bpp
         if cls == "linear_bias":
-            return native_bpp if scheme == "none" else _LINEAR_BIAS_BPP.get(scheme, native_bpp)
+            return _LINEAR_BIAS_BPP.get(scheme, native_bpp)
         return native_bpp
 
     def bytes_above(self, scheme: str, native_bpp: float, effective_bpp: float, prefix: str = "") -> float:
@@ -1241,7 +1247,7 @@ def _inventory_of(model: Any) -> _PrimaryInventory:
     return _PrimaryInventory(tuple(params), lengths)
 
 
-@functools.lru_cache(maxsize=64)
+@functools.lru_cache(maxsize=None)  # one entry per (class, config): bounded by the registry
 def _meta_inventory(cls: type, config_json: str) -> _PrimaryInventory | None:
     try:
         import torch

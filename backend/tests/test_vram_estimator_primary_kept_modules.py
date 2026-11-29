@@ -11,6 +11,7 @@ credit too, so a swapped block takes its kept modules off the card at their load
 
 from __future__ import annotations
 
+import functools
 import importlib
 import inspect
 import re
@@ -27,7 +28,7 @@ _FAMILIES = Path(__file__).resolve().parents[1] / "app/engine/models/families"
 _DEFS = sorted(_FAMILIES.glob("*/definitions/*.yaml"))
 MIB = 1024 * 1024
 FP32 = 4  # bytes: diffusers loads every declared module in float32
-K5_PRO = "kandinsky5/definitions/k5_i2v_pro_sft_5s.yaml"
+K5_PRO = "k5-i2v-pro-sft-5s"
 
 
 def _definition(path: Path) -> SimpleNamespace:
@@ -66,6 +67,23 @@ def _meta_instance(defn: SimpleNamespace, cls: type) -> torch.nn.Module:
         return cls.from_config({k: v for k, v in config.items() if k in accepted})
 
 
+@functools.cache
+def _definitions_by_id() -> dict[str, SimpleNamespace]:
+    return {d.id: d for d in map(_definition, _DEFS)}
+
+
+def _by_id(def_id: str) -> SimpleNamespace:
+    """The registered definition ``def_id``, a copy each call (a test may reassign its fields)."""
+    return SimpleNamespace(**vars(_definitions_by_id()[def_id]))
+
+
+@functools.cache
+def _model_for(def_id: str) -> torch.nn.Module:
+    """The definition's transformer on the meta device, built once (a meta model is read-only)."""
+    defn = _by_id(def_id)
+    return _meta_instance(defn, _transformer_class(defn))
+
+
 def _kept(model: torch.nn.Module, prefix: str = "") -> int:
     """Parameters diffusers loads in float32: a declared name is a whole segment of the parameter's path.
 
@@ -91,13 +109,16 @@ def _class_totals(inventory) -> dict[str, int]:
     return totals
 
 
-def _linear_weights_outside_kept(model: torch.nn.Module) -> int:
-    """Elements of every ``nn.Linear`` weight whose path holds no declared name as a whole segment."""
+def _linear_weights_outside_kept(model: torch.nn.Module, prefix: str = "") -> int:
+    """Elements of every ``nn.Linear`` weight under ``prefix`` whose path holds no declared name as a
+    whole segment."""
     declared = list(getattr(type(model), "_keep_in_fp32_modules", None) or [])
     return sum(
         module.weight.numel()
         for name, module in model.named_modules()
-        if isinstance(module, torch.nn.Linear) and not any(m in f"{name}.weight".split(".") for m in declared)
+        if isinstance(module, torch.nn.Linear)
+        and f"{name}.weight".startswith(prefix)
+        and not any(m in f"{name}.weight".split(".") for m in declared)
     )
 
 
@@ -107,8 +128,8 @@ def _linear_weights_outside_kept(model: torch.nn.Module) -> int:
 def test_the_inventory_classes_sum_to_every_parameter_of_kandinsky5_pro():
     from app.engine.utils.vram_estimator import _primary_inventory
 
-    defn = _definition(_FAMILIES / K5_PRO)
-    model = _meta_instance(defn, _transformer_class(defn))
+    defn = _by_id(K5_PRO)
+    model = _model_for(defn.id)
     inventory = _primary_inventory(defn)
     assert inventory is not None
     totals = _class_totals(inventory)
@@ -120,7 +141,7 @@ def test_the_inventory_classes_sum_to_every_parameter_of_kandinsky5_pro():
 def test_a_class_without_kept_modules_still_has_an_inventory():
     from app.engine.utils.vram_estimator import _primary_inventory
 
-    defn = next(_definition(p) for p in _DEFS if _definition(p).id == "sdxl_base_1.0")
+    defn = _by_id("sdxl_base_1.0")
     assert defn.architecture_params["transformer._class_name"] == "UNet2DConditionModel"
     inventory = _primary_inventory(defn)
     assert inventory is not None
@@ -136,9 +157,9 @@ def test_a_definition_without_a_class_has_no_inventory(monkeypatch):
     from app.engine.utils import vram_estimator
     from app.engine.utils.vram_estimator import _primary_inventory
 
-    schnell = next(_definition(p) for p in _DEFS if _definition(p).id == "flux1-schnell")
+    schnell = _by_id("flux1-schnell")
     assert _primary_inventory(schnell) is None
-    unknown = _definition(_FAMILIES / K5_PRO)
+    unknown = _by_id(K5_PRO)
     unknown.architecture_params = {**unknown.architecture_params, "transformer._class_name": "NoSuchTransformer3D"}
     assert _primary_inventory(unknown) is None
 
@@ -152,7 +173,7 @@ def test_a_definition_without_a_class_has_no_inventory(monkeypatch):
 
     monkeypatch.setattr(vram_estimator, "_transformer_class", lambda family, name: _Unbuildable)
     with capture_logs() as logs:
-        assert _primary_inventory(_definition(_FAMILIES / K5_PRO)) is None
+        assert _primary_inventory(_by_id(K5_PRO)) is None
     failed = [e for e in logs if e["event"] == "vram_estimate_inventory_failed"]
     assert len(failed) == 1 and failed[0]["log_level"] == "warning"
 
@@ -214,29 +235,29 @@ def _assert_runs(*schemes: str) -> None:
 
 def test_kandinsky5_pro_unquantized_is_charged_its_float32_kept_modules(no_card):
     _assert_runs("none")
-    defn = _definition(_FAMILIES / K5_PRO)
+    defn = _by_id(K5_PRO)
     assert _weights(defn, quantization="none") == pytest.approx(36833 + 2_381_539_328 * 2 / MIB, abs=1e-6)
 
 
 def test_bf16_is_charged_as_loaded(no_card):
     _assert_runs("none", "bf16")
-    sdxl = next(_definition(p) for p in _DEFS if _definition(p).id == "sdxl_base_1.0")
+    sdxl = _by_id("sdxl_base_1.0")
     assert _weights(sdxl, quantization="none") == 5135.0
     assert _weights(sdxl, quantization="bf16") == 5135.0
-    k5 = _definition(_FAMILIES / K5_PRO)
+    k5 = _by_id(K5_PRO)
     assert _weights(k5, quantization="bf16") == _weights(k5, quantization="none")
 
 
 def _k5_classes() -> tuple[int, int, int]:
     """Kandinsky 5 Pro's total, kept and quantized-Linear-weight element counts, counted in the test."""
-    defn = _definition(_FAMILIES / K5_PRO)
-    model = _meta_instance(defn, _transformer_class(defn))
+    defn = _by_id(K5_PRO)
+    model = _model_for(defn.id)
     return sum(p.numel() for p in model.parameters()), _kept(model), _linear_weights_outside_kept(model)
 
 
 def test_kandinsky5_pro_at_int8_covers_its_parameter_inventory(no_card):
     _assert_runs("int8")
-    defn = _definition(_FAMILIES / K5_PRO)
+    defn = _by_id(K5_PRO)
     total, kept, linear = _k5_classes()
     assert kept == 2_381_539_328
     int8 = _QUANT_BITS["int8"] / 8
@@ -248,7 +269,7 @@ def test_kandinsky5_pro_at_int8_covers_its_parameter_inventory(no_card):
 
 def test_kandinsky5_pro_charges_the_kept_share_once_at_float32(no_card):
     _assert_runs("int8")
-    defn = _definition(_FAMILIES / K5_PRO)
+    defn = _by_id(K5_PRO)
     total, kept, linear = _k5_classes()
     disk_mb = defn.model_size_mb["transformer"]
     # Everything that is no quantized Linear weight stays as loaded: kept at 4 bytes, the rest at 2.
@@ -259,7 +280,7 @@ def test_kandinsky5_pro_charges_the_kept_share_once_at_float32(no_card):
 def test_an_unsupported_width_is_charged_as_the_scheme_it_runs_as(no_card):
     from app.engine.utils.vram_estimator import _run_scheme
 
-    defn = _definition(_FAMILIES / K5_PRO)
+    defn = _by_id(K5_PRO)
     for scheme in ("int5", "int6", "int7"):
         assert _run_scheme({"quantization": scheme}) == "int4"
     int4 = _weights(defn, quantization="int4")
@@ -278,14 +299,14 @@ def test_a_fallback_the_card_forces_is_the_scheme_charged(monkeypatch, forced, r
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(QuantizationFactory, "validate_and_fallback", classmethod(lambda cls, s, b="auto": forced))
     assert _run_scheme({"quantization": requested}) == forced[1]
-    defn = _definition(_FAMILIES / K5_PRO)
+    defn = _by_id(K5_PRO)
     assert _weights(defn, quantization=requested) == _weights(defn, quantization=same_as)
 
 
 def test_an_unknown_backend_leaves_the_requested_scheme(monkeypatch):
     from app.engine.utils.vram_estimator import _run_scheme
 
-    defn = _definition(_FAMILIES / K5_PRO)
+    defn = _by_id(K5_PRO)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     _assert_runs("int8")
     plain = _weights(defn, quantization="int8")
@@ -296,8 +317,8 @@ def test_an_unknown_backend_leaves_the_requested_scheme(monkeypatch):
 
 def test_sdxl_at_int4_charges_linear_biases_as_bf16(no_card):
     _assert_runs("int4", "nf4")
-    sdxl = next(_definition(p) for p in _DEFS if _definition(p).id == "sdxl_base_1.0")
-    model = _meta_instance(sdxl, _transformer_class(sdxl))
+    sdxl = _by_id("sdxl_base_1.0")
+    model = _model_for(sdxl.id)
     n, e = 4, 0.5  # float32 on disk; int4 and nf4 both hold half a byte per quantized weight
     linear_weights = _linear_weights_outside_kept(model)
     bias_count = sum(
@@ -341,7 +362,7 @@ def test_an_estimate_without_an_inventory_says_so(no_card, scheme):
     from app.engine.utils.vram_estimator import _NO_INVENTORY_WARNING, _uninventoried_weights_mb
 
     _assert_runs(scheme)
-    schnell = next(_definition(p) for p in _DEFS if _definition(p).id == "flux1-schnell")
+    schnell = _by_id("flux1-schnell")
     with capture_logs() as logs:
         report = VRAMEstimator.estimate(schnell, {"quantization": scheme}, check_fit=False)
     assert report.warnings.count(_NO_INVENTORY_WARNING) == 1
@@ -349,7 +370,7 @@ def test_an_estimate_without_an_inventory_says_so(no_card, scheme):
     assert report.model_weights_mb == _uninventoried_weights_mb(schnell.model_size_mb["transformer"], 2, e)
     records = [r for r in logs if r["event"] == "vram_estimate_no_transformer_inventory"]
     assert len(records) == 1 and records[0]["log_level"] == "warning"
-    k5 = VRAMEstimator.estimate(_definition(_FAMILIES / K5_PRO), {"quantization": scheme}, check_fit=False)
+    k5 = VRAMEstimator.estimate(_by_id(K5_PRO), {"quantization": scheme}, check_fit=False)
     assert _NO_INVENTORY_WARNING not in k5.warnings
 
 
@@ -363,8 +384,8 @@ def test_the_per_dtype_charge_has_one_caller():
 @pytest.mark.parametrize("scheme", ["none", "bf16", "int8"])
 def test_a_swapped_kandinsky5_block_leaves_with_its_kept_modules_at_float32(no_card, scheme):
     _assert_runs(scheme)
-    defn = _definition(_FAMILIES / K5_PRO)
-    model = _meta_instance(defn, _transformer_class(defn))
+    defn = _by_id(K5_PRO)
+    model = _model_for(defn.id)
     group = defn.block_topology[0]
     assert group["name"] == "visual_transformer_blocks"
     prefix = f"{group['attr_path']}."
@@ -374,7 +395,7 @@ def test_a_swapped_kandinsky5_block_leaves_with_its_kept_modules_at_float32(no_c
     if scheme == "int8":
         block = model.get_submodule(group["attr_path"])
         in_block = sum(p.numel() for p in block.parameters()) / group["count"]
-        linear_in_block = _linear_weights_outside_kept(model) - _linear_weights_outside_kept_not_under(model, prefix)
+        linear_in_block = _linear_weights_outside_kept(model, prefix)
         other_in_block = in_block - per_block_kept - linear_in_block / group["count"]
         on_card_block_mb = group["approx_vram_mb"] * 0.5 + (per_block_kept * (FP32 - 1) + other_in_block) / MIB
     else:
@@ -384,22 +405,11 @@ def test_a_swapped_kandinsky5_block_leaves_with_its_kept_modules_at_float32(no_c
     assert unswapped - swapped_weights == pytest.approx(swapped * on_card_block_mb, abs=1e-6)
 
 
-def _linear_weights_outside_kept_not_under(model: torch.nn.Module, prefix: str) -> int:
-    declared = list(getattr(type(model), "_keep_in_fp32_modules", None) or [])
-    return sum(
-        module.weight.numel()
-        for name, module in model.named_modules()
-        if isinstance(module, torch.nn.Linear)
-        and not f"{name}.".startswith(prefix)
-        and not any(m in f"{name}.weight".split(".") for m in declared)
-    )
-
-
 def test_every_weight_path_agrees_on_one_group(no_card):
     from app.engine.utils import vram_estimator as ve
 
     _assert_runs(*_RUN_SCHEMES)
-    defn = _definition(_FAMILIES / K5_PRO)
+    defn = _by_id(K5_PRO)
     inventory = ve._primary_inventory(defn)
     group = defn.block_topology[0]
     for scheme in _RUN_SCHEMES:
@@ -529,24 +539,37 @@ def test_every_listed_residual_is_an_inventoried_definition():
     assert set(_DISK_RESIDUAL_MB) <= ids, sorted(set(_DISK_RESIDUAL_MB) - ids)
 
 
-def _in_test_bytes(model: torch.nn.Module, scheme: str, n: float, e: float) -> float:
-    """``sum(numel * bytes)`` of ``model`` once ``scheme`` runs, classed in the test."""
+@functools.cache
+def _in_test_classes(model: torch.nn.Module) -> dict[str, int]:
+    """Element counts of ``model`` by the test's own classes: kept, Linear weights 16 divides,
+    other Linear weights, Linear biases, and the rest."""
     declared = list(getattr(type(model), "_keep_in_fp32_modules", None) or [])
-    linears = {name: m for name, m in model.named_modules() if isinstance(m, torch.nn.Linear)}
-    out = 0.0
+    linears = {name for name, m in model.named_modules() if isinstance(m, torch.nn.Linear)}
+    counts = {"kept": 0, "weight": 0, "weight_partial": 0, "bias": 0, "rest": 0}
     for name, p in model.named_parameters():
         owner, _, leaf = name.rpartition(".")
         if any(m in name.split(".") for m in declared):
-            size = FP32
+            kind = "kept"
         elif owner in linears and leaf == "weight":
-            whole_blocks = all(d % 16 == 0 for d in p.shape)
-            size = n if scheme == "nvfp4" and not whole_blocks else e
+            kind = "weight" if all(d % 16 == 0 for d in p.shape) else "weight_partial"
         elif owner in linears and leaf == "bias":
-            size = _BIAS_BYTES.get(scheme, n)
+            kind = "bias"
         else:
-            size = n
-        out += p.numel() * size
-    return out
+            kind = "rest"
+        counts[kind] += p.numel()
+    return counts
+
+
+def _in_test_bytes(model: torch.nn.Module, scheme: str, n: float, e: float) -> float:
+    """``sum(numel * bytes)`` of ``model`` once ``scheme`` runs, classed in the test."""
+    c = _in_test_classes(model)
+    return (
+        c["kept"] * FP32
+        + c["weight"] * e
+        + c["weight_partial"] * (n if scheme == "nvfp4" else e)
+        + c["bias"] * _BIAS_BYTES.get(scheme, n)
+        + c["rest"] * n
+    )
 
 
 @pytest.mark.parametrize("path", _inventoried(), ids=lambda p: p.stem)
@@ -557,7 +580,7 @@ def test_every_run_scheme_charges_the_inventory_for_every_definition(no_card, pa
     defn = _definition(path)
     inventory = ve._primary_inventory(defn)
     assert inventory is not None, defn.id
-    model = _meta_instance(defn, _transformer_class(defn))
+    model = _model_for(defn.id)
     total = sum(p.numel() for p in model.parameters())
     n = ve._bytes_per_param(ve._precision_for(defn.detected_precision, "unet"))
     disk_mb = ve._get_component_disk_mb(defn.model_size_mb, "unet")

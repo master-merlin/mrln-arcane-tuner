@@ -84,6 +84,117 @@ def _weights(defn: SimpleNamespace, **config) -> float:
     return VRAMEstimator.estimate(defn, config, check_fit=False).model_weights_mb
 
 
+def _class_totals(inventory) -> dict[str, int]:
+    totals: dict[str, int] = {}
+    for _, numel, cls in inventory.params:
+        totals[cls] = totals.get(cls, 0) + numel
+    return totals
+
+
+def _linear_weights_outside_kept(model: torch.nn.Module) -> int:
+    """Elements of every ``nn.Linear`` weight whose path holds no declared name as a whole segment."""
+    declared = list(getattr(type(model), "_keep_in_fp32_modules", None) or [])
+    return sum(
+        module.weight.numel()
+        for name, module in model.named_modules()
+        if isinstance(module, torch.nn.Linear) and not any(m in f"{name}.weight".split(".") for m in declared)
+    )
+
+
+# ── The inventory: every parameter of the transformer, with its class ──────
+
+
+def test_the_inventory_classes_sum_to_every_parameter_of_kandinsky5_pro():
+    from app.engine.utils.vram_estimator import _primary_inventory
+
+    defn = _definition(_FAMILIES / K5_PRO)
+    model = _meta_instance(defn, _transformer_class(defn))
+    inventory = _primary_inventory(defn)
+    assert inventory is not None
+    totals = _class_totals(inventory)
+    assert sum(totals.values()) == sum(p.numel() for p in model.parameters())
+    assert totals["kept"] == 2_381_539_328
+    assert totals.get("linear", 0) + totals.get("linear_no_nvfp4", 0) == _linear_weights_outside_kept(model)
+
+
+def test_a_class_without_kept_modules_still_has_an_inventory():
+    from app.engine.utils.vram_estimator import _primary_inventory
+
+    defn = next(_definition(p) for p in _DEFS if _definition(p).id == "sdxl_base_1.0")
+    assert defn.architecture_params["transformer._class_name"] == "UNet2DConditionModel"
+    inventory = _primary_inventory(defn)
+    assert inventory is not None
+    totals = _class_totals(inventory)
+    assert totals.get("kept", 0) == 0
+    assert totals["linear"] > 0
+    assert totals["other"] > 0
+
+
+def test_a_definition_without_a_class_has_no_inventory(monkeypatch):
+    from structlog.testing import capture_logs
+
+    from app.engine.utils import vram_estimator
+    from app.engine.utils.vram_estimator import _primary_inventory
+
+    schnell = next(_definition(p) for p in _DEFS if _definition(p).id == "flux1-schnell")
+    assert _primary_inventory(schnell) is None
+    unknown = _definition(_FAMILIES / K5_PRO)
+    unknown.architecture_params = {**unknown.architecture_params, "transformer._class_name": "NoSuchTransformer3D"}
+    assert _primary_inventory(unknown) is None
+
+    class _Unbuildable:
+        def __init__(self, width: int = 1) -> None:
+            pass
+
+        @classmethod
+        def from_config(cls, config):
+            raise RuntimeError("cannot build")
+
+    monkeypatch.setattr(vram_estimator, "_transformer_class", lambda family, name: _Unbuildable)
+    with capture_logs() as logs:
+        assert _primary_inventory(_definition(_FAMILIES / K5_PRO)) is None
+    failed = [e for e in logs if e["event"] == "vram_estimate_inventory_failed"]
+    assert len(failed) == 1 and failed[0]["log_level"] == "warning"
+
+
+def _five_class_inventory():
+    from app.engine.utils.vram_estimator import _PrimaryInventory
+
+    return _PrimaryInventory(
+        params=(
+            ("a.w", 100, "kept"),
+            ("b.weight", 1000, "linear"),
+            ("b.bias", 20, "linear_bias"),
+            ("c.weight", 10, "linear_no_nvfp4"),
+            ("d.bias", 5, "other"),
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("scheme", "native", "effective", "whole", "under_b"),
+    [
+        ("none", 2, 2, 200.0, 0.0),
+        ("int8", 2, 1, 325.0, 20.0),
+        ("nvfp4", 2, 0.5, 402.5, 30.0),
+        ("nf4", 2, 0.5, 427.5, 70.0),
+        ("int4", 4, 0.5, 397.5, 30.0),  # the bias at 2 bytes, below its native 4
+    ],
+)
+def test_bytes_above_charges_each_class_at_its_loaded_precision(scheme, native, effective, whole, under_b):
+    inventory = _five_class_inventory()
+    assert inventory.bytes_above(scheme, native, effective) == whole
+    assert inventory.bytes_above(scheme, native, effective, prefix="b.") == under_b
+
+
+@pytest.mark.parametrize(
+    ("scheme", "native", "effective", "off_bytes"),
+    [("none", 2, 2, 200), ("int8", 2, 1, 250), ("nvfp4", 2, 0.5, 270)],
+)
+def test_off_mb_is_the_native_size_of_what_bytes_above_charges(scheme, native, effective, off_bytes):
+    assert _five_class_inventory().off_mb(scheme, native, effective) * MIB == pytest.approx(off_bytes, abs=1e-9)
+
+
 # ── Kandinsky 5 Pro, the reported case ─────────────────────────────────────
 
 

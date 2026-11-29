@@ -264,11 +264,13 @@ def test_the_estimator_finds_the_kept_modules_of_the_vendored_transformer():
     """The definition names the checkpoint's own class (``MiniMaxH3DiTModel``, harvested from
     ``transformer/config.json``); the estimator must reach the vendored port the loader builds,
     with the full-size model, so an int8 run charges what the port keeps in float32."""
-    from app.engine.utils.vram_estimator import _primary_kept
+    from app.engine.utils.vram_estimator import _primary_inventory
 
     defn = registry.get_definition(DEFINITION_ID)
-    kept = _primary_kept(defn)
-    names = [name for name, _ in kept.params]
+    inventory = _primary_inventory(defn)
+    assert inventory is not None
+    kept_params = {name: numel for name, numel, cls in inventory.params if cls == "kept"}
+    names = list(kept_params)
     for module in _KEPT:
         assert any(n.split(".")[0] == module for n in names), (module, names[:5])
 
@@ -278,7 +280,7 @@ def test_the_estimator_finds_the_kept_modules_of_the_vendored_transformer():
         reference = cls.from_config(json.loads(_FIXTURE_CONFIG.read_text(encoding="utf-8")))
     declared = list(cls._keep_in_fp32_modules)
     want = {n: p.numel() for n, p in reference.named_parameters() if any(m in n.split(".") for m in declared)}
-    assert dict(kept.params) == want
+    assert kept_params == want
     # The build from the definition's native keys is the checkpoint's model, parameter for
     # parameter: a renamed key falls back to the port's default, which must be the checkpoint's.
     accepted = set(inspect.signature(cls.__init__).parameters)

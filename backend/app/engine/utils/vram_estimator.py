@@ -645,14 +645,15 @@ class VRAMEstimator:
         # The modules its class declares in ``_keep_in_fp32_modules`` are loaded in
         # float32 and never quantized; they stay at ``_KEPT_BPP``, the rest is quantized.
         kept = (
-            _primary_kept(definition)
+            _primary_inventory(definition)
             if quant_scheme not in ("none", "bf16") and quant_scheme in _QUANT_BITS
-            else _NO_KEPT
+            else None
         )
+        kept_total = sum(n for _, n, c in kept.params if c == "kept") if kept is not None else 0
         kept_extra_bpp = 0.0
-        if kept.total:
+        if kept_total:
             full_mb = primary_disk_mb if primary_disk_mb > 0 else primary_params_b * 1e9 * native_bpp / (1024 * 1024)
-            kept_mb = min(kept.total * native_bpp / (1024 * 1024), full_mb)
+            kept_mb = min(kept_total * native_bpp / (1024 * 1024), full_mb)
             report.model_weights_mb = (full_mb - kept_mb) * (effective_bpp / native_bpp) + kept_mb * (
                 _KEPT_BPP / native_bpp
             )
@@ -988,7 +989,7 @@ def _block_swap_credit_mb(
     definition: Any,
     config: dict[str, Any],
     quant_ratio: float,
-    kept: _PrimaryKept | None = None,
+    kept: _PrimaryInventory | None = None,
     kept_extra_bpp: float = 0.0,
 ) -> float:
     """MB of backbone weights that ``block_swap_config`` moves off the device.
@@ -1017,38 +1018,72 @@ def _block_swap_credit_mb(
         if pct <= 0 or count <= 0 or block_mb <= 0:
             continue
         on_card_mb = block_mb * quant_ratio
-        if kept is not None and kept_extra_bpp:
-            on_card_mb += kept.per_block(str(group.get("attr_path") or ""), count) * kept_extra_bpp / (1024 * 1024)
+        attr_path = str(group.get("attr_path") or "")
+        if kept is not None and kept_extra_bpp and attr_path:
+            under = sum(n for name, n, c in kept.params if c == "kept" and name.startswith(f"{attr_path}."))
+            on_card_mb += under / kept.blocks(attr_path, count) * kept_extra_bpp / (1024 * 1024)
         credit += min(round(count * pct / 100), count) * on_card_mb
     return credit
 
 
-@dataclass(frozen=True)
-class _PrimaryKept:
-    """The parameters a transformer keeps unquantized, from a meta-device instance of its class.
+#: Bytes per element of the bias of a Linear whose weight a scheme quantizes, where the scheme
+#: leaves it at another precision than the one it was loaded in (every other scheme: as loaded).
+#: int4: ``quantizers/torchao.py`` ``_quantize_in_bf16`` casts each whole non-bf16 Linear to bf16
+#: and casts back only a layer left unquantized, so a quantized layer's bias ends bf16.
+#: nf4: ``quantizers/bitsandbytes.py`` ``_quantize_nf4`` builds a new ``Linear4bit`` in the default
+#: dtype and ``_transfer_weights`` copies the bias into it: float32 until the layer's first forward
+#: narrows it to the compute dtype. The row budgets the float32 bias.
+#: int8, fp8, nvfp4: ``quantize_`` replaces the weight alone; the bias stays as loaded.
+_LINEAR_BIAS_BPP: dict[str, float] = {"int4": 2, "nf4": 4}
 
-    ``params`` is every kept parameter's qualified name with its element count; ``lengths``
-    is the length of every ``ModuleList`` of the instance, by qualified name.
+
+@dataclass(frozen=True)
+class _PrimaryInventory:
+    """Every parameter of a transformer with its class, from a meta-device instance of its class.
+
+    ``params`` is each parameter's qualified name, element count and class: ``kept`` (loaded in
+    float32 and never quantized), ``linear`` (the weight of a Linear every scheme quantizes),
+    ``linear_no_nvfp4`` (the weight of a Linear nvfp4 leaves as loaded: 16 does not divide a
+    dim), ``linear_bias`` (the bias of a Linear of either class) and ``other`` (norms,
+    convolutions, embeddings, bare parameters: no backend quantizes them). ``lengths`` is the
+    length of every ``ModuleList`` of the instance, by qualified name.
     """
 
-    params: tuple[tuple[str, int], ...] = ()
+    params: tuple[tuple[str, int, str], ...] = ()
     lengths: tuple[tuple[str, int], ...] = ()
 
-    @property
-    def total(self) -> int:
-        return sum(n for _, n in self.params)
+    @staticmethod
+    def bpp(cls: str, scheme: str, native_bpp: float, effective_bpp: float) -> float:
+        """Bytes per element a parameter of class ``cls`` holds once the job runs ``scheme``."""
+        if cls == "kept":
+            return _KEPT_BPP
+        if cls == "linear":
+            return effective_bpp
+        if cls == "linear_no_nvfp4":
+            return native_bpp if scheme == "nvfp4" else effective_bpp
+        if cls == "linear_bias":
+            return native_bpp if scheme == "none" else _LINEAR_BIAS_BPP.get(scheme, native_bpp)
+        return native_bpp
 
-    def per_block(self, attr_path: str, count: int) -> float:
-        """The kept parameters of one block of the ``ModuleList`` at ``attr_path``, on average."""
-        if not attr_path:
-            return 0.0
-        prefix = f"{attr_path}."
-        under = sum(n for name, n in self.params if name.startswith(prefix))
-        blocks = dict(self.lengths).get(attr_path) or count
-        return under / blocks if blocks > 0 else 0.0
+    def bytes_above(self, scheme: str, native_bpp: float, effective_bpp: float, prefix: str = "") -> float:
+        """Bytes the parameters under ``prefix`` hold beyond ``effective_bpp`` each."""
+        return sum(
+            numel * (self.bpp(cls, scheme, native_bpp, effective_bpp) - effective_bpp)
+            for name, numel, cls in self.params
+            if name.startswith(prefix)
+        )
 
+    def off_mb(self, scheme: str, native_bpp: float, effective_bpp: float) -> float:
+        """Native MB of the parameters ``bytes_above`` charges at another size than ``effective_bpp``."""
+        return sum(
+            numel * native_bpp
+            for _, numel, cls in self.params
+            if self.bpp(cls, scheme, native_bpp, effective_bpp) != effective_bpp
+        ) / (1024 * 1024)
 
-_NO_KEPT = _PrimaryKept()
+    def blocks(self, attr_path: str, count: int) -> int:
+        """The length of the ``ModuleList`` at ``attr_path``, else ``count``."""
+        return dict(self.lengths).get(attr_path) or count
 
 
 def _transformer_class(family: str, name: str) -> type | None:
@@ -1067,60 +1102,81 @@ def _transformer_class(family: str, name: str) -> type | None:
     return cls if isinstance(cls, type) else None
 
 
-def _primary_kept(definition: Any) -> _PrimaryKept:
-    """What the definition's transformer keeps unquantized under ``QuantizationFactory``.
+def _primary_inventory(definition: Any) -> _PrimaryInventory | None:
+    """Every parameter of the definition's transformer with its class, or ``None``.
 
     The class is ``transformer._class_name`` from ``architecture_params``, built on the meta
     device from the ``transformer.*`` config there (keys the class does not take are left out,
-    and a key the definition does not state takes the class default). The kept modules are
-    found by ``fp32_module_names``, the rule the factory skips by, and by diffusers' own loading
-    rule for a bare parameter. A class that declares no
-    kept module, or that cannot be found or built, keeps nothing.
+    and a key the definition does not state takes the class default). ``None`` when no class is
+    stated, or it cannot be found or built.
     """
     arch = getattr(definition, "architecture_params", {}) or {}
     name = arch.get("transformer._class_name")
     family = getattr(definition, "family", None) or ""
     if not isinstance(name, str) or not name:
-        return _NO_KEPT
+        return None
     cls = _transformer_class(family, name)
-    if cls is None or not (getattr(cls, "_keep_in_fp32_modules", None) or getattr(cls, "_keep_in_fp32_modules_strict", None)):
-        return _NO_KEPT
+    if cls is None:
+        return None
     config = {k[len("transformer."):]: v for k, v in arch.items() if k.startswith("transformer.")}
     try:
         accepted = set(inspect.signature(cls.__init__).parameters)
         key = json.dumps({k: v for k, v in config.items() if k in accepted}, sort_keys=True, default=str)
     except (TypeError, ValueError):
-        return _NO_KEPT
-    return _meta_kept(cls, key)
+        return None
+    return _meta_inventory(cls, key)
+
+
+def _inventory_of(model: Any) -> _PrimaryInventory:
+    """The class of every parameter of a built ``model``, by the rules its loader and quantizer apply.
+
+    A parameter is ``kept`` when the factory skips its module (``fp32_module_names``) or when a
+    declared name is a whole segment of its own path: diffusers loads such a parameter in float32
+    even when it is no module's (WAN's ``scale_shift_table``), and no backend quantizes a bare one.
+    A Linear is quantized where torchao's own filter takes it (``_default_filter``); nvfp4 takes
+    only those ``_nvfp4_quantizable`` passes.
+    """
+    from torch import nn
+
+    from app.engine.factories.quantization import fp32_module_names
+    from app.engine.factories.quantizers.torchao import _default_filter, _nvfp4_quantizable
+
+    kept_modules = fp32_module_names(model)
+    declared = [str(n) for n in (getattr(type(model), "_keep_in_fp32_modules", None) or []) if n]
+    linear: dict[str, str] = {}
+    for name, module in model.named_modules():
+        if name in kept_modules or not _default_filter(module, name):
+            continue
+        linear[name] = "linear" if _nvfp4_quantizable(module, name) else "linear_no_nvfp4"
+    params = []
+    for name, p in model.named_parameters():
+        owner, _, leaf = name.rpartition(".")
+        if owner in kept_modules or any(m in name.split(".") for m in declared):
+            cls = "kept"
+        elif owner in linear and leaf == "weight":
+            cls = linear[owner]
+        elif owner in linear and leaf == "bias":
+            cls = "linear_bias"
+        else:
+            cls = "other"
+        params.append((name, p.numel(), cls))
+    lengths = tuple(
+        (name, len(module)) for name, module in model.named_modules() if name and isinstance(module, nn.ModuleList)
+    )
+    return _PrimaryInventory(tuple(params), lengths)
 
 
 @functools.lru_cache(maxsize=64)
-def _meta_kept(cls: type, config_json: str) -> _PrimaryKept:
+def _meta_inventory(cls: type, config_json: str) -> _PrimaryInventory | None:
     try:
         import torch
-        from torch import nn
-
-        from app.engine.factories.quantization import fp32_module_names
 
         with torch.device("meta"):
             model = cls.from_config(json.loads(config_json))
-        # A parameter is kept when the factory skips its module, or when a declared name is a
-        # whole segment of its own path: diffusers loads such a parameter in float32 even when
-        # it is no module's (WAN's ``scale_shift_table``), and no backend quantizes a bare one.
-        kept_modules = fp32_module_names(model)
-        declared = [str(n) for n in (getattr(cls, "_keep_in_fp32_modules", None) or []) if n]
-        params = tuple(
-            (name, p.numel())
-            for name, p in model.named_parameters()
-            if name.rpartition(".")[0] in kept_modules or any(m in name.split(".") for m in declared)
-        )
-        lengths = tuple(
-            (name, len(module)) for name, module in model.named_modules() if name and isinstance(module, nn.ModuleList)
-        )
-        return _PrimaryKept(params, lengths)
+        return _inventory_of(model)
     except Exception as exc:  # the estimator must answer for every input
-        logger.debug("vram_estimate_kept_inventory_failed", cls=getattr(cls, "__name__", str(cls)), error=str(exc))
-        return _NO_KEPT
+        logger.warning("vram_estimate_inventory_failed", cls=getattr(cls, "__name__", str(cls)), error=str(exc))
+        return None
 
 
 def _latent_frames_for_rule(num_frames: int, rule: str | None, temporal_ratio: int) -> int:

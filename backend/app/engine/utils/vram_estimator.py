@@ -1466,7 +1466,8 @@ def te_unquantized_params_of(module: Any) -> int:
 def quantized_te_report(module: Any, scheme: str) -> dict[str, Any]:
     """The before / after MB of quantizing a live text encoder to ``scheme``, priced by ``quantized_te_mb``.
 
-    An encoder that cannot be priced keeps ``after_mb == before_mb`` and says why under ``unpriced``.
+    An encoder that cannot be priced keeps ``after_mb == before_mb`` and says why under ``unpriced``:
+    the report only fills a log line on the load path, so nothing it cannot read stops the job.
     """
     params = list(module.parameters())
     if not params:
@@ -1475,8 +1476,8 @@ def quantized_te_report(module: Any, scheme: str) -> dict[str, Any]:
     before_mb = sum(p.numel() * p.element_size() for p in params) / (1024 * 1024)
     try:
         after_mb = quantized_te_mb(before_mb, te_unquantized_params_of(module), loaded_bpp, scheme)
-    except TextEncoderConfigIncomplete as exc:
-        return {"before_mb": before_mb, "after_mb": before_mb, "savings_pct": 0, "unpriced": str(exc)}
+    except (TextEncoderConfigIncomplete, AttributeError, NotImplementedError, TypeError) as exc:
+        return {"before_mb": before_mb, "after_mb": before_mb, "savings_pct": 0, "unpriced": f"{type(exc).__name__}: {exc}"}
     savings = round((1 - after_mb / before_mb) * 100, 1) if before_mb > 0 else 0
     return {"before_mb": before_mb, "after_mb": after_mb, "savings_pct": savings}
 

@@ -491,6 +491,27 @@ def test_a_module_without_an_input_embedding_is_reported_unpriced():
     assert report["savings_pct"] == 0
 
 
+def test_an_encoder_the_count_cannot_read_is_reported_unpriced_not_raised():
+    """The report only fills a log line on the load path: a module the count cannot read never stops the job."""
+    from torch import nn
+
+    from app.engine.utils.vram_estimator import quantized_te_report
+
+    class T5EncoderModel(nn.Module):  # a listed class, wrapped without its ``config``
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed = nn.Embedding(8, 4)
+            self.proj = nn.Linear(4, 4)
+
+        def get_input_embeddings(self) -> nn.Module:
+            return self.embed
+
+    report = quantized_te_report(T5EncoderModel(), "int8")
+    assert report["after_mb"] == report["before_mb"]
+    assert "config" in report["unpriced"]
+    assert report["savings_pct"] == 0
+
+
 def test_only_one_function_prices_a_quantized_text_encoder():
     import inspect
 

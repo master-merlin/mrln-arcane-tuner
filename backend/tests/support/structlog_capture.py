@@ -63,6 +63,7 @@ def capture_structlog(also: Iterable[Any] = ()) -> Iterator[list[dict[str, Any]]
     Every module-level proxy (and each in ``also``) re-binds on the capture's
     processor list; see the module docstring for the mechanism and its limits.
     """
+    also = tuple(also)  # walked again on exit: an iterator would be spent
     drop_cached_binds(also)
     try:
         with capture_logs() as logs:

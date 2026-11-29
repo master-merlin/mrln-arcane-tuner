@@ -59,6 +59,17 @@ def test_a_plain_capture_after_the_shared_capture_still_sees_the_event(logging_r
     assert len(logs) == 1
 
 
+def test_a_generator_named_in_also_is_repaired_on_entry_and_exit(logging_restored):
+    held = structlog.get_logger("held_generator")
+    held.warning("probe_bind")
+    setup_logging(include_file_handler=False)
+
+    with capture_structlog(also=(p for p in [held])) as logs:
+        held.warning("probe_held")
+    assert [e["event"] for e in logs] == ["probe_held"]
+    assert "bind" not in held.__dict__
+
+
 def test_the_restore_teardown_leaves_no_module_logger_stranded():
     """The binds must be taken INSIDE the window, after its reconfiguration.
 

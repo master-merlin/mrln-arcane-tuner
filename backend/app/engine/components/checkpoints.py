@@ -687,6 +687,7 @@ class CheckpointManager:
         cache_manifest: dict[str, list[str]] | None = None,
         adaptive_state: dict[str, Any] | None = None,
         optimizer_param_names: list[str] | None = None,
+        radc_controller_state: dict[str, Any] | None = None,
     ) -> str:
         """
         Save a full checkpoint (distribution LoRA + resume state).
@@ -706,6 +707,8 @@ class CheckpointManager:
             optimizer_param_names: Ordered names of the params handed to the
                 optimizer. Only these make ``optimizer.pt`` remappable onto a
                 narrowed param set after a rebuild restart (spec §5).
+            radc_controller_state: The opt-in RADC controller and its observer's open sums,
+                written under ``training_state.json["radc_controller"]`` only when given.
 
         Returns:
             Path to the checkpoint directory.
@@ -778,7 +781,7 @@ class CheckpointManager:
 
         # 2. Save resume state
         try:
-            self._save_train_state(staging_path, components, optimizer, scheduler, scaler, config, step, ema_handler, elapsed_time, te_cache=te_cache, cache_manifest=cache_manifest, adaptive_state=adaptive_state, optimizer_param_names=optimizer_param_names)
+            self._save_train_state(staging_path, components, optimizer, scheduler, scaler, config, step, ema_handler, elapsed_time, te_cache=te_cache, cache_manifest=cache_manifest, adaptive_state=adaptive_state, optimizer_param_names=optimizer_param_names, radc_controller_state=radc_controller_state)
 
             # 2b. Also save step-numbered checkpoint when final (rollback safety)
             if is_final:
@@ -788,7 +791,7 @@ class CheckpointManager:
                 os.makedirs(step_staging)
                 staged.append((step_staging, step_save_path))
                 logger.info("saving_step_numbered_final", step=step, path=step_save_path)
-                self._save_train_state(step_staging, components, optimizer, scheduler, scaler, config, step, ema_handler, elapsed_time, te_cache=te_cache, cache_manifest=cache_manifest, adaptive_state=adaptive_state, optimizer_param_names=optimizer_param_names)
+                self._save_train_state(step_staging, components, optimizer, scheduler, scaler, config, step, ema_handler, elapsed_time, te_cache=te_cache, cache_manifest=cache_manifest, adaptive_state=adaptive_state, optimizer_param_names=optimizer_param_names, radc_controller_state=radc_controller_state)
 
             # Every folder is complete and flushed: publish them (numbered
             # sibling first, so the last step is never the only copy moved).
@@ -1006,6 +1009,7 @@ class CheckpointManager:
         cache_manifest: dict[str, list[str]] | None = None,
         adaptive_state: dict[str, Any] | None = None,
         optimizer_param_names: list[str] | None = None,
+        radc_controller_state: dict[str, Any] | None = None,
     ) -> None:
         """Save all training state files for resume."""
         logger.info("saving_train_state", path=path)
@@ -1186,6 +1190,10 @@ class CheckpointManager:
             # Without it a resume re-adopts the FULL module set and quietly
             # discards every freeze decision the run had made.
             state["adaptive_targeting"] = adaptive_state
+        if radc_controller_state is not None:
+            # The controller, its accepted tables and the observer's open sums; an off
+            # controller leaves no key.
+            state["radc_controller"] = radc_controller_state
         state_path = os.path.join(path, "training_state.json")
         try:
             _atomic_write_json(state_path, state, indent=2, default=str)

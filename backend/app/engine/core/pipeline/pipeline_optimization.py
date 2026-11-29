@@ -140,6 +140,9 @@ class PipelineOptimizationMixin:
         #     (post-PEFT, post-targeted_layers freeze, post-resume).
         self._configure_adaptive_targeting()
 
+        # 9c. The opt-in RADC controller: after the resume, so it continues the run's tables.
+        self._configure_radc_controller()
+
         # 10. Sampler (for generating sample images during training)
         self.sampler = self._create_sampler()
         if self.sampler:
@@ -560,6 +563,137 @@ class PipelineOptimizationMixin:
             total=controller.total_count,
             rebuild_count=controller.rebuild_count,
         )
+
+    # ── The opt-in RADC controller ───────────────────────────────────────
+
+    def _configure_radc_controller(self) -> None:
+        """Build the band observer and the RADC controller when ``radc_controller_enabled``.
+
+        Off, nothing is built and nothing is read. On, the run needs validation with 2 or more
+        noise draws and the band-table noise sampler, and refuses to start without them, naming
+        the setting. The
+        base is the table the sampler starts with; the floor is the larger of the controller's
+        exploration floor and the sampler's ``band_table_floor``. A resume continues the saved
+        controller (:meth:`_restore_radc_controller`), and the controller's table is on the
+        sampler before the first step."""
+        self.radc_observer = None
+        self.radc_controller = None
+        if not self.config.get("radc_controller_enabled", False):
+            return
+        from app.engine.components.radc_controller.constraints import Limits
+        from app.engine.components.radc_controller.controller import RadcController
+        from app.engine.components.radc_controller.observer import BandObserver
+
+        if not self.config.get("validation_enabled", False):
+            raise ValueError(
+                "radc_controller_enabled needs validation_enabled: the RADC controller moves the band "
+                "table from the held-out validation passes, and this run measures none"
+            )
+        draws = int(self.config.get("validation_noise_draws", 1))
+        if draws < 2:
+            raise ValueError(
+                "radc_controller_enabled needs validation_noise_draws of 2 or more: the RADC controller "
+                f"moves a band only when the noise draws agree, and this run measures {draws}"
+            )
+        sampler = getattr(self, "noise_sampler", None)
+        if getattr(sampler, "name", None) != "band_table":
+            raise ValueError(
+                "radc_controller_enabled needs noise_sampler band_table: the RADC controller moves the "
+                f"band table, and this run's noise_sampler is {self.config.get('noise_sampler', 'off')!r}"
+            )
+        bands = sampler.band_count
+        base = sampler.table or [1.0 / bands] * bands
+        every = int(self.config.get("validation_every_n_steps", 500))
+        device = getattr(self, "device", None) or torch.device("cpu")
+        self.radc_observer = BandObserver(self, bands, device)
+        self.radc_controller = RadcController(base, every, _run_seed(self.config) or 0,
+                                              Limits(sampler_floor=sampler.floor))
+        self._restore_radc_controller()
+        if sampler.latest_policy != self.radc_controller.policy:
+            # Before the first step, so the first draws are already under it.
+            sampler.set_policy(self.radc_controller.policy)
+            sampler.begin_optimizer_step(sampler.step)
+        self.logger.info("radc_controller_enabled", bands=bands, version=self.radc_controller.policy.version)
+
+    def _radc_job_log(self, message: str, *, warning: bool = False) -> None:
+        if warning:
+            self._emit_warning(message)
+            return
+        log_writer = getattr(self, "_log_writer", None)
+        if log_writer is not None:
+            log_writer.log(message)
+
+    def _restore_radc_controller(self) -> None:
+        """Continue the controller saved in the resumed checkpoint.
+
+        The sampler's own saved state is what the draws use. Both saved: they must agree on the
+        table, else the resume stops naming both versions. Only the controller's: its table goes
+        onto the sampler (through the constraints, as every table does). Only the sampler's, or
+        a section that is missing or of another schema or other settings: a fresh controller
+        starts from the sampler's table, and the job log says so."""
+        resume_dir = self.config.get("resume_from_checkpoint")
+        if not resume_dir:
+            return
+        from app.engine.components.radc_controller.controller import RadcController
+        from app.engine.components.radc_controller.log import append_event
+        from app.engine.components.radc_controller.observer import BandObserver
+
+        sampler = self.noise_sampler
+        sampler_restored = bool(getattr(self, "_noise_sampler_restored", False))
+        fresh = self.radc_controller
+        state_path = os.path.join(resume_dir, "training_state.json")
+        saved, why, warn = None, "has no RADC controller state", False
+        try:
+            with open(state_path, encoding="utf-8") as f:
+                saved = json.load(f).get("radc_controller")
+        except (OSError, ValueError) as e:
+            why, warn = f"cannot be read ({e})", True
+        controller = observer = None
+        if saved:
+            try:
+                controller = RadcController.from_state(saved["controller"])
+                if controller.base != fresh.base or controller.limits != fresh.limits:
+                    controller, why, warn = None, "has RADC controller state from other band table settings", True
+                elif controller.every != fresh.every or controller.seed != fresh.seed:
+                    # Its stale-pass check and its resampling stand on the interval and seed it
+                    # was saved with: continuing under others would judge passes it never saw.
+                    controller, why, warn = None, (
+                        f"has RADC controller state from other validation settings (every "
+                        f"{controller.every} steps, seed {controller.seed}; this run: every {fresh.every} "
+                        f"steps, seed {fresh.seed})"
+                    ), True
+                elif saved.get("observer"):
+                    # Into a scratch observer, so a bad section leaves the run's own sums empty.
+                    live = self.radc_observer
+                    observer = BandObserver(live.family, live.band_count, live.device, live.max_buckets)
+                    observer.restore(saved["observer"])
+            except (KeyError, TypeError, ValueError, IndexError, RuntimeError) as e:
+                controller, why, warn = None, f"has RADC controller state this version cannot read ({e})", True
+        if controller is None:
+            start = ""
+            if sampler_restored:
+                fresh.adopt(sampler.latest_policy)
+                start = f" from the noise sampler's table v{fresh.policy.version}"
+            if warn:
+                self.logger.warning("radc_controller_state_not_restored", path=state_path, reason=why)
+            self._radc_job_log(f"RADC controller: the checkpoint {why} ({state_path}); a fresh controller "
+                               f"starts{start}", warning=warn)
+            return
+        theirs = sampler.latest_policy
+        if sampler_restored and theirs != controller.policy:
+            raise ValueError(
+                f"the checkpoint's RADC controller is at band table v{controller.policy.version} and its "
+                f"noise sampler at band table v{theirs.version}, and the two tables differ; they must agree "
+                "to resume. Resume from another checkpoint, or start without radc_controller_enabled"
+            )
+        self.radc_controller = controller
+        if observer is not None:
+            self.radc_observer = observer
+        step = int(getattr(self, "global_step", 0))
+        reason = append_event(self.checkpoint_manager.output_dir, {"event": "resume", "step": step})
+        if reason:
+            self._radc_job_log(f"RADC controller: the resume at step {step} was not stored: {reason}", warning=True)
+        self.logger.info("radc_controller_restored", step=step, version=controller.policy.version)
 
     def _adaptive_step_extras(self) -> dict[str, int]:
         """Adaptive counters for the per-step log payload (spec §6).
@@ -1060,6 +1194,7 @@ class PipelineOptimizationMixin:
         except (KeyError, TypeError, ValueError, RuntimeError) as e:
             afresh("noise_sampler_state_mismatch_on_resume", "is from other sampler settings", error=str(e))
             return
+        self._noise_sampler_restored = True  # the RADC controller's resume compares against it
         self.logger.info(
             "noise_sampler_state_restored",
             path=state_path,

@@ -203,6 +203,11 @@ class BandTableSampler(NoiseSampler):
         return self._pending
 
     @property
+    def latest_policy(self) -> BandPolicy:
+        """The policy last set: the pending one, else the active one."""
+        return self._active if self._pending is None else self._pending
+
+    @property
     def policy_version(self) -> int | None:
         return self._active.version
 

@@ -49,9 +49,11 @@ def test_the_moss_descriptor_carries_the_family_logit_normal_parameters(moss_def
 
 
 def test_every_schema_mode_parameter_is_in_the_shared_set():
+    from app.engine.core.archetypes import NOT_FLOW_TIMESTEP
     from app.engine.models.base import BaseTrainingConfig
 
-    fields = set(BaseTrainingConfig.model_fields)
+    # A field named like a mode parameter that is none (radc_controller_enabled) is not one.
+    fields = set(BaseTrainingConfig.model_fields) - NOT_FLOW_TIMESTEP
     prefixes = ("logit_normal_", "flux_shift_", "radc_", "model_shift_")
     schema_params = {
         name for name in fields

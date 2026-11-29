@@ -16,7 +16,7 @@ from peft import LoraConfig, get_peft_model
 from safetensors import safe_open
 from torch import nn
 
-from app.engine.core.archetypes import FLOW_TIMESTEP_FIELDS, _FIELD_RULES, resolve_capabilities
+from app.engine.core.archetypes import FLOW_TIMESTEP_FIELDS, NOT_FLOW_TIMESTEP, _FIELD_RULES, resolve_capabilities
 from app.engine.core.config_allowlist import apply_capability_allowlist
 from app.engine.models.base import BaseTrainingConfig
 from app.engine.models.registry import registry
@@ -48,7 +48,8 @@ def test_flow_timestep_fields_are_every_timestep_field_of_the_schema():
         name for name in BaseTrainingConfig.model_fields
         if name in {"timestep_sampling", "timestep_uniform_prob", "mode_scale", "fixed_sigmas"}
         or name.startswith(("radc_", "flux_shift_", "model_shift_", "logit_normal_"))
-    }
+    } - NOT_FLOW_TIMESTEP  # radc_controller_enabled moves the noise sampler's band table, on every family
+    assert "radc_controller_enabled" in NOT_FLOW_TIMESTEP
     assert set(FLOW_TIMESTEP_FIELDS) == expected
     # the ones the spec names by hand are all there (a derivation that found none would be vacuous)
     for name in ("timestep_sampling", "timestep_uniform_prob", "mode_scale", "logit_normal_mu",

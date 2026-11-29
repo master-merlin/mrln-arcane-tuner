@@ -1,0 +1,92 @@
+"""The one reader and writer of ``radc_controller.jsonl``: one JSON line per decision.
+
+A line that cannot be written is never a reason to stop a training, and never silent: the
+writer returns the reason for the caller to show.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+from typing import Any
+
+from app.engine.components.radc_controller.controller import Decision
+from app.engine.strategies.band_policy import BandPolicy
+
+LOG_NAME = "radc_controller.jsonl"
+LOG_SCHEMA = 1
+PREFIX = "RADC controller"
+ADVICE_LINE = f"{PREFIX}: advice: validation is getting worse while training improves; consider stopping"
+
+
+def _finite_or_null(value: Any) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {k: _finite_or_null(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite_or_null(v) for v in value]
+    return value
+
+
+def append_decision(output_dir: str, decision: Decision, policy: BandPolicy) -> str | None:
+    """Appends one line; ``None`` when it is stored, else ``"<path>: <ErrorName>: <text>"``."""
+    return _append(output_dir, {**decision.to_dict(), "probabilities": list(policy.probabilities)})
+
+
+def append_event(output_dir: str, event: dict[str, Any]) -> str | None:
+    """Appends one event line (``{"event": "resume", "step": n}``), as :func:`append_decision` does."""
+    return _append(output_dir, dict(event))
+
+
+def _append(output_dir: str, fields: dict[str, Any]) -> str | None:
+    path = os.path.join(output_dir, LOG_NAME)
+    line = {"schema": LOG_SCHEMA, **fields}
+    try:
+        text = json.dumps(_finite_or_null(line), allow_nan=False)
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(text + "\n")
+            handle.flush()
+    except (OSError, TypeError, ValueError) as exc:
+        return f"{path}: {type(exc).__name__}: {exc}"
+    return None
+
+
+def read_decisions(output_dir: str) -> tuple[list[dict], int]:
+    """The lines of this schema, and how many lines were skipped (cut short, or of another schema)."""
+    path = os.path.join(output_dir, LOG_NAME)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            texts = handle.read().splitlines()
+    except FileNotFoundError:
+        return [], 0
+    lines, skipped = [], 0
+    for text in texts:
+        if not text.strip():
+            continue
+        try:
+            line = json.loads(text)
+        except json.JSONDecodeError:
+            skipped += 1
+            continue
+        if isinstance(line, dict) and line.get("schema") == LOG_SCHEMA:
+            lines.append(line)
+        else:
+            skipped += 1
+    return lines, skipped
+
+
+def line_for_job_log(decision: Decision) -> str:
+    """The decision as the job log shows it, one line; advice is shown apart, as :data:`ADVICE_LINE`."""
+    reason = f" ({decision.reasons[0]})" if decision.reasons else ""
+    if decision.action == "apply":
+        return f"{PREFIX}: applied table v{decision.version}"
+    if decision.action == "accept":
+        return f"{PREFIX}: accepted table v{decision.version}"
+    if decision.action == "revert":
+        # The accepted table it returns to, which runs on under the next version.
+        parent = (decision.evidence or {}).get("parent")
+        if parent is None:
+            return f"{PREFIX}: reverted to table v{decision.version}{reason}"
+        return f"{PREFIX}: reverted to table v{parent} (as v{decision.version}){reason}"
+    return f"{PREFIX}: {decision.action}{reason}"

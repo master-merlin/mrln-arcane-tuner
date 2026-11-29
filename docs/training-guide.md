@@ -396,6 +396,33 @@ spread over the validation bands; `compare_samplers.py` takes the
 `timestep_sampling` arm). No default changed: both samplers are new options
 to measure, not a recommendation.
 
+**The RADC controller.** `radc_controller_enabled` (in Advanced Engine, off by
+default for every model) lets the held-out validation passes move the
+`band_table` while the run trains. It needs validation on, `noise_sampler:
+band_table` and 2 or more `validation_noise_draws`; turned on without
+validation or without the band table, the run refuses to start and names the
+missing setting. After each validation pass the controller reads the last
+three passes: a band whose held-out loss falls steadily, by more than the noise
+draws disagree, gets a little more of the draws. With fewer passes, too few
+images, one draw, an unsteady trend or a gap in the passes it holds and says
+why. Every change is bounded: each band keeps at least its floor (the larger of
+8% shared over the bands and `band_table_floor`), one change moves at most 10%
+of the table, and no band rises more than twice its neighbour against the
+starting table. A changed table is a trial: it is kept once validation is
+known to be better than before it (at the earliest after 2 passes), reverted at
+once when validation is known to be worse, and reverted after 4 passes that
+prove neither. A new table takes effect between optimizer steps, never inside
+one: the pass after step `s` decides before step `s + 1` begins, so step
+`s + 1` is the first to draw a trial's table, or the table a revert brings
+back. When the training loss
+falls while validation gets worse two passes in a row, the job log advises
+stopping; nothing stops the run. Each decision is a line in
+`radc_controller.jsonl` in the job's output folder, with its reasons and
+evidence, and one `RADC controller:` line in the job log. A checkpoint keeps
+the controller, so a resumed run continues its version count and its accepted
+tables; a resume whose saved controller and saved sampler disagree on the
+table stops and names both versions.
+
 ### Held-out validation
 
 To compare training settings, turn on `validation_enabled` under **Advanced
@@ -792,6 +819,7 @@ this list.
 - **Min Snr Gamma** (`min_snr_gamma`) — Reduces the contribution of 'easy' (low-noise) timesteps to the loss. SDXL only; hidden for every other family. Placeholder: {min_snr_gamma} *(schema: Min-SNR Gamma weighting (SDXL only; hidden for every other family))*. Default `5.0` (range 0.0 to 20.0, step 0.5).
 - **Noise Offset** (`noise_offset`) — Adds a global brightness shift to training noise for better dynamic range. Not offered for HiDream-O1; refused by MiniMax-H3. Placeholder: {noise_offset} *(schema: Noise offset for dynamic range (not offered for HiDream-O1; refused by MiniMax-H3))*. Default `0.0` (range 0.0 to 0.2, step 0.005).
 - **Offload To Cpu** (`offload_to_cpu`) — Move inactive model components to CPU RAM to free GPU VRAM. Placeholder: {offload_to_cpu} *(schema: Offload model blocks to CPU to save VRAM)*. Default `False`.
+- **Radc Controller Enabled** (`radc_controller_enabled`) — Opt-in: let the held-out validation passes move the band table. Off by default for every model. Placeholder: {radc_controller_enabled} *(schema: Opt-in: after each validation pass, move the band table toward the noise bands whose held-out loss still falls, within bounds, and revert a change that makes validation worse; needs validation, the band_table noise sampler and 2 or more noise draws; off by default for every model)*. Default `False`.
 - **Unload Text Encoder** (`unload_text_encoder`) — Remove the text encoder from GPU after embeddings are cached. Placeholder: {unload_text_encoder} *(schema: Delete text encoders after caching (max VRAM savings, disables live prompt encoding for sampling))*. Default `False`.
 - **Validation Dataset** (`validation_dataset`) — A dataset to validate on instead of holding out images. Placeholder: {validation_dataset} *(schema: A dataset to validate on instead of holding out images; training then keeps every image)*. Default `""` (empty).
 - **Validation Enabled** (`validation_enabled`) — Measures a loss on images training never sees, to compare settings. Off by default. Placeholder: {validation_enabled} *(schema: Measure a held-out loss during the run, for comparing training settings (images are held out of training))*. Default `False`.

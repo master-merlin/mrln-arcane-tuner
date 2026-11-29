@@ -439,6 +439,18 @@ class PipelineTrainMixin:
         if sampler is not None:
             sampler.begin_optimizer_step(step + 1)
 
+    def _begin_next_step(self, step: int) -> None:
+        """After optimizer step ``step``: latch the noise policy, then let the driver's hook route
+        the next step (a dual-expert router reads the policy, so the latch comes first).
+
+        The driver hook is a no-op by default; multi-model families (WAN 2.2 dual-expert MoE)
+        advance their router here and set the active expert for the NEXT step (swapping it onto
+        the GPU). Wrapped in getattr so this stays safe for any driver/trainer shape."""
+        self._latch_noise_policy(step)
+        driver = getattr(self, "driver", None)
+        if driver is not None and hasattr(driver, "on_optimizer_step"):
+            driver.on_optimizer_step(step)
+
     def _contrastive_guidance_target(
         self,
         noisy_input: torch.Tensor,
@@ -659,10 +671,46 @@ class PipelineTrainMixin:
         self._emit_status("Validating")
         self.logger_component.pause_step_timer()
         try:
-            validation_pass.run_validation_pass(self, split, step)
+            record = validation_pass.run_validation_pass(self, split, step)
         finally:
             self.logger_component.resume_step_timer()
             self._emit_status("Training")
+        if getattr(self, "radc_controller", None) is not None:
+            self._radc_after_validation(record)
+
+    # ── The opt-in RADC controller ────────────────────────────────────
+
+    _radc_clock = staticmethod(time.perf_counter)  # the one clock of the observer's wall seconds
+
+    def _radc_after_validation(self, record: dict) -> None:
+        """Hands the pass and the training sums since the last one to the controller, then sets its
+        table on the sampler, stores the decision and logs it. The table is pending until the
+        sampler latches it between optimizer steps; with the controller on, the loop latches after
+        the pass of step ``s``, so step ``s + 1`` draws under this decision's table: a trial's
+        first step and a revert's first step are the next one. A decision that cannot be stored
+        is a warning; the run goes on under the new table."""
+        from app.engine.components.radc_controller.log import ADVICE_LINE, append_decision, line_for_job_log
+
+        controller, sampler = self.radc_controller, self.noise_sampler
+        decision = controller.on_validation(record, self.radc_observer.flush(), int(record["step"]))
+        policy = controller.policy
+        if sampler.latest_policy != policy:
+            sampler.set_policy(policy)
+        reason = append_decision(self.checkpoint_manager.output_dir, decision, policy)
+        self._radc_job_log(line_for_job_log(decision))
+        self.logger.info("radc_controller_decision", step=decision.step, action=decision.action,
+                         version=decision.version, reasons=list(decision.reasons))
+        if decision.advice:
+            self._emit_warning(ADVICE_LINE)
+        if reason:
+            self._emit_warning(f"RADC controller: the decision at step {decision.step} was not stored: {reason}")
+
+    def _radc_checkpoint_state(self) -> dict | None:
+        """What a checkpoint keeps of the controller, or None when it is off."""
+        controller = getattr(self, "radc_controller", None)
+        if controller is None:
+            return None
+        return {"controller": controller.get_state(), "observer": self.radc_observer.snapshot()}
 
     def _iter_training_batches(self, batch_size: int):
         """Infinite bucket-aware batch iterator for the training loop.
@@ -876,6 +924,9 @@ class PipelineTrainMixin:
         # Arm the optional profiler window (no-op unless profile_steps > 0).
         self._maybe_init_profiling()
 
+        # The opt-in RADC controller's observer (None when it is off).
+        radc_observer = getattr(self, "radc_observer", None)
+
         for step in range(start_step, max_steps):
             self.global_step = step
 
@@ -909,6 +960,7 @@ class PipelineTrainMixin:
                     # had frozen and starts the narrowing over.
                     adaptive_state=_ctl.get_state() if _ctl is not None else None,
                     optimizer_param_names=getattr(self, "_optimizer_param_names", None),
+                    radc_controller_state=self._radc_checkpoint_state(),
                 )
                 self.logger.info("soft_stop_checkpoint_saved", step=completed)
                 self._soft_stop_exit = True
@@ -921,6 +973,7 @@ class PipelineTrainMixin:
             did_backward = 0  # count of micro-steps that actually ran backward()
 
             for accum_idx in range(grad_accum):
+                radc_started = self._radc_clock() if radc_observer is not None else 0.0
                 batch_items = next(data_iter)
                 # Video families pay a heavy per-clip PyAV decode that a warm
                 # latent cache turns into pure waste (the pixels are discarded
@@ -1073,6 +1126,11 @@ class PipelineTrainMixin:
                         else:
                             loss.backward()
                     did_backward += 1
+                    if radc_observer is not None:
+                        # Only a micro-batch that ran backward is counted.
+                        radc_observer.observe(timesteps, prepared_latents, pred, target, loss,
+                                              radc_observer.bucket_of(batch_items), self._radc_clock() - radc_started,
+                                              loss_scale=grad_accum)
 
             # 4a. Every micro-step in this accumulation window was NaN/Inf and
             #     skipped: there are no gradients to step on. Stepping anyway
@@ -1157,19 +1215,14 @@ class PipelineTrainMixin:
             if self.ema_handler:
                 self.ema_handler.step()
 
-            # 6a-0. A noise policy set during this step becomes the next step's, before the
-            # driver's hook routes the next step (a dual-expert router reads the policy). The
-            # step log names the policy this step drew under, read before the latch.
+            # 6a. The step log names the policy this step drew under, read before the latch.
+            # The latch and the driver's hook (``_begin_next_step``) wait for this step's
+            # validation pass when the RADC controller is on, so the table its decision sets is
+            # the next step's; otherwise they run here, as they always have.
             noise_step_log = self.noise_sampler_step_log()
-            self._latch_noise_policy(step)
-
-            # 6a. Driver per-step hook (default no-op). Multi-model families
-            # (WAN 2.2 dual-expert MoE) advance their router here → set the
-            # active expert for the NEXT step (and swap it onto the GPU). Wrapped
-            # in getattr so this stays safe for any driver/trainer shape.
-            driver = getattr(self, "driver", None)
-            if driver is not None and hasattr(driver, "on_optimizer_step"):
-                driver.on_optimizer_step(step)
+            radc_on = getattr(self, "radc_controller", None) is not None
+            if not radc_on:
+                self._begin_next_step(step)
 
             # 6a-2. Adaptive layer targeting. Between analysis events this is a
             # single integer compare inside the controller; the hook is skipped
@@ -1325,6 +1378,8 @@ class PipelineTrainMixin:
             # 7a. Held-out validation (no-op unless enabled): after the step's
             # tensors are gone, and before a save of this step.
             self._maybe_validate(step, max_steps)
+            if radc_on:
+                self._begin_next_step(step)
 
             # 7b. Adaptive rebuild exit (spec §5). The active set has shrunk
             # enough to be worth restarting over: save a full resumable
@@ -1486,6 +1541,7 @@ class PipelineTrainMixin:
                 else None
             ),
             optimizer_param_names=getattr(self, "_optimizer_param_names", None),
+            radc_controller_state=self._radc_checkpoint_state(),
         )
         self._emit_status("Training")
 
@@ -1544,6 +1600,7 @@ class PipelineTrainMixin:
             cache_manifest=self._build_cache_manifest(),
             adaptive_state=controller.get_state() if controller is not None else None,
             optimizer_param_names=getattr(self, "_optimizer_param_names", None),
+            radc_controller_state=self._radc_checkpoint_state(),
         )
 
     # ── File-based IPC helpers ────────────────────────────────────────

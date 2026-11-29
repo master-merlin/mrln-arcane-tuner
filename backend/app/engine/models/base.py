@@ -1216,6 +1216,15 @@ class BaseTrainingConfig(BaseModel):
         description="Noise draws per image, to measure the measurement's own noise; a pass runs images × bands × draws forward passes",
         json_schema_extra={"group": "ENGINE", "depends_on": "validation_enabled", "min": 1, "max": 16},
     )
+    radc_controller_enabled: bool = Field(
+        False,
+        description=(
+            "Opt-in: after each validation pass, move the band table toward the noise bands whose held-out "
+            "loss still falls, within bounds, and revert a change that makes validation worse; needs "
+            "validation, the band_table noise sampler and 2 or more noise draws; off by default for every model"
+        ),
+        json_schema_extra={"group": "ENGINE", "depends_on": "noise_sampler:band_table"},
+    )
     low_vram: bool = Field(
         True,
         description="Offload VAE to CPU after caching (disable to keep VAE on GPU for sampling speed)",

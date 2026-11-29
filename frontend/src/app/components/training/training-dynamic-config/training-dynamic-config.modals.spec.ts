@@ -191,9 +191,10 @@ describe('TrainingDynamicConfig — modal-registry triggers (P4a)', () => {
     comp._lastKnownDefinitionId = 'old-def';
     // The stubbed TrainingTemplateSelectorComponent still runs its REAL
     // ngOnInit (only its template is overridden), which auto-applies on load
-    // and latches `_isTemplateApplying` true for 1500ms (onTemplateApplied's
-    // setTimeout release) — clear it so it doesn't mask the guard below.
-    comp._isTemplateApplying = false;
+    // and holds the apply guard (`_isTemplateApplying`) for 1500ms (onTemplateApplied's
+    // timed release) — release it now, through a claim of its own, so it doesn't mask
+    // the guard below.
+    comp._applyGuard.claim().release();
 
     // Trigger via the PRODUCTION path: a real `setValue` on the `definition_id`
     // control fires its `valueChanges` subscription, which itself calls

@@ -12,6 +12,7 @@ import { ModelService } from '../../../services/model.service';
 import { RegistryStore } from '../../../state/registry.store';
 import { ModelCapabilitiesService } from '../../../services/model-capabilities.service';
 import type { SchemaNode } from '../schema-node';
+import { OwnedLatch } from '../../../shared/owned-latch';
 
 /**
  * Default-template completeness: applying the (virtual) Default template runs
@@ -52,7 +53,7 @@ const SCHEMA: SchemaNode = {
         // Declared `array` in the schema but built as a flat FormControl<string[]>
         // (see buildForm's layer_checklist branch) — resetFormToDefaults used to
         // call .clear() on it and THROW, killing the whole reset AND leaking the
-        // selector's suppressAutoSave=true forever (auto-create never fired again).
+        // selector's auto-save latch held forever (auto-create never fired again).
         targeted_layers: {
             type: 'array',
             ui_type: 'layer_checklist',
@@ -201,16 +202,38 @@ describe('TrainingDynamicConfig — Default template reset keeps the form comple
         vi.useFakeTimers();
         try {
             const c = build();
-            const selector = { suppressAutoSave: { set: vi.fn() } };
+            const selector = { autoSaveLatch: new OwnedLatch() };
             (c as unknown as { templateSelector: unknown }).templateSelector = selector;
             vi.spyOn(c, 'resetFormToDefaults').mockImplementation(() => { throw new Error('boom'); });
 
             expect(() => c.onTemplateApplied({ config: {}, isDefault: true })).toThrow('boom');
+            expect(selector.autoSaveLatch.held()).toBe(true);
             vi.advanceTimersByTime(1500);
 
-            // suppressAutoSave must NOT stay latched on — that silently disables
+            // The auto-save latch must NOT stay held — that silently disables
             // every future auto-save (the "no template ever created" bug).
-            expect(selector.suppressAutoSave.set).toHaveBeenCalledWith(false);
+            expect(selector.autoSaveLatch.held()).toBe(false);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('a reset that throws does not release a later template guard early', () => {
+        vi.useFakeTimers();
+        try {
+            const c = build();
+            const selector = { autoSaveLatch: new OwnedLatch() };
+            (c as unknown as { templateSelector: unknown }).templateSelector = selector;
+            const reset = vi.spyOn(c, 'resetFormToDefaults').mockImplementation(() => { throw new Error('boom'); });
+
+            expect(() => c.onTemplateApplied({ config: {}, isDefault: true })).toThrow('boom');
+            reset.mockRestore();
+            vi.advanceTimersByTime(1000);
+            c.onTemplateApplied({ config: {}, isDefault: false });
+            vi.advanceTimersByTime(600); // 1600 ms: the first apply's timer is due, the second's is not
+            expect(selector.autoSaveLatch.held()).toBe(true);
+            vi.advanceTimersByTime(1000); // 2600 ms
+            expect(selector.autoSaveLatch.held()).toBe(false);
         } finally {
             vi.useRealTimers();
         }
@@ -308,13 +331,23 @@ describe('TrainingDynamicConfig: the MiniMax-H3-Image timestep default', () => {
 
     it('seeding the list does not re-arm template auto-save or mark the form dirty', () => {
         const c = build(TIMESTEP_SCHEMA);
-        const selector = { suppressAutoSave: Object.assign(vi.fn(() => false), { set: vi.fn() }) };
+        const selector = { autoSaveLatch: new OwnedLatch() };
         (c as unknown as { templateSelector: unknown }).templateSelector = selector;
+        const claim = vi.spyOn(selector.autoSaveLatch, 'claim');
         c.applyDefinitionDefaults(H3_IMAGE_DEFAULTS);
         expect(c.getFormArray('fixed_sigmas').value).toEqual(H3_IMAGE_SIGMAS);
         expect(c.form.dirty).toBe(false);
-        expect(selector.suppressAutoSave.set).toHaveBeenNthCalledWith(1, true);
-        expect(selector.suppressAutoSave.set).toHaveBeenLastCalledWith(false);
+        expect(claim).toHaveBeenCalledTimes(1); // held for the batch
+        expect(selector.autoSaveLatch.held()).toBe(false); // and released after it
+    });
+
+    it('seeding during an apply leaves that apply holding the auto-save latch', () => {
+        const c = build(TIMESTEP_SCHEMA);
+        const selector = { autoSaveLatch: new OwnedLatch() };
+        (c as unknown as { templateSelector: unknown }).templateSelector = selector;
+        selector.autoSaveLatch.claim(); // an apply is settling
+        c.applyDefinitionDefaults(H3_IMAGE_DEFAULTS);
+        expect(selector.autoSaveLatch.held()).toBe(true);
     });
 
     it('a mode the user picks is submitted instead, without the list', () => {

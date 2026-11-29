@@ -5,6 +5,7 @@ import { DatasetService } from '../../../services/dataset';
 import { DatasetStore } from '../../../state/dataset.store';
 import { nextTriggerWord } from '../../../shared/trigger-word';
 import { isTruthyFlag } from '../../../shared/truthy-flag';
+import { OwnedLatch } from '../../../shared/owned-latch';
 import { ToastService } from '../../../services/toast';
 import { SystemService, VRAMReport } from '../../../services/system.service';
 import type { TrainingEstimate, TrainingConfig } from '../../../services/job';
@@ -714,8 +715,6 @@ export class TrainingDynamicConfigComponent {
   // Track the current definition_id reactively
   currentDefinitionId = signal<string>('');
 
-  // Model change → target layers modal
-  private _isTemplateApplying = false;
   // Set once a Jobs-screen handoff (Reload / Save template) has been applied,
   // so the selector's one-time `auto` template apply yields to it.
   private _externalConfigApplied = false;
@@ -800,9 +799,9 @@ export class TrainingDynamicConfigComponent {
           this.templateSelector.triggerAutoSave(value, defId);
         }
       },
-      // Mirror the selector's authoritative suppressAutoSave latch so a save
-      // scheduled while suppression is latched is dropped at dispatch time.
-      suppressed: () => this.templateSelector?.suppressAutoSave() ?? false,
+      // Read the selector's auto-save latch (read-only here) so a save scheduled
+      // while an apply holds it is dropped at dispatch time.
+      suppressed: () => this.templateSelector?.autoSaveLatch.held() ?? false,
     });
 
     effect(() => {
@@ -858,6 +857,8 @@ export class TrainingDynamicConfigComponent {
           this.form.valueChanges.pipe(
             takeUntilDestroyed(this.destroyRef),
           ).subscribe((newVal) => {
+            // A reset is not an edit: its own writes never persist.
+            if (this._resetting) return;
             const defId = this.form.get('definition_id')?.value;
             if (defId) {
               this.templateAutosave.schedule(newVal, defId);
@@ -881,34 +882,58 @@ export class TrainingDynamicConfigComponent {
     const request = ++this._capabilitiesRequest;
     if (!definitionId) {
       this.capabilities.set(null);
+      this._capabilitiesAnswered = request;
+      this._capabilitiesAnsweredFor = '';
       return;
     }
-    // Snapshot the template-apply guard at INVOCATION time. The capabilities
-    // fetch may resolve asynchronously (HTTP) and outlive the 1500ms window in
-    // which `_isTemplateApplying` is true. Capturing here ensures a definition
-    // change driven by an applied template never clobbers the template's values
-    // even if the HTTP response lands after the guard has been released.
-    const applyingTemplate = this._isTemplateApplying;
+    // Snapshot the seeding block at INVOCATION time. The capabilities fetch may
+    // resolve asynchronously (HTTP) and outlive the 1500ms window in which a
+    // template with values blocks seeding. Capturing here ensures a definition
+    // change driven by such a template never clobbers the template's values even
+    // if the HTTP response lands after the block has been released, unless a
+    // reset (the Default template, a rebuild) handed the form back since.
+    // The block this request was made under, named by the reset count (-1: none).
+    const blockedUnder = this._seedingBlocked ? this._resets : -1;
     this.modelCapabilitiesService.getCapabilities(definitionId).subscribe({
       next: (caps) => {
         if (request !== this._capabilitiesRequest) return; // superseded by a later selection
         this.capabilities.set(caps);
+        this._capabilitiesAnswered = request;
+        this._capabilitiesAnsweredFor = definitionId;
         // Fill pristine controls from the definition's per-definition defaults.
-        // Skipped entirely when this load was triggered as part of applying a
-        // template (the template's values must win).
-        if (!applyingTemplate && caps?.defaults) {
+        // Skipped when this load was triggered as part of applying a template
+        // (the template's values must win), unless the form was reset since.
+        const blocked = blockedUnder === this._resets;
+        if (!blocked && caps?.defaults) {
           this.applyDefinitionDefaults(caps.defaults);
         }
         this.syncDistillationControls();
       },
       error: () => {
-        if (request === this._capabilitiesRequest) this.capabilities.set(null);
+        if (request !== this._capabilitiesRequest) return;
+        this.capabilities.set(null);
+        this._capabilitiesAnswered = request;
+        this._capabilitiesAnsweredFor = definitionId;
       },
     });
   }
 
   /** Counts `_loadFieldCapabilities` calls; a response whose number is not the latest is dropped. */
   private _capabilitiesRequest = 0;
+
+  /** The request number whose answer `capabilities` holds; behind `_capabilitiesRequest` while one is in flight. */
+  private _capabilitiesAnswered = 0;
+
+  /** The definition the answer in `capabilities` is for. The request counters move only once the
+   *  capabilities effect runs, so a selection made in the same tick shows here first. */
+  private _capabilitiesAnsweredFor = '';
+
+  /** True only while a template or job that carries values is applying: its values win over seeding.
+   *  The Default template carries none and never sets it. Cleared by `_handBackToSeeding()`. */
+  private _seedingBlocked = false;
+
+  /** Counts `_handBackToSeeding()` calls: an answer requested under a block seeds after a reset. */
+  private _resets = 0;
 
   /**
    * Resolve the schema (JSON-Schema) default for a top-level form key, or
@@ -928,8 +953,8 @@ export class TrainingDynamicConfigComponent {
    * definition defaults > schema defaults.
    *
    * A control is patched ONLY when ALL of:
-   *  (a) we are NOT currently applying a template (template values win — early
-   *      return guards the entire operation);
+   *  (a) no template or job that carries values is applying (`_seedingBlocked`:
+   *      its values win — early return guards the entire operation);
    *  (b) the key maps to a real, non-group form control (backend key); a list
    *      control is seeded only when it is a list of primitives
    *      (`_seedPrimitiveArray`), never an object list such as `datasets`;
@@ -946,19 +971,20 @@ export class TrainingDynamicConfigComponent {
    * previous definition seeded is never left behind as if someone chose it.
    *
    * Patches use `{ emitEvent: false }` and never mark controls dirty (defaults
-   * are not user edits). The whole batch is wrapped in the child's
-   * `suppressAutoSave` guard so it cannot spawn a phantom auto-saved template,
+   * are not user edits). The whole batch runs under the child's auto-save
+   * latch (`autoSaveLatch`) so it cannot spawn a phantom auto-saved template,
    * and the VRAM estimate is refreshed once afterward via the debounced subject.
    */
   applyDefinitionDefaults(defaults: Record<string, unknown>): void {
-    // (a) Template application owns the form right now — its values win.
-    if (this._isTemplateApplying) return;
+    // (a) A template or job with values owns the form right now — its values win.
+    if (this._seedingBlocked) return;
     if (!defaults) return;
 
-    // Suppress auto-save so filling defaults doesn't create/overwrite a template.
-    const selector = this.templateSelector;
-    const hadSuppress = selector ? selector.suppressAutoSave() : false;
-    if (selector) selector.suppressAutoSave.set(true);
+    // Suppress auto-save so filling defaults doesn't create/overwrite a template. When an apply
+    // already holds the latch it stays that apply's to release; claiming it here would supersede
+    // that apply's token and open the latch under it at the end of this batch.
+    const latch = this.templateSelector?.autoSaveLatch;
+    const autoSaveToken = latch && !latch.held() ? latch.claim() : null;
 
     let patchedAny = false;
     try {
@@ -1014,7 +1040,7 @@ export class TrainingDynamicConfigComponent {
       }
       if (this._seedSamplePromptRows(defaults)) patchedAny = true;
     } finally {
-      if (selector) selector.suppressAutoSave.set(hadSuppress);
+      autoSaveToken?.release();
     }
 
     // Refresh the VRAM estimate / preview once, without re-enabling auto-save
@@ -1035,7 +1061,7 @@ export class TrainingDynamicConfigComponent {
 
   /** Top-level keys a template or job restore wrote (`patchFormRecursive` on the form). Seeding
    *  never touches them, first seeding included and even when the restored value equals the schema
-   *  default, until the Default template's reset or a form rebuild hands them back (`_clearSeedRecords`). */
+   *  default, until the Default template's reset or a form rebuild hands them back (`_handBackToSeeding`). */
   private _restoredKeys = new Set<string>();
 
   private static _sameValue(a: unknown, b: unknown): boolean {
@@ -1052,11 +1078,22 @@ export class TrainingDynamicConfigComponent {
     return owned;
   }
 
-  /** The Default template's reset, and a form rebuild (`buildForm`): every control is the seeding's again. */
-  private _clearSeedRecords(): void {
+  /**
+   * The one place provenance is handed back: every control is the seeding's again, with no seeded
+   * or restored record and nothing marked edited (arrays and the form itself included). Called
+   * only at the end of `resetFormToDefaults()` and by `buildForm()`, so a caller cannot reset the
+   * values and keep the marker. `markAsPristine` emits no `valueChanges`.
+   */
+  private _handBackToSeeding(): void {
     this._seededDefaults.clear();
     this._restoredKeys.clear();
+    this._seedingBlocked = false;
+    this._resets++;
+    this.form.markAsPristine();
   }
+
+  /** True while `resetFormToDefaults()` writes: the auto-save pipeline schedules nothing from it. */
+  private _resetting = false;
 
   /**
    * Seed a list-of-primitives control (e.g. `fixed_sigmas`) from a definition default, by the
@@ -1335,19 +1372,25 @@ export class TrainingDynamicConfigComponent {
     // reflects the active template. A Jobs-screen handoff (Reload / Save
     // template) takes precedence — if one already landed, ignore the auto apply
     // so it can't clobber the handed-off config (either ordering is safe: a
-    // handoff after this still wins, as it isn't gated).
-    if (event.auto && this._externalConfigApplied) return;
-    this._isTemplateApplying = true;
+    // handoff after this still wins, as it isn't gated). The selector latched its
+    // auto-save suppression before emitting, so the yielding apply still releases it.
+    if (event.auto && this._externalConfigApplied) {
+      // Takes over what is held (the guard only if a handoff still holds it) and
+      // releases it on this apply's timer.
+      this._claimApplyGuard(this._isTemplateApplying).releaseLater();
+      return;
+    }
+    const claim = this._claimApplyGuard();
     try {
       if (event.isDefault) {
-        // Default hands every control back to the seeding: no restored or seeded record survives.
-        this._clearSeedRecords();
+        // The reset itself hands every control back to the seeding (`_handBackToSeeding`).
         this.resetFormToDefaults();
         this._reapplyModelDefaults();
         // The reset drops the knob dict back to `{}`; the card re-materializes
         // it so the control never holds a partial config.
         this.adaptiveCard?.refreshFromControl();
       } else {
+        this._seedingBlocked = true;
         if (event.definitionId) {
           const model = this.availableModels().find(m => m.id === event.definitionId);
           if (model) {
@@ -1366,15 +1409,52 @@ export class TrainingDynamicConfigComponent {
       }
     } finally {
       // ALWAYS release the child's auto-save suppression, even if the
-      // reset/patch above throws — a latched suppressAutoSave silently
+      // reset/patch above throws — a latched suppression silently
       // disables every future auto-save (no template would ever be created).
-      setTimeout(() => {
-        this._isTemplateApplying = false;
-        if (this.templateSelector) {
-          this.templateSelector.suppressAutoSave.set(false);
-        }
-      }, 1500);
+      claim.releaseLater();
     }
+  }
+
+  /**
+   * Opens the guard for a Jobs-screen handoff that carries values (reload, save template):
+   * the template guard, the seeding block and the selector's auto-save suppression, released
+   * together through the returned claim.
+   */
+  private _beginExternalApply(): { releaseLater(): void } {
+    this._externalConfigApplied = true;
+    const claim = this._claimApplyGuard();
+    this._seedingBlocked = true;
+    return claim;
+  }
+
+  /** Held while a template or job applies (the template guard); `_isTemplateApplying` reads it. */
+  private readonly _applyGuard = new OwnedLatch();
+
+  /** True while a template or job apply holds the guard (only a claim's token opens it): the
+   *  model-change effects (target layers modal, family switch) stand aside. Seeding is gated
+   *  separately by `_seedingBlocked`. */
+  private get _isTemplateApplying(): boolean {
+    return this._applyGuard.held();
+  }
+
+  /**
+   * Claims the template guard (unless `guard` is false) and the selector's auto-save latch for
+   * one apply. `releaseLater()` is the one release: 1.5 s later (once its debounced
+   * valueChanges settle) it opens both, and ends the seeding block, but only if no later apply
+   * claimed them since; a later claim supersedes this one's tokens, so an earlier apply's timer
+   * (or throw path) can never open them under a later apply.
+   */
+  private _claimApplyGuard(guard = true): { releaseLater(): void } {
+    const guardToken = guard ? this._applyGuard.claim() : null;
+    const autoSaveToken = this.templateSelector?.autoSaveLatch.claim();
+    return {
+      releaseLater: () => {
+        setTimeout(() => {
+          if (guardToken?.release()) this._seedingBlocked = false;
+          autoSaveToken?.release();
+        }, 1500);
+      },
+    };
   }
 
   /**
@@ -1382,24 +1462,36 @@ export class TrainingDynamicConfigComponent {
    * model's own defaults (`capabilities().defaults`) go back in, and the distillation
    * controls are made valid again. The selector applies Default by itself on load, often
    * just after those defaults landed; without this the reset wiped them on first load.
-   * The template guard is lifted for this one call only: Default carries no values of its
-   * own that the model's defaults could clobber.
+   * Only an answer for the request still current, and for the definition now selected, is
+   * used: while the selected model's answer is in flight (or not yet asked for, when the
+   * selection changed in this same tick), `capabilities()` still holds the previous model's,
+   * and the selected model's `next` handler seeds (and syncs the distillation controls) when
+   * it lands.
    */
   private _reapplyModelDefaults(): void {
+    if (this._capabilitiesAnswered !== this._capabilitiesRequest) return;
+    if (this._capabilitiesAnsweredFor !== (this.form.get('definition_id')?.value || '')) return;
     const defaults = this.capabilities()?.defaults;
-    if (defaults) {
-      const applying = this._isTemplateApplying;
-      this._isTemplateApplying = false;
-      try {
-        this.applyDefinitionDefaults(defaults);
-      } finally {
-        this._isTemplateApplying = applying;
-      }
-    }
+    if (defaults) this.applyDefinitionDefaults(defaults);
     this.syncDistillationControls();
   }
 
+  /**
+   * Every control back to its schema default, and handed back to the seeding: nothing is left
+   * edited, restored or seed-owned when it returns (`_handBackToSeeding`). Its own writes never
+   * schedule an auto-save.
+   */
   resetFormToDefaults() {
+    this._resetting = true;
+    try {
+      this._resetValuesToSchemaDefaults();
+      this._handBackToSeeding();
+    } finally {
+      this._resetting = false;
+    }
+  }
+
+  private _resetValuesToSchemaDefaults(): void {
     const schema = this.schema();
     const props = schema?.properties || {};
 
@@ -1418,7 +1510,7 @@ export class TrainingDynamicConfigComponent {
         // Schema-`array` props are not always FormArrays: layer_checklist
         // (targeted_layers) is built as a flat FormControl<string[]> (see
         // buildForm). Calling .clear() on it threw mid-loop, aborting the
-        // reset AND leaking the selector's suppressAutoSave=true forever.
+        // reset AND leaking the selector's held auto-save latch forever.
         if (!(control instanceof FormArray)) {
           control?.setValue(propSchema.default ?? []);
           return;
@@ -1577,78 +1669,65 @@ export class TrainingDynamicConfigComponent {
    * immediately rewrite the template.
    */
   applyExistingTemplate(templateId: string, name: string, config: TrainingConfig, definitionId: string) {
-    this._externalConfigApplied = true;
-    this._isTemplateApplying = true;
-    if (this.templateSelector) {
-      this.templateSelector.suppressAutoSave.set(true);
-      this.templateSelector.adoptExternalTemplate(templateId, name, config, definitionId);
-    }
+    const claim = this._beginExternalApply();
+    try {
+      this.templateSelector?.adoptExternalTemplate(templateId, name, config, definitionId);
 
-    const resumePath = this.form.get('resume_from_checkpoint')?.value;
+      const resumePath = this.form.get('resume_from_checkpoint')?.value;
 
-    const model = this.availableModels().find(m => m.id === definitionId);
-    if (model) {
-      this.selectedFamily.set(model.family ?? '');
-    }
-    this.patchFormRecursive(this.form, config);
-
-    if (resumePath) {
-      this.form.get('resume_from_checkpoint')?.setValue(resumePath);
-    }
-
-    this._syncBlockSwapFromForm();
-    this.targetLayersCard?.refreshFromControl();
-    // Re-normalize the adaptive knob dict from the freshly-patched control.
-    this.adaptiveCard?.refreshFromControl();
-
-    setTimeout(() => {
-      this._isTemplateApplying = false;
-      if (this.templateSelector) {
-        this.templateSelector.suppressAutoSave.set(false);
+      const model = this.availableModels().find(m => m.id === definitionId);
+      if (model) {
+        this.selectedFamily.set(model.family ?? '');
       }
-    }, 1500);
+      this.patchFormRecursive(this.form, config);
+
+      if (resumePath) {
+        this.form.get('resume_from_checkpoint')?.setValue(resumePath);
+      }
+
+      this._syncBlockSwapFromForm();
+      this.targetLayersCard?.refreshFromControl();
+      // Re-normalize the adaptive knob dict from the freshly-patched control.
+      this.adaptiveCard?.refreshFromControl();
+    } finally {
+      // ALWAYS arm the one release, even if the patch throws: a latched
+      // suppression would silently drop every later auto-save.
+      claim.releaseLater();
+    }
   }
 
   loadExternalConfig(config: TrainingConfig) {
     // Suppress auto-save so patching the form doesn't create a new template
-    this._externalConfigApplied = true;
-    this._isTemplateApplying = true;
-    if (this.templateSelector) {
-      this.templateSelector.suppressAutoSave.set(true);
-    }
+    const claim = this._beginExternalApply();
+    try {
+      // Preserve session-specific fields that should not be overwritten by templates
+      const resumePath = this.form.get('resume_from_checkpoint')?.value;
 
-    // Preserve session-specific fields that should not be overwritten by templates
-    const resumePath = this.form.get('resume_from_checkpoint')?.value;
-
-    // Switch family + definition to match the config being loaded
-    const defId = config['definition_id'];
-    if (defId) {
-      const model = this.availableModels().find(m => m.id === defId);
-      if (model) {
-        this.selectedFamily.set(model.family ?? '');
+      // Switch family + definition to match the config being loaded
+      const defId = config['definition_id'];
+      if (defId) {
+        const model = this.availableModels().find(m => m.id === defId);
+        if (model) {
+          this.selectedFamily.set(model.family ?? '');
+        }
       }
-    }
-    this.patchFormRecursive(this.form, config);
+      this.patchFormRecursive(this.form, config);
 
-    // Restore session-specific fields
-    if (resumePath) {
-      this.form.get('resume_from_checkpoint')?.setValue(resumePath);
-    }
-
-    // Sync block swap slider values from loaded config
-    this._syncBlockSwapFromForm();
-    // Rebuild target layers tree from the newly-patched control
-    this.targetLayersCard?.refreshFromControl();
-    // Re-normalize the adaptive knob dict from the freshly-patched control.
-    this.adaptiveCard?.refreshFromControl();
-
-    // Release auto-save suppression after debounced valueChanges settle
-    setTimeout(() => {
-      this._isTemplateApplying = false;
-      if (this.templateSelector) {
-        this.templateSelector.suppressAutoSave.set(false);
+      // Restore session-specific fields
+      if (resumePath) {
+        this.form.get('resume_from_checkpoint')?.setValue(resumePath);
       }
-    }, 1500);
+
+      // Sync block swap slider values from loaded config
+      this._syncBlockSwapFromForm();
+      // Rebuild target layers tree from the newly-patched control
+      this.targetLayersCard?.refreshFromControl();
+      // Re-normalize the adaptive knob dict from the freshly-patched control.
+      this.adaptiveCard?.refreshFromControl();
+    } finally {
+      // Release auto-save suppression after debounced valueChanges settle, even if the patch throws.
+      claim.releaseLater();
+    }
   }
   buildForm() {
     const schema = this.schema();
@@ -1699,7 +1778,7 @@ export class TrainingDynamicConfigComponent {
     }
     this.form = this.fb.group(group);
     // Every provenance record names a control of the form it was made on: a rebuilt form has none.
-    this._clearSeedRecords();
+    this._handBackToSeeding();
     this.properties.set(properties);
     this.nestedItemPropsMap.set(nestedItemPropsMap);
 

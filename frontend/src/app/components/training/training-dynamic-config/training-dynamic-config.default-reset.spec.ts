@@ -1,4 +1,3 @@
-import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { FormControl } from '@angular/forms';
 import { of, Subject } from 'rxjs';
@@ -14,6 +13,7 @@ import { ModelService } from '../../../services/model.service';
 import { RegistryStore } from '../../../state/registry.store';
 import { ModelCapabilitiesService } from '../../../services/model-capabilities.service';
 import type { SchemaNode } from '../schema-node';
+import { OwnedLatch } from '../../../shared/owned-latch';
 
 /**
  * The Default template means "the selected model's default settings". A field the user edited
@@ -176,7 +176,7 @@ describe('TrainingDynamicConfig: a reset hands every field back to the model def
         c.form.get('definition_id')!.setValue('moss-image-base');
         fixture.detectChanges();
         vi.advanceTimersByTime(3000);
-        const selector = { suppressAutoSave: signal(false), triggerAutoSave: vi.fn() };
+        const selector = { autoSaveLatch: new OwnedLatch(), triggerAutoSave: vi.fn() };
         (c as unknown as { templateSelector: unknown }).templateSelector = selector;
         edit(c, 'logit_normal_mu', 0.5);
         vi.advanceTimersByTime(1300);
@@ -359,18 +359,18 @@ describe('TrainingDynamicConfig: overlapping template applies', () => {
 
     it('an auto apply that yields to an earlier handoff still releases the auto-save suppression', () => {
         const { c } = build();
-        const selector = { suppressAutoSave: signal(false), triggerAutoSave: vi.fn() };
+        const selector = { autoSaveLatch: new OwnedLatch(), triggerAutoSave: vi.fn() };
         (c as unknown as { templateSelector: unknown }).templateSelector = selector;
         c.loadExternalConfig({ logit_normal_mu: 0.3 });
-        expect(selector.suppressAutoSave()).toBe(true);
+        expect(selector.autoSaveLatch.held()).toBe(true);
         vi.advanceTimersByTime(1600); // the handoff's own release has fired
-        expect(selector.suppressAutoSave()).toBe(false);
+        expect(selector.autoSaveLatch.held()).toBe(false);
         // The selector latches suppression before it emits its one-time auto apply.
-        selector.suppressAutoSave.set(true);
+        selector.autoSaveLatch.claim();
         c.onTemplateApplied({ config: {}, isDefault: true, auto: true });
         expect(value(c, 'logit_normal_mu')).toBe(0.3); // the handoff still wins
         vi.advanceTimersByTime(1600);
-        expect(selector.suppressAutoSave()).toBe(false);
+        expect(selector.autoSaveLatch.held()).toBe(false);
     });
 
     it.each(['applyExistingTemplate', 'loadExternalConfig'] as const)(
@@ -378,7 +378,7 @@ describe('TrainingDynamicConfig: overlapping template applies', () => {
         (entry) => {
             const { c } = build();
             const selector = {
-                suppressAutoSave: signal(false), triggerAutoSave: vi.fn(), adoptExternalTemplate: vi.fn(),
+                autoSaveLatch: new OwnedLatch(), triggerAutoSave: vi.fn(), adoptExternalTemplate: vi.fn(),
             };
             (c as unknown as { templateSelector: unknown }).templateSelector = selector;
             vi.spyOn(c, 'patchFormRecursive').mockImplementation(() => { throw new Error('bad saved config'); });
@@ -386,9 +386,9 @@ describe('TrainingDynamicConfig: overlapping template applies', () => {
                 ? c.applyExistingTemplate('t1', 'T', { datasets: null } as never, '')
                 : c.loadExternalConfig({ datasets: null } as never);
             expect(run).toThrow('bad saved config');
-            expect(selector.suppressAutoSave()).toBe(true);
+            expect(selector.autoSaveLatch.held()).toBe(true);
             vi.advanceTimersByTime(1600);
-            expect(selector.suppressAutoSave()).toBe(false);
+            expect(selector.autoSaveLatch.held()).toBe(false);
         },
     );
 });

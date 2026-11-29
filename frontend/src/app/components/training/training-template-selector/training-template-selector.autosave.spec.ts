@@ -54,7 +54,7 @@ describe('TrainingTemplateSelectorComponent — auto-save copy-on-edit of defaul
         const fixture = TestBed.createComponent(TrainingTemplateSelectorComponent);
         fixture.detectChanges();
         const c = fixture.componentInstance;
-        c.suppressAutoSave.set(false); // load's auto-apply leaves it suppressed
+        c.autoSaveLatch.claim().release(); // the form's release of load's auto-apply
         return c;
     }
 

@@ -37,7 +37,7 @@ describe('TemplateAutosaveService', () => {
   });
 
   /**
-   * The suppressAutoSave latch guard — the house gotcha. A change scheduled
+   * The auto-save latch guard — the house gotcha. A change scheduled
    * while suppression is latched must NEVER reach a save (it would silently
    * overwrite a user template); once released, changes save again. RED-first.
    */

@@ -11,11 +11,11 @@ import type { TrainingConfig } from '../../../services/job';
  * `form.valueChanges → debounceTime(1200) → triggerAutoSave` subscription
  * inline; that dispatch is now this service's job.
  *
- * IMPORTANT — suppressAutoSave latch semantics: the authoritative latch signal
- * remains `TrainingTemplateSelectorComponent.suppressAutoSave` (it is set from
- * ~6 template apply/adopt call sites and read inside `triggerAutoSave`, and the
- * selector's autosave.spec pins it there). This service GATES the debounced
- * dispatch on a `suppressed()` predicate that mirrors that same latch, so a
+ * IMPORTANT — auto-save latch semantics: the authoritative latch is
+ * `TrainingTemplateSelectorComponent.autoSaveLatch` (an `OwnedLatch`: template
+ * and job applies claim it and only their token releases it; `triggerAutoSave`
+ * reads its `held()`). This service GATES the debounced dispatch on a
+ * `suppressed()` predicate that reads that same latch's `held()`, so a
  * change scheduled while suppression is latched never reaches a save — the
  * exact semantic the house gotcha protects (a regression silently overwrites
  * user templates). The selector's own internal check is kept as defense in
@@ -33,7 +33,7 @@ export class TemplateAutosaveService {
 
   /** Fires the actual persistence (the selector's `triggerAutoSave`). */
   private dispatch: (value: TrainingConfig, defId: string) => void = () => {};
-  /** Mirror of the selector's `suppressAutoSave()` latch. */
+  /** Reads the selector's auto-save latch (`autoSaveLatch.held()`); never opens it. */
   private suppressed: () => boolean = () => false;
 
   constructor() {

@@ -8,6 +8,7 @@ import { ProjectService } from '../../../services/project.service';
 import { OverlayStore } from '../../../state/overlay.store';
 import { TemplateInfoCardComponent, TemplateInfoRow } from '../../../ui/template-info-card/template-info-card.component';
 import type { TrainingConfig } from '../../../services/job';
+import { OwnedLatch } from '../../../shared/owned-latch';
 import type { ModelDefinition } from '../../../screens/training-screen/training-screen';
 
 /** training_selections key under which the active training template id is
@@ -118,8 +119,10 @@ export class TrainingTemplateSelectorComponent implements OnInit {
    *  _maybeAutoApply to restore the user's selection across a reload. */
   private _preferredActiveId: string | null = null;
 
-  // Internal flag to prevent recursive auto-saving when applying a template
-  suppressAutoSave = signal<boolean>(false);
+  /** Held while a template or job apply settles, so the auto-save does not write a half-applied
+   *  form. An apply claims it (`claim()`) and only its token opens it again; a later claim
+   *  supersedes earlier ones. The auto-save path only reads `held()`. */
+  readonly autoSaveLatch = new OwnedLatch();
 
   // Project context for which the initial template has already been auto-applied
   // (`undefined` = never). Dedupes the duplicate load calls on startup and
@@ -283,9 +286,9 @@ export class TrainingTemplateSelectorComponent implements OnInit {
   }
 
   /** Set the adopted template as the save-target without touching the auto-save
-   *  suppression. The form that called `adoptExternalTemplate` latched it before
-   *  its patch and releases it through its own numbered release, the one owner of
-   *  that release; until this runs, `_pendingAdopt` keeps every save away from the
+   *  latch. The form that called `adoptExternalTemplate` claimed it before its
+   *  patch and releases it through its own token, the one owner of that release;
+   *  until this runs, `_pendingAdopt` keeps every save away from the
    *  previously-active id. A release of its own here, started by an adopt that
    *  resolved late, would clear the suppression in the middle of a later apply. */
   private _setActiveTemplateQuietly(id: string): void {
@@ -348,8 +351,9 @@ export class TrainingTemplateSelectorComponent implements OnInit {
     // to an apply still settling, which only the form's release ends.
     const tpl = this.filteredTemplates().find(t => t.id === tplId);
     if (!tpl) return;
-    // Latched before the form patches; the form releases it (its numbered release).
-    this.suppressAutoSave.set(true);
+    // Latched before the form patches. The form's apply claims the latch again
+    // (superseding this claim) and releases it through its own token.
+    this.autoSaveLatch.claim();
 
     // A user-driven selection updates the persisted active template so a later
     // reload restores it. The one-time `auto` apply on load must NOT persist —
@@ -463,7 +467,7 @@ export class TrainingTemplateSelectorComponent implements OnInit {
   private _pendingCopySave: { config: TrainingConfig; defId: string } | null = null;
 
   public triggerAutoSave(newFormValue: TrainingConfig, currentDefId: string) {
-    if (this.suppressAutoSave()) return;
+    if (this.autoSaveLatch.held()) return;
     // An external adopt (edit-in-place / job reload) is resolving — don't let a
     // form patch save against the previously-active id and spawn a copy.
     if (this._pendingAdopt) return;

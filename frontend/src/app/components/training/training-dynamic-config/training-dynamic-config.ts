@@ -5,6 +5,7 @@ import { DatasetService } from '../../../services/dataset';
 import { DatasetStore } from '../../../state/dataset.store';
 import { nextTriggerWord } from '../../../shared/trigger-word';
 import { isTruthyFlag } from '../../../shared/truthy-flag';
+import { OwnedLatch } from '../../../shared/owned-latch';
 import { ToastService } from '../../../services/toast';
 import { SystemService, VRAMReport } from '../../../services/system.service';
 import type { TrainingEstimate, TrainingConfig } from '../../../services/job';
@@ -714,9 +715,6 @@ export class TrainingDynamicConfigComponent {
   // Track the current definition_id reactively
   currentDefinitionId = signal<string>('');
 
-  // While a template or job applies: the model-change effects (target layers modal,
-  // family switch) stand aside. Seeding is gated separately by `_seedingBlocked`.
-  private _isTemplateApplying = false;
   // Set once a Jobs-screen handoff (Reload / Save template) has been applied,
   // so the selector's one-time `auto` template apply yields to it.
   private _externalConfigApplied = false;
@@ -801,9 +799,9 @@ export class TrainingDynamicConfigComponent {
           this.templateSelector.triggerAutoSave(value, defId);
         }
       },
-      // Mirror the selector's authoritative suppressAutoSave latch so a save
-      // scheduled while suppression is latched is dropped at dispatch time.
-      suppressed: () => this.templateSelector?.suppressAutoSave() ?? false,
+      // Read the selector's auto-save latch (read-only here) so a save scheduled
+      // while an apply holds it is dropped at dispatch time.
+      suppressed: () => this.templateSelector?.autoSaveLatch.held() ?? false,
     });
 
     effect(() => {
@@ -973,8 +971,8 @@ export class TrainingDynamicConfigComponent {
    * previous definition seeded is never left behind as if someone chose it.
    *
    * Patches use `{ emitEvent: false }` and never mark controls dirty (defaults
-   * are not user edits). The whole batch is wrapped in the child's
-   * `suppressAutoSave` guard so it cannot spawn a phantom auto-saved template,
+   * are not user edits). The whole batch runs under the child's auto-save
+   * latch (`autoSaveLatch`) so it cannot spawn a phantom auto-saved template,
    * and the VRAM estimate is refreshed once afterward via the debounced subject.
    */
   applyDefinitionDefaults(defaults: Record<string, unknown>): void {
@@ -982,10 +980,11 @@ export class TrainingDynamicConfigComponent {
     if (this._seedingBlocked) return;
     if (!defaults) return;
 
-    // Suppress auto-save so filling defaults doesn't create/overwrite a template.
-    const selector = this.templateSelector;
-    const hadSuppress = selector ? selector.suppressAutoSave() : false;
-    if (selector) selector.suppressAutoSave.set(true);
+    // Suppress auto-save so filling defaults doesn't create/overwrite a template. When an apply
+    // already holds the latch it stays that apply's to release; claiming it here would supersede
+    // that apply's token and open the latch under it at the end of this batch.
+    const latch = this.templateSelector?.autoSaveLatch;
+    const autoSaveToken = latch && !latch.held() ? latch.claim() : null;
 
     let patchedAny = false;
     try {
@@ -1041,7 +1040,7 @@ export class TrainingDynamicConfigComponent {
       }
       if (this._seedSamplePromptRows(defaults)) patchedAny = true;
     } finally {
-      if (selector) selector.suppressAutoSave.set(hadSuppress);
+      autoSaveToken?.release();
     }
 
     // Refresh the VRAM estimate / preview once, without re-enabling auto-save
@@ -1376,10 +1375,12 @@ export class TrainingDynamicConfigComponent {
     // handoff after this still wins, as it isn't gated). The selector latched its
     // auto-save suppression before emitting, so the yielding apply still releases it.
     if (event.auto && this._externalConfigApplied) {
-      this._releaseApplyGuardLater();
+      // Takes over what is held (the guard only if a handoff still holds it) and
+      // releases it on this apply's timer.
+      this._claimApplyGuard(this._isTemplateApplying).releaseLater();
       return;
     }
-    this._isTemplateApplying = true;
+    const claim = this._claimApplyGuard();
     try {
       if (event.isDefault) {
         // The reset itself hands every control back to the seeding (`_handBackToSeeding`).
@@ -1408,43 +1409,52 @@ export class TrainingDynamicConfigComponent {
       }
     } finally {
       // ALWAYS release the child's auto-save suppression, even if the
-      // reset/patch above throws — a latched suppressAutoSave silently
+      // reset/patch above throws — a latched suppression silently
       // disables every future auto-save (no template would ever be created).
-      this._releaseApplyGuardLater();
+      claim.releaseLater();
     }
   }
 
   /**
    * Opens the guard for a Jobs-screen handoff that carries values (reload, save template):
    * the template guard, the seeding block and the selector's auto-save suppression, released
-   * together by `_releaseApplyGuardLater`.
+   * together through the returned claim.
    */
-  private _beginExternalApply(): void {
+  private _beginExternalApply(): { releaseLater(): void } {
     this._externalConfigApplied = true;
-    this._isTemplateApplying = true;
+    const claim = this._claimApplyGuard();
     this._seedingBlocked = true;
-    this.templateSelector?.suppressAutoSave.set(true);
+    return claim;
   }
 
-  /** Counts template/job applies: only the latest apply's timer releases the guard. */
-  private _applyGeneration = 0;
+  /** Held while a template or job applies (the template guard); `_isTemplateApplying` reads it. */
+  private readonly _applyGuard = new OwnedLatch();
+
+  /** True while a template or job apply holds the guard (only a claim's token opens it): the
+   *  model-change effects (target layers modal, family switch) stand aside. Seeding is gated
+   *  separately by `_seedingBlocked`. */
+  private get _isTemplateApplying(): boolean {
+    return this._applyGuard.held();
+  }
 
   /**
-   * The one release of an apply's guard: 1.5 s after the latest apply (once its debounced
-   * valueChanges settle), the template guard, the seeding block and the selector's auto-save
-   * suppression are released. An earlier apply's timer releases nothing when a later apply
-   * started since; that later apply's own timer does.
+   * Claims the template guard (unless `guard` is false) and the selector's auto-save latch for
+   * one apply. `releaseLater()` is the one release: 1.5 s later (once its debounced
+   * valueChanges settle) it opens both, and ends the seeding block, but only if no later apply
+   * claimed them since; a later claim supersedes this one's tokens, so an earlier apply's timer
+   * (or throw path) can never open them under a later apply.
    */
-  private _releaseApplyGuardLater(): void {
-    const generation = ++this._applyGeneration;
-    setTimeout(() => {
-      if (generation !== this._applyGeneration) return;
-      this._isTemplateApplying = false;
-      this._seedingBlocked = false;
-      if (this.templateSelector) {
-        this.templateSelector.suppressAutoSave.set(false);
-      }
-    }, 1500);
+  private _claimApplyGuard(guard = true): { releaseLater(): void } {
+    const guardToken = guard ? this._applyGuard.claim() : null;
+    const autoSaveToken = this.templateSelector?.autoSaveLatch.claim();
+    return {
+      releaseLater: () => {
+        setTimeout(() => {
+          if (guardToken?.release()) this._seedingBlocked = false;
+          autoSaveToken?.release();
+        }, 1500);
+      },
+    };
   }
 
   /**
@@ -1500,7 +1510,7 @@ export class TrainingDynamicConfigComponent {
         // Schema-`array` props are not always FormArrays: layer_checklist
         // (targeted_layers) is built as a flat FormControl<string[]> (see
         // buildForm). Calling .clear() on it threw mid-loop, aborting the
-        // reset AND leaking the selector's suppressAutoSave=true forever.
+        // reset AND leaking the selector's held auto-save latch forever.
         if (!(control instanceof FormArray)) {
           control?.setValue(propSchema.default ?? []);
           return;
@@ -1659,7 +1669,7 @@ export class TrainingDynamicConfigComponent {
    * immediately rewrite the template.
    */
   applyExistingTemplate(templateId: string, name: string, config: TrainingConfig, definitionId: string) {
-    this._beginExternalApply();
+    const claim = this._beginExternalApply();
     try {
       this.templateSelector?.adoptExternalTemplate(templateId, name, config, definitionId);
 
@@ -1682,13 +1692,13 @@ export class TrainingDynamicConfigComponent {
     } finally {
       // ALWAYS arm the one release, even if the patch throws: a latched
       // suppression would silently drop every later auto-save.
-      this._releaseApplyGuardLater();
+      claim.releaseLater();
     }
   }
 
   loadExternalConfig(config: TrainingConfig) {
     // Suppress auto-save so patching the form doesn't create a new template
-    this._beginExternalApply();
+    const claim = this._beginExternalApply();
     try {
       // Preserve session-specific fields that should not be overwritten by templates
       const resumePath = this.form.get('resume_from_checkpoint')?.value;
@@ -1716,7 +1726,7 @@ export class TrainingDynamicConfigComponent {
       this.adaptiveCard?.refreshFromControl();
     } finally {
       // Release auto-save suppression after debounced valueChanges settle, even if the patch throws.
-      this._releaseApplyGuardLater();
+      claim.releaseLater();
     }
   }
   buildForm() {

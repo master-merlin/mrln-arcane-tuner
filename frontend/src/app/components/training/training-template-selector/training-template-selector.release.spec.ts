@@ -53,14 +53,14 @@ describe('TrainingTemplateSelectorComponent: the auto-save suppression is releas
         const fixture = TestBed.createComponent(TrainingTemplateSelectorComponent);
         fixture.detectChanges(); // loads the templates; the one-time auto apply latches the suppression
         const c = fixture.componentInstance;
-        c.suppressAutoSave.set(false); // the form's release of that auto apply
+        c.autoSaveLatch.claim().release(); // the form's release of that auto apply
         return c;
     }
 
     it('an adopt that resolves before a later template apply does not release that apply early', () => {
         const c = build([tpl({ id: 'T', name: 'T', config: { learning_rate: 2 } })]);
         // 0 ms: a job reload onto a template that was deleted; the form latches the suppression.
-        c.suppressAutoSave.set(true);
+        c.autoSaveLatch.claim();
         c.adoptExternalTemplate('gone', 'Gone', { learning_rate: 1 }, 'd1');
         vi.advanceTimersByTime(500);
         create$.next(tpl({ id: 'recreated', name: 'Gone' })); // 500 ms: the recreate resolves
@@ -69,13 +69,19 @@ describe('TrainingTemplateSelectorComponent: the auto-save suppression is releas
         vi.advanceTimersByTime(700);
         c.applyTemplate('T'); // 1200 ms: the user applies T; the form releases at 2700 ms
         vi.advanceTimersByTime(800); // 2000 ms
-        expect(c.suppressAutoSave()).toBe(true);
+        expect(c.autoSaveLatch.held()).toBe(true);
     });
 
     it('a pick of a template that is not listed leaves an apply in flight suppressed', () => {
         const c = build([]);
-        c.suppressAutoSave.set(true); // an apply is settling
+        c.autoSaveLatch.claim(); // an apply is settling
         c.applyTemplate('missing');
-        expect(c.suppressAutoSave()).toBe(true);
+        expect(c.autoSaveLatch.held()).toBe(true);
+    });
+
+    it('the auto-save path can only read the latch: the selector exposes no setter for it', () => {
+        const c = build([]);
+        expect((c as unknown as { suppressAutoSave?: unknown }).suppressAutoSave).toBeUndefined();
+        expect((c.autoSaveLatch.held as unknown as { set?: unknown }).set).toBeUndefined();
     });
 });

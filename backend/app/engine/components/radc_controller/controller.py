@@ -63,16 +63,17 @@ class Decision:
 
     def outcome(self) -> dict:
         """The decision without wall time: what replay and resume comparisons use."""
+        return {**self.to_dict(), "evidence": _without_seconds(self.evidence)}
+
+    def summary(self) -> dict:
+        """The decision without its evidence, which the decision log keeps."""
         return {
             "step": self.step, "action": self.action, "version": self.version, "reasons": list(self.reasons),
-            "advice": self.advice, "evidence": _without_seconds(self.evidence),
+            "advice": self.advice,
         }
 
     def to_dict(self) -> dict:
-        return {
-            "step": self.step, "action": self.action, "version": self.version, "reasons": list(self.reasons),
-            "advice": self.advice, "evidence": self.evidence,
-        }
+        return {**self.summary(), "evidence": self.evidence}
 
     @classmethod
     def from_dict(cls, saved: dict) -> "Decision":
@@ -172,7 +173,7 @@ class RadcController:
         return self._policy, limits_hit
 
     def _accept(self, policy: BandPolicy) -> None:
-        self._accepted.append({"version": policy.version, "probabilities": list(policy.probabilities)})
+        self._accepted.append(policy.to_dict())
         del self._accepted[:-KEEP_ACCEPTED]
 
     def adopt(self, policy: BandPolicy) -> None:
@@ -190,18 +191,16 @@ class RadcController:
 
     # ── One pass ──
 
-    def _update_guard(self, est: Estimate, flush: dict) -> bool:
-        """Whether this pass is guarded: training improved while held-out got worse."""
+    def _update_guard(self, est: Estimate, flush: dict) -> None:
+        """Guards this pass when training improved while held-out got worse."""
         overall = est.overall.value
-        guarded = training_fell(self._last_flush, flush) and overall is not None and overall < 0
-        if guarded:
+        if training_fell(self._last_flush, flush) and overall is not None and overall < 0:
             self._guard = True
             self._guarded_in_row += 1
         else:
             self._guarded_in_row = 0
             if overall is not None and overall >= 0:
                 self._guard = False
-        return guarded
 
     def _trial_change(self, reduced: dict) -> BandEstimate:
         previous = self._records[-2] if len(self._records) >= 2 else None
@@ -249,7 +248,7 @@ class RadcController:
                 action, reasons = APPLY, tuple(limits_hit)
 
         decision = Decision(int(step), action, self._policy.version, tuple(reasons), evidence, advice)
-        self._decisions.append(decision.to_dict())
+        self._decisions.append(decision.summary())
         del self._decisions[:-KEEP_DECISIONS]
         return decision
 
@@ -294,7 +293,7 @@ class RadcController:
             "seed": self.seed,
             "limits": asdict(self.limits),
             "version": self._version,
-            "policy": {"version": self._policy.version, "probabilities": list(self._policy.probabilities)},
+            "policy": self._policy.to_dict(),
             "accepted": self._accepted,
             "records": self._records,
             "last_flush": self._last_flush,
@@ -325,7 +324,6 @@ class RadcController:
         self._cooldown = int(saved["cooldown"])
         self._guard = bool(saved["guard"])
         self._guarded_in_row = int(saved["guarded_in_row"])
-        policy = saved["policy"]
-        table = tuple(float(p) for p in policy["probabilities"])
-        self._emit(table, table, None, keep_version=int(policy["version"]))
+        policy = BandPolicy.from_dict(saved["policy"])
+        self._emit(policy.probabilities, policy.probabilities, None, keep_version=policy.version)
         return self

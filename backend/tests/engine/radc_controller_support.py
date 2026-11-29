@@ -37,12 +37,15 @@ def flush_of(means, counts=None, kind="mse", seconds=0.25, bucket="512x512x1") -
     }
 
 
-def record_at(step, loss, images=6, draws=2, bands=8) -> dict:
-    """A validation pass record at ``step``; ``loss(image, draw, band)`` gives each held-out loss."""
+def record_at(step, loss, images=6, draws=2, bands=8, keys=None, seconds=1.0) -> dict:
+    """A validation pass record at ``step``; ``loss(image, draw, band)`` gives each held-out loss.
+
+    ``keys`` names the images (default ``img0``, ``img1``, ...; given, their count is the images')."""
+    keys = list(keys) if keys is not None else [f"img{i}" for i in range(images)]
     return {
         "step": int(step), "band_centres": [(b + 0.5) / bands for b in range(bands)],
-        "image_keys": [f"img{i}" for i in range(images)], "noise_draws": draws, "seconds": 1.0,
-        "image_band_loss": [[[loss(i, d, b) for b in range(bands)] for d in range(draws)] for i in range(images)],
+        "image_keys": keys, "noise_draws": draws, "seconds": seconds,
+        "image_band_loss": [[[loss(i, d, b) for b in range(bands)] for d in range(draws)] for i in range(len(keys))],
     }
 
 
@@ -53,18 +56,12 @@ def stream(loss, count=60, images=6, draws=2, bands=8, every=100, skip=(), flush
     ``flush(n)`` the training sums handed over with pass ``n`` (default: a flat training loss);
     ``keys(n)`` the image keys of pass ``n`` (default: the same keys every pass).
     """
-    centres = [(b + 0.5) / bands for b in range(bands)]
     out = []
     for n in range(count):
         if n in skip:
             continue
-        names = keys(n) if keys is not None else [f"img{i}" for i in range(images)]
-        record = {
-            "step": n * every, "band_centres": list(centres), "image_keys": list(names), "noise_draws": draws,
-            "seconds": 1.0 + 0.01 * n,
-            "image_band_loss": [[[loss(n, i, d, b) for b in range(bands)] for d in range(draws)]
-                                for i in range(images)],
-        }
+        record = record_at(n * every, lambda i, d, b, n=n: loss(n, i, d, b), images, draws, bands,
+                           keys=keys(n) if keys is not None else None, seconds=1.0 + 0.01 * n)
         out.append((record, flush(n) if flush is not None else flush_of([1.0] * bands)))
     return out
 

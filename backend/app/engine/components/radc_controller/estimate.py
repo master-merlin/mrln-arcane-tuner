@@ -7,13 +7,12 @@ with its reason.
 """
 from __future__ import annotations
 
-import math
 import random
 import statistics
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from app.engine.core.validation_compare import MIN_IMAGES, ONE_DRAW, _percentile_interval
+from app.engine.core.validation_compare import MIN_IMAGES, ONE_DRAW, _mean, _number, _percentile_interval
 
 PASSES = 3
 FEW_PASSES = f"fewer than {PASSES} validation passes"
@@ -51,14 +50,6 @@ def _unknown(reason: str) -> BandEstimate:
     return BandEstimate(None, reason, None, None)
 
 
-def _mean(values: Sequence[float]) -> float:
-    return sum(values) / len(values)
-
-
-def _finite(value) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
-
-
 def _measured(record: dict) -> bool:
     losses = record.get("image_band_loss")
     return isinstance(losses, list) and isinstance(record.get("image_keys"), list) and bool(record.get("band_centres"))
@@ -86,7 +77,7 @@ def _series(record: dict, draws: int, band: int | None) -> list[list[float | Non
             if band is not None:
                 row.append(draw[band])
             else:
-                row.append(_mean(draw) if all(_finite(v) for v in draw) else None)
+                row.append(_mean(draw) if all(_number(v) for v in draw) else None)
         out.append(row)
     return out
 
@@ -110,7 +101,13 @@ def _known(per: list[list[float]], images: int, draws: int, rng: random.Random, 
     return BandEstimate(value, None, (low, high), deviation)
 
 
-def _size_reason(images: int, draws: int) -> str | None:
+def _unusable(baseline: list[list], *later: list[list], draws: int) -> str | None:
+    """Why ``[image][draw]`` series give no value: a loss missing or not finite, a baseline loss
+    not positive, too few images or a single draw."""
+    series = (baseline, *later)
+    if any(not _number(v) for s in series for row in s for v in row) or any(v <= 0 for row in baseline for v in row):
+        return NON_FINITE
+    images = len(baseline)
     if images < MIN_IMAGES:
         return few_images(images)
     if draws < 2:
@@ -125,11 +122,7 @@ def _rng(seed: int, step: int, band: int | None) -> random.Random:
 def _trend(passes: Sequence[dict], draws: int, band: int | None, seed: int, resamples: int) -> BandEstimate:
     first, middle, last = (_series(r, draws, band) for r in passes)
     images = len(first)
-    if any(not _finite(v) for series in (first, middle, last) for row in series for v in row):
-        return _unknown(NON_FINITE)
-    if any(v <= 0 for row in first for v in row):
-        return _unknown(NON_FINITE)
-    if why := _size_reason(images, draws):
+    if why := _unusable(first, middle, last, draws=draws):
         return _unknown(why)
     per = [[(first[i][d] - last[i][d]) / (2.0 * first[i][d]) for d in range(draws)] for i in range(images)]
 
@@ -179,11 +172,7 @@ def change_since(baseline: dict, latest: dict, seed: int, resamples: int = 2000)
     draws = _draws([baseline, latest])
     before, after = _series(baseline, draws, None), _series(latest, draws, None)
     images = len(before)
-    if any(not _finite(v) for series in (before, after) for row in series for v in row):
-        return _unknown(NON_FINITE)
-    if any(v <= 0 for row in before for v in row):
-        return _unknown(NON_FINITE)
-    if why := _size_reason(images, draws):
+    if why := _unusable(before, after, draws=draws):
         return _unknown(why)
     per = [[(before[i][d] - after[i][d]) / before[i][d] for d in range(draws)] for i in range(images)]
     return _known(per, images, draws, _rng(seed, int(latest["step"]), None), resamples)

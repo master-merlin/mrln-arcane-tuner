@@ -40,12 +40,6 @@ def checkpoint_components(trainer: Any) -> dict[str, Any]:
     return {**trainer._build_trainable_components(), **noise_sampler_components(trainer)}
 
 
-def radc_sampler_policy(sampler: Any) -> Any:
-    """The band policy the sampler was last given: the pending one, else the active one."""
-    pending = sampler.pending_policy
-    return sampler.active_policy if pending is None else pending
-
-
 def _merge_te_caches(
     base: dict[str, dict] | None, overlay: dict[str, dict] | None
 ) -> dict[str, dict]:
@@ -608,19 +602,18 @@ class PipelineOptimizationMixin:
         self.radc_controller = RadcController(base, every, _run_seed(self.config) or 0,
                                               Limits(sampler_floor=sampler.floor))
         self._restore_radc_controller()
-        if radc_sampler_policy(sampler) != self.radc_controller.policy:
+        if sampler.latest_policy != self.radc_controller.policy:
             # Before the first step, so the first draws are already under it.
             sampler.set_policy(self.radc_controller.policy)
             sampler.begin_optimizer_step(sampler.step)
         self.logger.info("radc_controller_enabled", bands=bands, version=self.radc_controller.policy.version)
 
     def _radc_job_log(self, message: str, *, warning: bool = False) -> None:
-        log_writer = getattr(self, "_log_writer", None)
-        if log_writer is None:
-            return
         if warning:
-            log_writer.warning(message)
-        else:
+            self._emit_warning(message)
+            return
+        log_writer = getattr(self, "_log_writer", None)
+        if log_writer is not None:
             log_writer.log(message)
 
     def _restore_radc_controller(self) -> None:
@@ -658,14 +651,14 @@ class PipelineOptimizationMixin:
         if controller is None:
             start = ""
             if sampler_restored:
-                fresh.adopt(radc_sampler_policy(sampler))
+                fresh.adopt(sampler.latest_policy)
                 start = f" from the noise sampler's table v{fresh.policy.version}"
             if warn:
                 self.logger.warning("radc_controller_state_not_restored", path=state_path, reason=why)
             self._radc_job_log(f"RADC controller: the checkpoint {why} ({state_path}); a fresh controller "
                                f"starts{start}", warning=warn)
             return
-        theirs = radc_sampler_policy(sampler)
+        theirs = sampler.latest_policy
         if sampler_restored and theirs != controller.policy:
             raise ValueError(
                 f"the checkpoint's RADC controller is at band table v{controller.policy.version} and its "

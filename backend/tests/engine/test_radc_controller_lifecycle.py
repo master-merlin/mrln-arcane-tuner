@@ -12,7 +12,6 @@ import torch
 from app.engine.components.radc_controller import log as decision_log
 from app.engine.components.radc_controller.estimate import STALE
 from app.engine.core.pipeline import validation_pass
-from app.engine.core.pipeline.pipeline_optimization import radc_sampler_policy
 from app.engine.core.pipeline.pipeline_train import PipelineTrainMixin
 from tests.engine.radc_controller_support import count_host_reads, record_at
 from tests.engine.test_noise_sampler_pipeline import _LoopStub, _Stub, _train
@@ -85,7 +84,7 @@ def test_a_failed_decision_log_warns_and_the_policy_is_still_set(tmp_path, monke
     assert all("OSError" in w and "disk full" in w for w in failed)
     assert not os.path.exists(tmp_path / decision_log.LOG_NAME)
     assert set_versions and set_versions[-1] == trainer.radc_controller.policy.version
-    assert radc_sampler_policy(trainer.noise_sampler) == trainer.radc_controller.policy
+    assert trainer.noise_sampler.latest_policy == trainer.radc_controller.policy
 
 
 def test_each_pass_stores_one_decision_and_logs_one_line(tmp_path):
@@ -132,14 +131,14 @@ def test_the_policy_changes_only_between_optimizer_steps(tmp_path):
 def test_the_loop_adds_no_device_read_per_micro_batch(tmp_path):
     trainer = _RadcLoop(tmp_path, ON, steps=3, grad_accum=4)
     reads = []
-    real = trainer._radc_observe
+    real = trainer.radc_observer.observe
 
     def counted(*args, **kwargs):
         with count_host_reads() as counter:
             real(*args, **kwargs)
         reads.append(counter.count)
 
-    trainer._radc_observe = counted
+    trainer.radc_observer.observe = counted
     _run(trainer)
     assert reads == [0] * 12
 

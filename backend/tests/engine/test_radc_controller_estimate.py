@@ -22,23 +22,16 @@ from app.engine.components.radc_controller.estimate import (
     few_images,
 )
 from app.engine.core.validation_compare import ONE_DRAW
+from tests.engine.radc_controller_support import record_at
 
 IMAGES, DRAWS, BANDS = 6, 2, 8
-CENTRES = [(b + 0.5) / BANDS for b in range(BANDS)]
 EVERY = 100
 SEED = 7
 
 
 def _record(step, loss, images=IMAGES, draws=DRAWS, keys=None):
     """A pass's record; ``loss(image, draw, band)`` gives each loss."""
-    keys = keys or [f"img{i}" for i in range(images)]
-    return {
-        "step": step,
-        "band_centres": list(CENTRES),
-        "image_keys": list(keys),
-        "noise_draws": draws,
-        "image_band_loss": [[[loss(i, d, b) for b in range(BANDS)] for d in range(draws)] for i in range(len(keys))],
-    }
+    return record_at(step, loss, images, draws, BANDS, keys=keys)
 
 
 def _band2(values, **kwargs):

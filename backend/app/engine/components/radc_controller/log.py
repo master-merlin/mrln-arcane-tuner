@@ -77,16 +77,12 @@ def read_decisions(output_dir: str) -> tuple[list[dict], int]:
 
 
 def line_for_job_log(decision: Decision) -> str:
-    """The decision as the job log shows it; advice follows on a line of its own."""
+    """The decision as the job log shows it, one line; advice is shown apart, as :data:`ADVICE_LINE`."""
     reason = f" ({decision.reasons[0]})" if decision.reasons else ""
     if decision.action == "apply":
-        text = f"{PREFIX}: applied table v{decision.version}"
-    elif decision.action == "accept":
-        text = f"{PREFIX}: accepted table v{decision.version}"
-    elif decision.action == "revert":
-        text = f"{PREFIX}: reverted to table v{decision.version}{reason}"
-    else:
-        text = f"{PREFIX}: {decision.action}{reason}"
-    if decision.advice:
-        text += "\n" + ADVICE_LINE
-    return text
+        return f"{PREFIX}: applied table v{decision.version}"
+    if decision.action == "accept":
+        return f"{PREFIX}: accepted table v{decision.version}"
+    if decision.action == "revert":
+        return f"{PREFIX}: reverted to table v{decision.version}{reason}"
+    return f"{PREFIX}: {decision.action}{reason}"

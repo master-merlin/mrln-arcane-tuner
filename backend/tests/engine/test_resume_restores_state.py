@@ -6,6 +6,9 @@ trainer's real ``_resume_if_needed``. All of it runs on the CPU.
 
 from __future__ import annotations
 
+import ast
+import inspect
+import json
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -15,8 +18,14 @@ import torch
 import torch.nn as nn
 from peft import LoraConfig, get_peft_model
 
+from app.engine.components import signal_manager
 from app.engine.components.checkpoints import CheckpointManager
+from app.engine.components.radc_controller.log import read_decisions
+from app.engine.core.pipeline import pipeline_train
+from app.engine.strategies.band_policy import BandPolicy
 from app.engine.strategies.ema import EMAHandler
+from tests.engine import test_radc_controller_lifecycle as lifecycle
+from tests.engine.radc_controller_support import flush_of, record_at
 from tests.engine.families.wan22.test_wan22_router_resume import (
     CPU,
     HIGH,
@@ -217,12 +226,6 @@ def test_a_resume_missing_a_trainable_shadow_still_warns(tmp_path, monkeypatch):
 # ── The RADC controller ──
 
 
-def _radc_loop():
-    from tests.engine import test_radc_controller_lifecycle as lifecycle
-
-    return lifecycle
-
-
 class _Clock:
     """A clock that advances 0.5 per read: every micro-batch's wall seconds are the same in every run."""
 
@@ -248,19 +251,15 @@ def _controlled(trainer):
 
 
 def _run_with_stop(trainer, stop_at):
-    from app.engine.components import signal_manager
-
     class _Signals:
         def handle_signals(self):
             return "soft_stop" if stop_at is not None and trainer.global_step == stop_at else None
 
     with patch.object(signal_manager, "TrainingSignalManager", return_value=_Signals()):
-        _radc_loop()._run(trainer)
+        lifecycle._run(trainer)
 
 
 def _decision_lines(out):
-    from app.engine.components.radc_controller.log import read_decisions
-
     return [line for line in read_decisions(str(out))[0] if "action" in line]
 
 
@@ -268,7 +267,6 @@ RADC = {"validation_every_n_steps": 3}
 
 
 def test_a_resumed_controller_decides_as_the_run_that_never_stopped(tmp_path):
-    lifecycle = _radc_loop()
     config = {**lifecycle.ON, **RADC}
     for name in ("unbroken", "first", "resumed"):
         (tmp_path / name).mkdir()
@@ -296,18 +294,14 @@ def test_a_resumed_controller_decides_as_the_run_that_never_stopped(tmp_path):
     assert len(tail) == len(after) == 5
     assert tail == after
     assert resumed.radc_controller.get_state() == unbroken.radc_controller.get_state()
-    from app.engine.components.radc_controller.log import read_decisions
-
     events = [line for line in read_decisions(str(tmp_path / "resumed"))[0] if "event" in line]
     assert events == [{"schema": 1, "event": "resume", "step": 7}]
 
 
-def _saved_controller(tmp_path, lifecycle):
+def _saved_controller(tmp_path):
     """A controller that applied a table (version 1), with its observer's open sums."""
     trainer = lifecycle._RadcLoop(tmp_path, lifecycle.ON, steps=1)
     controller, observer = trainer.radc_controller, trainer.radc_observer
-    from tests.engine.radc_controller_support import flush_of, record_at
-
     for n in range(3):
         controller.on_validation(record_at(n, lambda i, d, b, n=n: lifecycle.improving(n, i, d, b)),
                                  flush_of([1.0] * 8), n)
@@ -315,12 +309,8 @@ def _saved_controller(tmp_path, lifecycle):
     return controller, observer
 
 
-def _checkpoint(tmp_path, lifecycle, *, controller=None, sampler_policy=None):
+def _checkpoint(tmp_path, *, controller=None, sampler_policy=None):
     """A checkpoint folder with the controller's section and/or the sampler's state file."""
-    import json
-
-    from app.engine.strategies.band_policy import BandPolicy
-
     folder = tmp_path / "checkpoint-000002"
     folder.mkdir()
     state: dict = {"global_step": 2, "config": {}}
@@ -336,49 +326,45 @@ def _checkpoint(tmp_path, lifecycle, *, controller=None, sampler_policy=None):
     return folder
 
 
-def _resume(tmp_path, lifecycle, folder):
+def _resume(tmp_path, folder):
     (tmp_path / "out").mkdir(exist_ok=True)
     return lifecycle._RadcLoop(tmp_path / "out", lifecycle.ON, steps=4, resume_from=folder, global_step=2)
 
 
 def test_a_resume_whose_controller_and_sampler_disagree_stops_naming_both_versions(tmp_path):
-    lifecycle = _radc_loop()
-    controller, _ = _saved_controller(tmp_path / "saved", lifecycle)
+    controller, _ = _saved_controller(tmp_path / "saved")
     other = tuple([0.3] + [0.1] * 7)
-    folder = _checkpoint(tmp_path, lifecycle, controller=controller, sampler_policy=(5, other))
+    folder = _checkpoint(tmp_path,controller=controller, sampler_policy=(5, other))
     with pytest.raises(ValueError, match=r"RADC controller is at band table v1 and its noise sampler at band table v5"):
-        _resume(tmp_path, lifecycle, folder)
+        _resume(tmp_path,folder)
     (tmp_path / "b").mkdir()
-    same_version = _checkpoint(tmp_path / "b", lifecycle, controller=controller, sampler_policy=(1, other))
+    same_version = _checkpoint(tmp_path / "b",controller=controller, sampler_policy=(1, other))
     with pytest.raises(ValueError, match=r"v1 and its noise sampler at band table v1"):
-        _resume(tmp_path / "b", lifecycle, same_version)
+        _resume(tmp_path / "b",same_version)
 
 
 def test_a_resume_whose_controller_and_sampler_agree_continues_both(tmp_path):
-    lifecycle = _radc_loop()
-    controller, _ = _saved_controller(tmp_path / "saved", lifecycle)
-    folder = _checkpoint(tmp_path, lifecycle, controller=controller,
+    controller, _ = _saved_controller(tmp_path / "saved")
+    folder = _checkpoint(tmp_path,controller=controller,
                          sampler_policy=(1, controller.policy.probabilities))
-    resumed = _resume(tmp_path, lifecycle, folder)
+    resumed = _resume(tmp_path,folder)
     assert resumed.radc_controller.get_state() == controller.get_state()
     assert resumed.noise_sampler.active_policy == controller.policy
 
 
 def test_a_resume_with_only_the_controller_state_sets_its_table_on_the_sampler(tmp_path):
-    lifecycle = _radc_loop()
-    controller, _ = _saved_controller(tmp_path / "saved", lifecycle)
-    folder = _checkpoint(tmp_path, lifecycle, controller=controller)
-    resumed = _resume(tmp_path, lifecycle, folder)
+    controller, _ = _saved_controller(tmp_path / "saved")
+    folder = _checkpoint(tmp_path,controller=controller)
+    resumed = _resume(tmp_path,folder)
     assert resumed.radc_controller.policy == controller.policy
     assert resumed.noise_sampler.active_policy == controller.policy
     assert resumed.noise_sampler.pending_policy is None
 
 
 def test_the_restored_policy_is_on_the_sampler_before_the_first_step(tmp_path):
-    lifecycle = _radc_loop()
-    controller, _ = _saved_controller(tmp_path / "saved", lifecycle)
-    folder = _checkpoint(tmp_path, lifecycle, controller=controller)
-    resumed = _resume(tmp_path, lifecycle, folder)
+    controller, _ = _saved_controller(tmp_path / "saved")
+    folder = _checkpoint(tmp_path,controller=controller)
+    resumed = _resume(tmp_path,folder)
     seen = []
     real_draw = resumed.noise_sampler.draw
 
@@ -393,10 +379,9 @@ def test_the_restored_policy_is_on_the_sampler_before_the_first_step(tmp_path):
 
 
 def test_a_resume_with_only_the_sampler_state_starts_from_its_table(tmp_path):
-    lifecycle = _radc_loop()
     table = tuple([0.2] + [0.8 / 7] * 7)
-    folder = _checkpoint(tmp_path, lifecycle, sampler_policy=(6, table))
-    resumed = _resume(tmp_path, lifecycle, folder)
+    folder = _checkpoint(tmp_path,sampler_policy=(6, table))
+    resumed = _resume(tmp_path,folder)
     controller = resumed.radc_controller
     assert controller.policy.version == 6 and controller.policy.probabilities == table
     assert controller.get_state()["accepted"] == [{"version": 6, "probabilities": list(table)}]
@@ -406,9 +391,8 @@ def test_a_resume_with_only_the_sampler_state_starts_from_its_table(tmp_path):
 
 
 def test_a_checkpoint_without_controller_state_starts_fresh_and_says_so(tmp_path):
-    lifecycle = _radc_loop()
-    folder = _checkpoint(tmp_path, lifecycle)
-    resumed = _resume(tmp_path, lifecycle, folder)
+    folder = _checkpoint(tmp_path)
+    resumed = _resume(tmp_path,folder)
     assert resumed.radc_controller.policy.version == 0
     messages = [c.args[0] for c in resumed._log_writer.log.call_args_list]
     assert any("has no RADC controller state" in m and "a fresh controller starts" in m for m in messages)
@@ -416,25 +400,19 @@ def test_a_checkpoint_without_controller_state_starts_fresh_and_says_so(tmp_path
 
 
 def test_a_checkpoint_of_another_controller_schema_starts_fresh_with_a_warning(tmp_path):
-    import json
-
-    lifecycle = _radc_loop()
-    controller, _ = _saved_controller(tmp_path / "saved", lifecycle)
-    folder = _checkpoint(tmp_path, lifecycle, controller=controller)
+    controller, _ = _saved_controller(tmp_path / "saved")
+    folder = _checkpoint(tmp_path,controller=controller)
     path = folder / "training_state.json"
     state = json.loads(path.read_text(encoding="utf-8"))
     state["radc_controller"]["controller"]["schema"] = 2
     path.write_text(json.dumps(state), encoding="utf-8")
-    resumed = _resume(tmp_path, lifecycle, folder)
+    resumed = _resume(tmp_path,folder)
     assert resumed.radc_controller.policy.version == 0
     warnings = [c.args[0] for c in resumed._log_writer.warning.call_args_list]
     assert len(warnings) == 1 and "schema" in warnings[0] and "a fresh controller starts" in warnings[0]
 
 
 def test_controller_off_leaves_no_key_in_the_training_state(tmp_path):
-    import json
-
-    lifecycle = _radc_loop()
     trainer = lifecycle._RadcLoop(tmp_path, {**lifecycle.ON, "radc_controller_enabled": False}, steps=1)
     manager = CheckpointManager(str(tmp_path / "run"))
     path = manager.save_checkpoint(step=1, components={}, config={"lora_name": "t"},
@@ -445,8 +423,6 @@ def test_controller_off_leaves_no_key_in_the_training_state(tmp_path):
 
 def _save_calls(source: str) -> list[str]:
     """The argument text of every ``save_checkpoint(`` call in ``source``."""
-    import ast
-
     calls = []
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Call) and getattr(node.func, "attr", None) == "save_checkpoint":
@@ -459,10 +435,6 @@ def _calls_without_the_state(source: str) -> list[str]:
 
 
 def test_every_checkpoint_save_carries_the_controller_state():
-    import inspect
-
-    from app.engine.core.pipeline import pipeline_train
-
     source = inspect.getsource(pipeline_train)
     assert len(_save_calls(source)) == 3  # soft stop, periodic, final
     assert _calls_without_the_state(source) == []

@@ -62,8 +62,7 @@ def test_each_action_has_its_job_log_line():
         "RADC controller: reverted to table v5 (unproven)"
     assert ADVICE_LINE == \
         "RADC controller: advice: validation is getting worse while training improves; consider stopping"
-    advised = line_for_job_log(decision("hold", ["cooldown"], advice="stop"))
-    assert advised.splitlines() == ["RADC controller: hold (cooldown)", ADVICE_LINE]
+    assert line_for_job_log(decision("hold", ["cooldown"], advice="stop")) == "RADC controller: hold (cooldown)"
 
 
 def test_a_failed_write_returns_its_reason_and_raises_nothing(tmp_path, monkeypatch):

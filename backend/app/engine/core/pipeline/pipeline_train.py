@@ -670,32 +670,19 @@ class PipelineTrainMixin:
 
     _radc_clock = staticmethod(time.perf_counter)  # the one clock of the observer's wall seconds
 
-    def _radc_observe(self, timesteps, like, pred, target, loss, grad_accum: int, batch_items, started: float) -> None:
-        """Adds one micro-batch that ran backward to the observer, reading nothing from the device."""
-        first = batch_items[0] if batch_items else {}
-        bucket = (int(first.get("target_w") or 0), int(first.get("target_h") or 0),
-                  int(first.get("target_frames", 1) or 1))
-        with torch.no_grad():
-            self.radc_observer.observe(timesteps, like, pred, target, loss.detach() * grad_accum, bucket,
-                                       self._radc_clock() - started)
-
     def _radc_after_validation(self, record: dict) -> None:
         """Hands the pass and the training sums since the last one to the controller, then sets its
         table on the sampler (active from the next optimizer step), stores the decision and logs it.
         A decision that cannot be stored is a warning; the run goes on under the new table."""
         from app.engine.components.radc_controller.log import ADVICE_LINE, append_decision, line_for_job_log
-        from app.engine.core.pipeline.pipeline_optimization import radc_sampler_policy
 
         controller, sampler = self.radc_controller, self.noise_sampler
         decision = controller.on_validation(record, self.radc_observer.flush(), int(record["step"]))
         policy = controller.policy
-        if radc_sampler_policy(sampler) != policy:
+        if sampler.latest_policy != policy:
             sampler.set_policy(policy)
         reason = append_decision(self.checkpoint_manager.output_dir, decision, policy)
-        line = line_for_job_log(decision).split("\n")[0]
-        log_writer = getattr(self, "_log_writer", None)
-        if log_writer is not None:
-            log_writer.log(line)
+        self._radc_job_log(line_for_job_log(decision))
         self.logger.info("radc_controller_decision", step=decision.step, action=decision.action,
                          version=decision.version, reasons=list(decision.reasons))
         if decision.advice:
@@ -1126,8 +1113,9 @@ class PipelineTrainMixin:
                     did_backward += 1
                     if radc_observer is not None:
                         # Only a micro-batch that ran backward is counted.
-                        self._radc_observe(timesteps, prepared_latents, pred, target, loss, grad_accum,
-                                           batch_items, radc_started)
+                        radc_observer.observe(timesteps, prepared_latents, pred, target, loss,
+                                              radc_observer.bucket_of(batch_items), self._radc_clock() - radc_started,
+                                              loss_scale=grad_accum)
 
             # 4a. Every micro-step in this accumulation window was NaN/Inf and
             #     skipped: there are no gradients to step on. Stepping anyway

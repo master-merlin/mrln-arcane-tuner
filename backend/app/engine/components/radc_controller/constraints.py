@@ -92,29 +92,18 @@ def _toward(start, end, share: float) -> tuple[float, ...]:
     return tuple(a + share * (b - a) for a, b in zip(start, end, strict=True))
 
 
-def _smallest_share(start, end, feasible) -> float:
-    """The smallest share of the way from ``start`` to ``end`` (feasible) at which ``feasible``
-    holds, by bisection keeping the feasible end."""
+def _bisect_share(start, end, feasible, *, smallest: bool) -> float:
+    """By bisection keeping the feasible side: the smallest share of the way from ``start`` to
+    ``end`` (feasible) at which ``feasible`` holds, or (``smallest`` False) the largest share of
+    the way from ``start`` (feasible) to ``end``."""
     low, high = 0.0, 1.0
     for _ in range(BISECTIONS):
         middle = (low + high) / 2.0
-        if feasible(_toward(start, end, middle)):
+        if feasible(_toward(start, end, middle)) == smallest:
             high = middle
         else:
             low = middle
-    return high
-
-
-def _largest_share(start, end, feasible) -> float:
-    """The largest share of the way from ``start`` (feasible) to ``end`` at which ``feasible`` holds."""
-    low, high = 0.0, 1.0
-    for _ in range(BISECTIONS):
-        middle = (low + high) / 2.0
-        if feasible(_toward(start, end, middle)):
-            low = middle
-        else:
-            high = middle
-    return low
+    return high if smallest else low
 
 
 def feasible_base(base: Sequence[float], limits: Limits) -> tuple[float, ...]:
@@ -128,7 +117,7 @@ def feasible_base(base: Sequence[float], limits: Limits) -> tuple[float, ...]:
     if min(table) >= floor:
         return table
     uniform = tuple([1.0 / bands] * bands)
-    share = _smallest_share(table, uniform, lambda t: min(t) >= floor)
+    share = _bisect_share(table, uniform, lambda t: min(t) >= floor, smallest=True)
     return _toward(table, uniform, share)
 
 
@@ -173,7 +162,7 @@ def _anchor(previous, base, limits: Limits, cap: float | None) -> tuple[tuple[fl
     previous = tuple(float(v) for v in previous)
     if not broken_bounds(previous, previous, base, limits, cap):
         return previous, ()
-    share = _smallest_share(previous, base, lambda t: not broken_bounds(t, t, base, limits, cap))
+    share = _bisect_share(previous, base, lambda t: not broken_bounds(t, t, base, limits, cap), smallest=True)
     return _toward(previous, base, share), (REPAIRED,)
 
 
@@ -195,7 +184,8 @@ def constrain(candidate, previous, base, limits: Limits,
         if not broken:
             result = target
         else:
-            share = _largest_share(anchor, target, lambda t: not broken_bounds(t, anchor, base, limits, cap))
+            share = _bisect_share(anchor, target, lambda t: not broken_bounds(t, anchor, base, limits, cap),
+                                  smallest=False)
             result = _toward(anchor, target, share)
             limits_hit = (*limits_hit, *broken)
     if still := broken_bounds(result, anchor, base, limits, cap):

@@ -12,31 +12,20 @@ from app.engine.components.radc_controller.constraints import Limits, feasible_b
 from app.engine.components.radc_controller.controller import RadcController
 from app.engine.components.radc_controller.estimate import FEW_PASSES, STALE
 from app.engine.strategies.band_policy import BandPolicy
+from tests.engine.radc_controller_support import flush_of, record_at
 
 K, IMAGES, DRAWS, EVERY, SEED = 8, 6, 2, 100, 3
 BASE = tuple([1.0 / K] * K)
-CENTRES = [(b + 0.5) / K for b in range(K)]
 
 
-def rec(step, loss, images=IMAGES, draws=DRAWS):
+def rec(step, loss):
     """A pass record; ``loss(image, draw, band)`` gives each loss."""
-    keys = [f"img{i}" for i in range(images)]
-    return {
-        "step": step, "band_centres": list(CENTRES), "image_keys": keys, "noise_draws": draws, "seconds": 1.5,
-        "image_band_loss": [[[loss(i, d, b) for b in range(K)] for d in range(draws)] for i in range(images)],
-    }
+    return record_at(step, loss, IMAGES, DRAWS, K, seconds=1.5)
 
 
 def bands(values, step):
     """A pass whose band ``b`` loss is ``values[b]`` for every image and draw."""
     return rec(step, lambda i, d, b: values[b])
-
-
-def flush_of(means, counts=None, kind="mse", seconds=0.25):
-    counts = counts or [10] * K
-    return {"bands": K, "outside": 0, "loss_kind": kind,
-            "buckets": {"512x512x1": {"count": list(counts), "loss_sum": [m * c for m, c in zip(means, counts)],
-                                      "seconds": [seconds] * K}}}
 
 
 FLAT_FLUSH = flush_of([1.0] * K)
@@ -264,4 +253,5 @@ def test_histories_are_bounded():
     state = controller.get_state()
     assert len(state["accepted"]) == 32
     assert len(state["decisions"]) == 64
+    assert state["decisions"][-1] == decisions[-1].summary()  # the evidence is in the decision log
     assert len(state["records"]) <= 4

@@ -6,6 +6,8 @@ so the fraction is measured: ``add_noise`` with latents of 0 and noise of 1 retu
 The legal range comes from the family's declared ``validation_timestep_domain``, never
 from ``sample_timesteps``, whose draws depend on the configured sampler.
 """
+import functools
+
 import torch
 
 _END_TOLERANCE = 0.02
@@ -89,6 +91,19 @@ def band_centres(count: int) -> torch.Tensor:
     return (torch.arange(count, dtype=torch.float64) + 0.5) / count
 
 
+@functools.lru_cache(maxsize=16)
+def _inner_edges(count: int, device: torch.device) -> torch.Tensor:
+    return band_edges(count)[1:-1].to(device)
+
+
+def band_index(fractions: torch.Tensor, count: int) -> torch.Tensor:
+    """The band of :func:`band_edges` each noise fraction lies in, on the fractions' device.
+
+    A fraction on an inner edge belongs to the band above it; 1.0 belongs to the last band.
+    """
+    return torch.bucketize(fractions.double(), _inner_edges(int(count), fractions.device), right=True)
+
+
 def band_shares(fractions: torch.Tensor, count: int) -> list[float]:
     """The share of ``fractions`` in each of ``count`` bands of :func:`band_edges`.
 
@@ -104,9 +119,7 @@ def band_shares(fractions: torch.Tensor, count: int) -> list[float]:
         raise ValueError(
             f"A noise fraction lies outside [0, 1]: from {float(flat.min()):.4f} to {float(flat.max()):.4f}."
         )
-    inner = band_edges(count)[1:-1]
-    index = torch.bucketize(flat, inner, right=True)
-    counts = torch.bincount(index, minlength=count)
+    counts = torch.bincount(band_index(flat, count), minlength=count)
     return (counts.double() / flat.numel()).tolist()
 
 

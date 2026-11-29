@@ -2,7 +2,7 @@
 
 Each micro-batch's items are binned by their noise fraction, measured through the family's own
 ``add_noise`` (:func:`noise_bands.noise_fraction_of`), on the validation band grid
-(:func:`noise_bands.band_edges`). ``observe`` reads nothing from the device: it only adds to one
+(:func:`noise_bands.band_index`). ``observe`` reads nothing from the device: it only adds to one
 float64 tensor. ``flush`` and ``snapshot`` are the only reads.
 """
 from __future__ import annotations
@@ -11,18 +11,12 @@ from typing import Any
 
 import torch
 
-from app.engine.core.pipeline.noise_bands import band_edges, noise_fraction_of
+from app.engine.core.pipeline.noise_bands import band_index, noise_fraction_of
 
 OTHER = "other"
 MSE = "mse"
 STEP_LOSS = "step_loss"
 MIXED = "mixed"
-
-
-def band_index(fractions: torch.Tensor, band_count: int) -> torch.Tensor:
-    """The band of each noise fraction: one on an inner edge belongs to the band above, 1.0 to the last."""
-    inner = band_edges(band_count)[1:-1].to(fractions.device)
-    return torch.bucketize(fractions.double(), inner, right=True)
 
 
 def _bucket_key(bucket) -> str:
@@ -45,19 +39,30 @@ class BandObserver:
 
     # ── Summing ──
 
+    @staticmethod
+    def bucket_of(batch_items) -> tuple[int, int, int]:
+        """A micro-batch's bucket: its first item's target width, height and frame count."""
+        first = batch_items[0] if batch_items else {}
+        return (int(first.get("target_w") or 0), int(first.get("target_h") or 0),
+                int(first.get("target_frames", 1) or 1))
+
+    @property
+    def _named_rows(self) -> int:
+        return len(self._rows) - (OTHER in self._rows)
+
     def _row(self, bucket) -> int:
         key = _bucket_key(bucket)
         row = self._rows.get(key)
         if row is None:
-            if len([k for k in self._rows if k != OTHER]) < self.max_buckets:
-                row = len([k for k in self._rows if k != OTHER])
+            row = self._named_rows
+            if row < self.max_buckets:
                 self._rows[key] = row
             else:
                 row = self.max_buckets
                 self._rows.setdefault(OTHER, row)
         return row
 
-    def _item_loss(self, pred, target, step_loss: torch.Tensor, items: int) -> torch.Tensor:
+    def _item_loss(self, pred, target, step_loss: torch.Tensor, items: int, loss_scale: int) -> torch.Tensor:
         if (
             isinstance(pred, torch.Tensor)
             and isinstance(target, torch.Tensor)
@@ -67,10 +72,12 @@ class BandObserver:
         ):
             self._kinds.add(MSE)
             diff = pred.detach().float() - target.detach().float()
-            return diff.pow(2).reshape(items, -1).mean(dim=1).to(self.device, torch.float64)
+            diff.square_()
+            return diff.reshape(items, -1).mean(dim=1).to(self.device, torch.float64)
         self._kinds.add(STEP_LOSS)
-        return step_loss.detach().to(self.device, torch.float64).reshape(()).expand(items)
+        return (step_loss.detach() * loss_scale).to(self.device, torch.float64).reshape(()).expand(items)
 
+    @torch.no_grad()
     def observe(
         self,
         timesteps: torch.Tensor,
@@ -80,8 +87,12 @@ class BandObserver:
         step_loss: torch.Tensor,
         bucket: tuple[int, ...],
         seconds: float,
+        loss_scale: int = 1,
     ) -> None:
-        """Adds one micro-batch: ``like.shape[0]`` items, each in the band of its noise fraction."""
+        """Adds one micro-batch: ``like.shape[0]`` items, each in the band of its noise fraction.
+
+        ``step_loss * loss_scale`` stands in for each item's loss when ``pred`` and ``target`` give
+        none per item (a step loss divided by the accumulation, scaled back)."""
         items = int(like.shape[0])
         values = timesteps.numel()
         if items < 1:
@@ -92,13 +103,10 @@ class BandObserver:
         fractions = noise_fraction_of(self.family, timesteps.detach(), like).to(self.device)
         fractions = fractions.reshape(items, -1).amax(dim=1).double()
         valid = (fractions >= 0) & (fractions <= 1)  # NaN is neither
-        index = band_index(torch.where(valid, fractions, torch.zeros_like(fractions)), self.band_count)
-        loss = self._item_loss(pred, target, step_loss, items)
-        zero = torch.zeros_like(loss)
-        share = float(seconds) / items
-        added = torch.stack(
-            [valid.double(), torch.where(valid, loss, zero), torch.where(valid, zero + share, zero)], dim=1
-        )
+        index = band_index(torch.where(valid, fractions, 0.0), self.band_count)
+        loss = self._item_loss(pred, target, step_loss, items, loss_scale)
+        counted = valid.double()
+        added = torch.stack([counted, torch.where(valid, loss, 0.0), counted * (float(seconds) / items)], dim=1)
         self._sums[self._row(bucket)].index_add_(0, index, added)
         self._outside.add_((~valid).sum())
 
@@ -142,7 +150,7 @@ class BandObserver:
             raise ValueError(f"the saved sums have {saved['bands']} bands, this observer {self.band_count}")
         self.flush()
         for key, row in saved["buckets"].items():
-            index = self.max_buckets if key == OTHER else len([k for k in self._rows if k != OTHER])
+            index = self.max_buckets if key == OTHER else self._named_rows
             if key != OTHER and index >= self.max_buckets:
                 raise ValueError(f"the saved sums have more than {self.max_buckets} buckets")
             self._rows[key] = index

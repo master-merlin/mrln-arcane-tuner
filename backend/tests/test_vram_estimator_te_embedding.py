@@ -116,6 +116,17 @@ def test_a_second_encoder_without_vocabulary_refuses_the_whole_row():
     assert _te_warnings(report) == [_REFUSAL.format(prefix="te2", missing="vocab_size")]
 
 
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), 0.5, 1.5, -3, 0])
+@pytest.mark.parametrize("field", ["vocab_size", "d_model"])
+def test_a_malformed_dimension_is_refused_like_a_missing_one(field, bad):
+    defn = _definition("wan21/definitions/wan21_t2v_14b.yaml")
+    defn.architecture_params = {**defn.architecture_params, f"te.{field}": bad}
+    report = _report(defn, {"te_quantization": "int8"})
+    assert report.caching_peak_mb == _peak(defn, "none")
+    missing = "vocab_size" if field == "vocab_size" else "hidden_size"
+    assert _te_warnings(report) == [_REFUSAL.format(prefix="te", missing=missing)]
+
+
 def test_the_first_encoder_without_vocabulary_is_the_one_named():
     defn = _definition("hunyuan_video15/definitions/hv15_480p_t2v.yaml")
     report = _report(defn, {"te_quantization": "int8"})
@@ -510,6 +521,27 @@ def test_an_encoder_the_count_cannot_read_is_reported_unpriced_not_raised():
     assert report["after_mb"] == report["before_mb"]
     assert "config" in report["unpriced"]
     assert report["savings_pct"] == 0
+
+
+@pytest.mark.parametrize("scheme", ["qint8", "qint4", "qfloat8", "int8_dynamic", "fp8_dynamic"])
+def test_a_scheme_the_estimator_does_not_price_is_reported_unpriced(scheme):
+    report = quantized_te_report_of_tiny_clip(scheme)
+    assert report["after_mb"] == report["before_mb"]
+    assert scheme in report["unpriced"]
+    assert report["savings_pct"] == 0
+
+
+@pytest.mark.parametrize("scheme", ["none", "bf16"])
+def test_an_unquantized_scheme_is_not_reported_unpriced(scheme):
+    report = quantized_te_report_of_tiny_clip(scheme)
+    assert report["after_mb"] == report["before_mb"]
+    assert "unpriced" not in report
+
+
+def quantized_te_report_of_tiny_clip(scheme: str) -> dict:
+    from app.engine.utils.vram_estimator import quantized_te_report
+
+    return quantized_te_report(_tiny_clip(), scheme)
 
 
 def test_only_one_function_prices_a_quantized_text_encoder():

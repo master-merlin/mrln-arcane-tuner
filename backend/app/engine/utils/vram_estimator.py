@@ -1333,9 +1333,12 @@ class TextEncoderConfigIncomplete(ValueError):
 
 
 def _positive_int(value: Any) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+    """``value`` as a positive whole number, or None: NaN, infinities and fractions count as unstated."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return int(value)
+    if isinstance(value, float) and not (math.isfinite(value) and value.is_integer()):
+        return None
+    return int(value) if value > 0 else None
 
 
 def _sub_config(config: dict[str, Any], name: str) -> dict[str, Any]:
@@ -1474,6 +1477,9 @@ def quantized_te_report(module: Any, scheme: str) -> dict[str, Any]:
         return {"before_mb": 0.0, "after_mb": 0.0, "savings_pct": 0}
     loaded_bpp = params[0].element_size()
     before_mb = sum(p.numel() * p.element_size() for p in params) / (1024 * 1024)
+    if scheme not in ("none", "bf16") and scheme not in _QUANT_BITS:
+        return {"before_mb": before_mb, "after_mb": before_mb, "savings_pct": 0,
+                "unpriced": f"scheme {scheme!r} has no priced bit width"}
     try:
         after_mb = quantized_te_mb(before_mb, te_unquantized_params_of(module), loaded_bpp, scheme)
     except (TextEncoderConfigIncomplete, AttributeError, NotImplementedError, TypeError) as exc:

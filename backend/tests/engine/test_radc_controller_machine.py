@@ -209,6 +209,46 @@ def test_an_open_trial_beyond_the_guard_cap_is_not_held():
     assert total_variation(controller.policy.probabilities, BASE) <= 1e-12
 
 
+def test_every_revert_restores_the_accepted_table_exactly():
+    """After several accepted updates (so the cap is not zero), a revert goes back to the
+    accepted table itself, not to a mixture the change bound clips on the way."""
+    passes, flushes = _long_stream(12)
+    controller = _controller()
+    _feed(controller, passes, flushes)
+    assert len(controller.get_state()["accepted"]) >= 2, "no accepted update: the cap would be zero"
+    g_passes, g_flushes = _guarded_stream(12, start=12)
+    reverts = 0
+    for record, flush in zip(g_passes, g_flushes):
+        accepted = controller.get_state()["accepted"][-1]["probabilities"]
+        decision = controller.on_validation(record, flush, record["step"])
+        if decision.action == "revert":
+            reverts += 1
+            assert list(controller.policy.probabilities) == accepted
+    assert reverts >= 1, "no revert: the check would be vacuous"
+
+
+def test_a_capped_revert_from_a_trial_far_from_base_lands_on_the_accepted_table():
+    """Accepted table well away from the base, the trial a little further: the cap (the accepted
+    table's distance) puts the trial out of bounds, and the revert must not first pull the trial
+    toward the base and then clip the way back by the change bound."""
+    accepted = [0.13656719728147967, 0.1963628893428531, 0.21643296896139888, 0.14217900070102382,
+                0.07737631925712114, 0.10601405810302776, 0.060837101977936334, 0.06423046437515935]
+    trial = [0.2188849535284762, 0.19911905850797065, 0.17417471746717517, 0.11425868996427296,
+             0.07801280800011341, 0.07966828794592934, 0.06722745300688193, 0.06865403157918039]
+    cap = total_variation(accepted, BASE)
+    assert total_variation(trial, BASE) > cap, "the trial is within the cap: vacuous"
+    assert total_variation(trial, accepted) <= Limits().max_change, "the trial broke the change bound"
+    state = _controller().get_state()
+    state.update(version=4, policy={"version": 4, "probabilities": trial},
+                 accepted=[{"version": 3, "probabilities": accepted}],
+                 trial={"version": 4, "parent": 3, "baseline": None, "passes": 1}, guard=True)
+    controller = RadcController.from_state(state)
+    action, reasons = controller._revert([], {}, cap, "cap")
+    assert (action, reasons) == ("revert", ("cap",))
+    assert list(controller.policy.probabilities) == accepted
+    assert controller.policy.version == 5
+
+
 def test_a_proposal_the_guard_caps_to_the_current_table_holds():
     passes, flushes = _guarded_stream(3)
     controller = _controller()

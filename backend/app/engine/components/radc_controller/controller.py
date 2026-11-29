@@ -294,7 +294,12 @@ class RadcController:
 
     def _revert(self, stages: list, evidence: dict, cap, reason: str) -> tuple[str, tuple[str, ...]]:
         stages.append("revert")
-        _, limits_hit = self._emit(self._last_accepted, self._policy.probabilities, cap)
+        # Anchored on the accepted table itself, which met every bound when it was accepted (the
+        # cap is its own distance from the base): it comes back exactly. Anchoring on the trial
+        # would first repair a trial beyond the cap toward the base, and the change bound measured
+        # from there could clip the way back to a mixture no pass ever validated. The trial was
+        # built from this table within the change bound, so the step back is within it too.
+        _, limits_hit = self._emit(self._last_accepted, self._last_accepted, cap)
         self._trial = None
         self._cooldown = COOLDOWN_PASSES
         evidence.update(candidate=list(self._last_accepted), limits=list(limits_hit))

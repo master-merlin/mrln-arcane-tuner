@@ -345,8 +345,8 @@ def test_a_resume_whose_controller_and_sampler_disagree_stops_naming_both_versio
     lifecycle = _radc_loop()
     controller, _ = _saved_controller(tmp_path / "saved", lifecycle)
     other = tuple([0.3] + [0.1] * 7)
-    folder = _checkpoint(tmp_path, lifecycle, controller=controller, sampler_policy=(4, other))
-    with pytest.raises(ValueError, match=r"RADC controller is at band table v1 and its noise sampler at band table v4"):
+    folder = _checkpoint(tmp_path, lifecycle, controller=controller, sampler_policy=(5, other))
+    with pytest.raises(ValueError, match=r"RADC controller is at band table v1 and its noise sampler at band table v5"):
         _resume(tmp_path, lifecycle, folder)
     (tmp_path / "b").mkdir()
     same_version = _checkpoint(tmp_path / "b", lifecycle, controller=controller, sampler_policy=(1, other))

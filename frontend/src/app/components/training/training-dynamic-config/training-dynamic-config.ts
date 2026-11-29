@@ -1398,14 +1398,29 @@ export class TrainingDynamicConfigComponent {
       // ALWAYS release the child's auto-save suppression, even if the
       // reset/patch above throws — a latched suppressAutoSave silently
       // disables every future auto-save (no template would ever be created).
-      setTimeout(() => {
-        this._isTemplateApplying = false;
-        this._seedingBlocked = false;
-        if (this.templateSelector) {
-          this.templateSelector.suppressAutoSave.set(false);
-        }
-      }, 1500);
+      this._releaseApplyGuardLater();
     }
+  }
+
+  /** Counts template/job applies: only the latest apply's timer releases the guard. */
+  private _applyGeneration = 0;
+
+  /**
+   * The one release of an apply's guard: 1.5 s after the latest apply (once its debounced
+   * valueChanges settle), the template guard, the seeding block and the selector's auto-save
+   * suppression are released. An earlier apply's timer releases nothing when a later apply
+   * started since; that later apply's own timer does.
+   */
+  private _releaseApplyGuardLater(): void {
+    const generation = ++this._applyGeneration;
+    setTimeout(() => {
+      if (generation !== this._applyGeneration) return;
+      this._isTemplateApplying = false;
+      this._seedingBlocked = false;
+      if (this.templateSelector) {
+        this.templateSelector.suppressAutoSave.set(false);
+      }
+    }, 1500);
   }
 
   /**
@@ -1642,13 +1657,7 @@ export class TrainingDynamicConfigComponent {
     // Re-normalize the adaptive knob dict from the freshly-patched control.
     this.adaptiveCard?.refreshFromControl();
 
-    setTimeout(() => {
-      this._isTemplateApplying = false;
-      this._seedingBlocked = false;
-      if (this.templateSelector) {
-        this.templateSelector.suppressAutoSave.set(false);
-      }
-    }, 1500);
+    this._releaseApplyGuardLater();
   }
 
   loadExternalConfig(config: TrainingConfig) {
@@ -1686,13 +1695,7 @@ export class TrainingDynamicConfigComponent {
     this.adaptiveCard?.refreshFromControl();
 
     // Release auto-save suppression after debounced valueChanges settle
-    setTimeout(() => {
-      this._isTemplateApplying = false;
-      this._seedingBlocked = false;
-      if (this.templateSelector) {
-        this.templateSelector.suppressAutoSave.set(false);
-      }
-    }, 1500);
+    this._releaseApplyGuardLater();
   }
   buildForm() {
     const schema = this.schema();

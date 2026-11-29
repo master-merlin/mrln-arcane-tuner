@@ -325,3 +325,21 @@ describe('TrainingDynamicConfig: a reset while a capabilities answer is in fligh
         expect(caps()).toBeNull();
     });
 });
+
+describe('TrainingDynamicConfig: overlapping template applies', () => {
+    beforeEach(() => vi.useFakeTimers());
+    afterEach(() => vi.useRealTimers());
+
+    it('the Default template timer does not release a later template guard', () => {
+        const { c } = build();
+        pickDefault(c);
+        vi.advanceTimersByTime(1000);
+        c.onTemplateApplied({ config: { logit_normal_mu: 0.3 }, isDefault: false });
+        vi.advanceTimersByTime(600); // 1600 ms
+        c.applyDefinitionDefaults(MOSS);
+        expect(value(c, 'logit_normal_sigma')).toBe(1.0); // still guarded
+        vi.advanceTimersByTime(1000); // 2600 ms
+        c.applyDefinitionDefaults(MOSS);
+        expect([value(c, 'logit_normal_mu'), value(c, 'logit_normal_sigma')]).toEqual([0.3, 0.95]);
+    });
+});

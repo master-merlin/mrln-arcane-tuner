@@ -215,6 +215,28 @@ describe('TrainingDynamicConfig — Default template reset keeps the form comple
             vi.useRealTimers();
         }
     });
+
+    it('a reset that throws does not release a later template guard early', () => {
+        vi.useFakeTimers();
+        try {
+            const c = build();
+            const selector = { suppressAutoSave: { set: vi.fn() } };
+            (c as unknown as { templateSelector: unknown }).templateSelector = selector;
+            const reset = vi.spyOn(c, 'resetFormToDefaults').mockImplementation(() => { throw new Error('boom'); });
+            const releases = () => selector.suppressAutoSave.set.mock.calls.filter(([v]) => v === false).length;
+
+            expect(() => c.onTemplateApplied({ config: {}, isDefault: true })).toThrow('boom');
+            reset.mockRestore();
+            vi.advanceTimersByTime(1000);
+            c.onTemplateApplied({ config: {}, isDefault: false });
+            vi.advanceTimersByTime(600); // 1600 ms: the first apply's timer is due, the second's is not
+            expect(releases()).toBe(0);
+            vi.advanceTimersByTime(1000); // 2600 ms
+            expect(releases()).toBe(1);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
 });
 
 /**

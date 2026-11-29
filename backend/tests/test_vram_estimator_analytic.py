@@ -123,7 +123,8 @@ class TestQuantCompatWarning:
             "te_quantization_backend": "te-backend",
         }
         VRAMEstimator.estimate(_defn(depth=19), config)
-        assert seen == ["model-backend", "te-backend"]
+        # The model's key twice: the scheme the weights row charges, then its compat warning.
+        assert seen == ["model-backend", "model-backend", "te-backend"]
 
 
 class TestFitHonesty:

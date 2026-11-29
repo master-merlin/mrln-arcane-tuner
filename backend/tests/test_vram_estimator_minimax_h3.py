@@ -119,9 +119,21 @@ def test_swapped_blocks_leave_the_device_budget():
 
 
 def test_swap_credit_follows_the_quantized_block_size():
+    """Each swapped block leaves at half its stated bf16 size, plus what int8 leaves unquantized
+    in it (norms, biases) at bf16: one byte per element more than the quantized size."""
+    from app.engine.utils.vram_estimator import _primary_inventory, _run_scheme
+
+    assert _run_scheme({"quantization": "int8"}) == "int8"
+    defn = registry.get_definition("minimax-h3-t2va")
+    inventory = _primary_inventory(defn)
+    group = next(g for g in defn.block_topology if (g["name"] if isinstance(g, dict) else g.name) == "transformer_blocks")
+    attr_path = group["attr_path"] if isinstance(group, dict) else group.attr_path
+    count = group["count"] if isinstance(group, dict) else group.count
+    per_block_mb = inventory.bytes_above("int8", 2, 1, prefix=f"{attr_path}.") / inventory.blocks(attr_path, count) / 2**20
+    assert 0 < per_block_mb < 1
     plain = _estimate(quantization="int8")
     swapped = _estimate(quantization="int8", block_swap_config={"transformer_blocks": 24})
-    assert plain.model_weights_mb - swapped.model_weights_mb == pytest.approx(12 * 1231 / 2)
+    assert plain.model_weights_mb - swapped.model_weights_mb == pytest.approx(12 * (1231 / 2 + per_block_mb))
 
 
 def test_swap_credit_uses_the_pipelines_rounding_and_every_stated_group():

@@ -218,14 +218,13 @@ def test_a_torchao_without_linear_activation_quantized_tensor_still_gives_every_
 
 # ── The quantized cache checks the torch and torchao versions ────────────
 
-import contextlib  # noqa: E402
 import copy  # noqa: E402
 import json  # noqa: E402
 import os  # noqa: E402
 import shutil  # noqa: E402
 from pathlib import Path  # noqa: E402
 
-from app.engine.factories import quantization as quantization_module  # noqa: E402
+from tests.support.structlog_capture import capture_structlog  # noqa: E402
 
 # What save_quantized wrote before it recorded the torchao version, captured from a real save and
 # never regenerated: a save run today writes the new format.
@@ -257,20 +256,6 @@ def _write_entry(path: str, metadata: dict | None) -> None:
         with open(os.path.join(path, "metadata.json"), "w") as f:
             json.dump(metadata, f)
     torch.save(_entry_module().state_dict(), os.path.join(path, "model.pt"))
-
-
-@contextlib.contextmanager
-def _captured_logs():
-    """Every structlog event of the quantization module; its proxy's cached bind is dropped so it
-    binds to the capture's processor list (see test_definition_stats_calibration_fit.py)."""
-    from structlog.testing import capture_logs
-
-    quantization_module.logger.__dict__.pop("bind", None)
-    try:
-        with capture_logs() as logs:
-            yield logs
-    finally:
-        quantization_module.logger.__dict__.pop("bind", None)
 
 
 def _metadata_case(case: str) -> dict | None:
@@ -316,7 +301,7 @@ def test_an_entry_of_unverified_versions_is_a_miss_before_any_tensor_is_read(cas
         safetensors.torch, "load_file", lambda *a, **k: reads.append("load_file") or real_load_file(*a, **k),
     )
 
-    with _captured_logs() as logs:
+    with capture_structlog() as logs:
         loaded = QuantizationFactory.load_quantized(_entry_module(), path, "int8")
     assert loaded is None, f"{case}: the entry was loaded"
     misses = [e for e in logs if e["event"] == "quantized_cache_invalidated"]

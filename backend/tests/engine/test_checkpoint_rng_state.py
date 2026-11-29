@@ -19,13 +19,13 @@ import numpy as np
 import pytest
 import torch
 import torch.nn as nn
-from structlog.testing import capture_logs
 
 from app.engine.components.checkpoints import (
     CheckpointManager,
     CheckpointUnreadable,
     checkpoint_resumable,
 )
+from tests.support.structlog_capture import capture_structlog
 
 
 def _snapshot() -> dict:
@@ -191,7 +191,7 @@ def test_more_saved_devices_than_present_restores_those_present(tmp_path, monkey
     folder = _save(tmp_path)
     calls = _stub_cuda(monkeypatch, count=1, saved=[])
 
-    with capture_logs() as logs:
+    with capture_structlog() as logs:
         _load(folder)
 
     assert [device for device, _ in calls] == [0]
@@ -204,7 +204,7 @@ def test_a_cpu_only_checkpoint_on_a_cuda_machine_leaves_cuda_alone(tmp_path, mon
     folder = _save(tmp_path)
     calls = _stub_cuda(monkeypatch, count=2, saved=_cuda_states(2))
 
-    with capture_logs() as logs:
+    with capture_structlog() as logs:
         _load(folder)
 
     assert calls == []
@@ -222,7 +222,7 @@ def test_a_cuda_stream_the_device_refuses_warns_and_restores_nothing(tmp_path, m
     _seed_streams(999)
     before = _snapshot()
 
-    with capture_logs() as logs:
+    with capture_structlog() as logs:
         _load(folder)
 
     assert _snapshot() == before
@@ -277,7 +277,7 @@ def test_a_malformed_file_warns_and_restores_nothing(tmp_path, broken):
     _seed_streams(999)
     before = _snapshot()
 
-    with capture_logs() as logs:
+    with capture_structlog() as logs:
         _load(folder)
 
     assert _snapshot() == before
@@ -289,7 +289,7 @@ def test_a_failed_capture_fails_nothing_else_and_is_logged(tmp_path, monkeypatch
         raise RuntimeError("no state")
 
     monkeypatch.setattr(torch, "get_rng_state", boom)
-    with capture_logs() as logs:
+    with capture_structlog() as logs:
         folder = _save(tmp_path)
     monkeypatch.undo()
 
@@ -323,7 +323,7 @@ def test_a_changed_seed_leaves_the_streams_alone_and_warns(tmp_path, current):
     _seed_streams(999)
     before = _snapshot()
 
-    with capture_logs() as logs:
+    with capture_structlog() as logs:
         _load(folder, current_config={"lora_name": "t", "seed": current})
 
     assert _snapshot() == before
@@ -337,7 +337,7 @@ def test_a_seed_set_on_an_unseeded_job_counts_as_changed(tmp_path):
     _seed_streams(999)
     before = _snapshot()
 
-    with capture_logs() as logs:
+    with capture_structlog() as logs:
         _load(folder, current_config={"lora_name": "t", "seed": 7})
 
     assert _snapshot() == before
@@ -362,7 +362,7 @@ def test_an_unchanged_seed_restores(tmp_path, saved_seed, current_config):
     expected = _draws()
 
     _seed_streams(999)
-    with capture_logs() as logs:
+    with capture_structlog() as logs:
         _load(folder, current_config=current_config)
 
     assert _draws() == expected
@@ -407,7 +407,7 @@ def test_a_checkpoint_without_the_file_warns_once_and_leaves_the_streams_alone(t
     _seed_streams(999)
     before = _snapshot()
 
-    with capture_logs() as logs:
+    with capture_structlog() as logs:
         _load(folder, current_config={"lora_name": "t", "seed": 42})
 
     assert _snapshot() == before

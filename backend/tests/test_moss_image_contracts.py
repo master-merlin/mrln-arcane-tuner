@@ -660,9 +660,8 @@ def test_moss_image_te_cache_multi_dataset(tmp_path):
 def test_moss_image_preview_defaults():
     """Verify 3.01: an UNSET field resolves to the definition's 50 / 3.0; an explicit value, 20 / 3.5
     included, is kept; the broadcast report names the executed steps and guidance."""
-    from structlog.testing import capture_logs
-
     from app.engine.models.base import SamplePromptConfig
+    from tests.support.structlog_capture import capture_structlog
 
     assert SamplePromptConfig().num_inference_steps is None and SamplePromptConfig().guidance_scale is None, (
         f"{MARK}: the schema must carry 'unset' as None, not a default that collides with an explicit value")
@@ -684,7 +683,7 @@ def test_moss_image_preview_defaults():
     assert legacy["num_inference_steps"] == 50 and legacy["guidance_scale"] == 3.0
 
     # The report is built from the same resolved config the sampler executes.
-    with capture_logs() as logs:
+    with capture_structlog() as logs:
         sampler._broadcast_sample(Path("s.png"), 0, 1, collides, raw_prompt="collides")
     event = next(e for e in logs if e["event"] == "sample_generated")
     assert (event["num_inference_steps"], event["guidance_scale"]) == (20, 3.5), (

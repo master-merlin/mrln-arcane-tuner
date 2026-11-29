@@ -21,12 +21,12 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 import torch.nn as nn
-from structlog.testing import capture_logs
 
 import app.engine.components.checkpoints as ckpt_mod
 from app.core.job import JobStatus
 from app.core.job_manager import JobManager
 from app.engine.components.checkpoints import CheckpointManager
+from tests.support.structlog_capture import capture_structlog
 
 
 # ── Fixtures / helpers ───────────────────────────────────────────────────
@@ -179,7 +179,7 @@ def test_auto_resume_skips_a_truncated_newest_checkpoint(tmp_path):
         patch.object(mgr, "_get_job_output_dir", return_value=str(run)),
         patch.object(mgr, "_schedule_auto_resume") as sched,
         patch.object(mgr, "_persist_status"),
-        capture_logs() as logs,
+        capture_structlog() as logs,
     ):
         mgr._maybe_auto_resume(job, "CUDA error: unknown error\ncudaErrorUnknown")
 

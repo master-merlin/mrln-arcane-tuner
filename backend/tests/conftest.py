@@ -91,6 +91,14 @@ def _isolate_test_logging():
     root.handlers = []
 
 
+@pytest.fixture
+def logging_restored():
+    """Undo a test's ``setup_logging`` call, cached logger binds included."""
+    from tests.support.structlog_capture import logging_restored_ctx
+
+    with logging_restored_ctx():
+        yield
+
 
 @pytest.fixture
 def mock_definition():

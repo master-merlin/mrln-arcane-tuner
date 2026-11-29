@@ -958,6 +958,7 @@ class PipelineTrainMixin:
                     # had frozen and starts the narrowing over.
                     adaptive_state=_ctl.get_state() if _ctl is not None else None,
                     optimizer_param_names=getattr(self, "_optimizer_param_names", None),
+                    radc_controller_state=self._radc_checkpoint_state(),
                 )
                 self.logger.info("soft_stop_checkpoint_saved", step=completed)
                 self._soft_stop_exit = True
@@ -1540,6 +1541,7 @@ class PipelineTrainMixin:
                 else None
             ),
             optimizer_param_names=getattr(self, "_optimizer_param_names", None),
+            radc_controller_state=self._radc_checkpoint_state(),
         )
         self._emit_status("Training")
 
@@ -1598,6 +1600,7 @@ class PipelineTrainMixin:
             cache_manifest=self._build_cache_manifest(),
             adaptive_state=controller.get_state() if controller is not None else None,
             optimizer_param_names=getattr(self, "_optimizer_param_names", None),
+            radc_controller_state=self._radc_checkpoint_state(),
         )
 
     # ── File-based IPC helpers ────────────────────────────────────────

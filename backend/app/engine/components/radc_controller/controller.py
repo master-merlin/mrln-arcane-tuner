@@ -175,6 +175,15 @@ class RadcController:
         self._accepted.append({"version": policy.version, "probabilities": list(policy.probabilities)})
         del self._accepted[:-KEEP_ACCEPTED]
 
+    def adopt(self, policy: BandPolicy) -> None:
+        """Takes ``policy`` (a resumed sampler's table) as the accepted table at its version,
+        through the one emit path; a table the constraints must repair gets the next version."""
+        table = tuple(float(p) for p in policy.probabilities)
+        self._version = max(self._version, int(policy.version))
+        emitted, _ = self._emit(table, table, None, keep_version=int(policy.version))
+        self._accepted = []
+        self._accept(emitted)
+
     @property
     def _last_accepted(self) -> tuple[float, ...]:
         return tuple(self._accepted[-1]["probabilities"])

@@ -11,6 +11,7 @@ from app.engine.components.radc_controller.log import (
     LOG_NAME,
     LOG_SCHEMA,
     append_decision,
+    append_event,
     line_for_job_log,
     read_decisions,
 )
@@ -93,6 +94,14 @@ def test_a_truncated_or_newer_line_is_skipped_and_counted(tmp_path):
     lines, skipped = read_decisions(str(tmp_path))
     assert [line["step"] for line in lines] == [100, 200, 300]
     assert skipped == 2
+
+
+def test_an_event_line_is_stored_beside_the_decisions(tmp_path):
+    assert append_decision(str(tmp_path), Decision(100, "hold", 3, ("cooldown",), {}, None), POLICY) is None
+    assert append_event(str(tmp_path), {"event": "resume", "step": 100}) is None
+    lines, skipped = read_decisions(str(tmp_path))
+    assert skipped == 0
+    assert lines[1] == {"schema": LOG_SCHEMA, "event": "resume", "step": 100}
 
 
 def test_a_missing_log_reads_as_empty(tmp_path):

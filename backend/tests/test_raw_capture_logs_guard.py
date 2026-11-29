@@ -38,11 +38,13 @@ def test_the_scan_flags_both_shapes_and_ignores_prose():
 
 
 def test_no_test_uses_capture_logs_outside_the_shared_capture():
+    # Only a file that names ``capture_logs`` can use it; the ast scan then rules out prose.
     offenders = [
         f"{rel}:{line}"
         for path in sorted(_TESTS.rglob("*.py"))
         if (rel := path.relative_to(_TESTS).as_posix()) not in _ALLOWED
-        for line in raw_capture_uses(path.read_text(encoding="utf-8"))
+        and "capture_logs" in (text := path.read_text(encoding="utf-8"))
+        for line in raw_capture_uses(text)
     ]
     assert offenders == [], (
         "raw structlog capture_logs reads an empty log after an earlier logging reconfiguration; "

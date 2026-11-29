@@ -15,7 +15,7 @@ from structlog.testing import capture_logs
 from app.core.logger import setup_logging
 from app.engine.factories import quantization as quantization_module
 from app.engine.utils import vram_estimator
-from tests.support.structlog_capture import capture_structlog, logging_restored_ctx
+from tests.support.structlog_capture import capture_structlog, drop_cached_binds, logging_restored_ctx
 
 _ESTIMATOR = vram_estimator.logger
 _QUANTIZATION = quantization_module.logger
@@ -66,8 +66,7 @@ def test_the_restore_teardown_leaves_no_module_logger_stranded():
     back, and would pass with no cleanup at all; so any bind an earlier test
     left is dropped first, then the window reconfigures, then each proxy binds.
     """
-    for proxy in (_ESTIMATOR, _QUANTIZATION):
-        proxy.__dict__.pop("bind", None)
+    drop_cached_binds()
 
     with logging_restored_ctx():
         setup_logging(include_file_handler=False)

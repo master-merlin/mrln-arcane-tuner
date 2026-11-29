@@ -86,16 +86,8 @@ def test_the_estimate_log_is_captured_across_a_logging_reconfiguration(
 ):
     """The assertion above reads the log, so the capture must not be luck.
 
-    ``setup_logging`` runs with ``cache_logger_on_first_use=True``
-    (app/core/logger.py:234), so the estimator's module logger freezes a bound
-    logger — and the processor LIST INSTANCE configured at that moment — the
-    first time anything logs in the process (structlog/_config.py:385-389).
-    ``capture_logs`` installs itself by refilling the CURRENTLY configured list
-    in place (structlog/testing.py:86-93), while ``configure(processors=...)``
-    rebinds ``_CONFIG.default_processors`` to a NEW list
-    (structlog/_config.py:246-247). A reconfiguration therefore strands the
-    capture, and which xdist worker that happens in is luck — which is how
-    LANE-111's CI red arose while the same file passed locally.
+    End to end through the estimator: a reconfiguration after its logger first
+    logged must not empty the capture (mechanism: tests/support/structlog_capture.py).
     """
     defn = registry._definitions[_DEF]
     VRAMEstimator.estimate(defn, dict(_CONFIG))  # freezes the module logger's bind
@@ -117,12 +109,9 @@ def test_a_reconfiguration_inside_the_capture_window_loses_the_event(
 
     The test above reconfigures BEFORE the capture, and dropping the proxy's
     cached ``bind`` repairs that. Reconfiguring AFTER the capture is installed
-    cannot be repaired from inside ``capture_structlog``, by construction:
-    ``capture_logs`` installs itself by refilling the CURRENTLY configured
-    processor list IN PLACE (structlog/testing.py:86-93), while
-    ``configure(processors=...)`` rebinds ``_CONFIG.default_processors`` to a
-    NEW list (structlog/_config.py:246-247) — so the reconfiguration orphans
-    the capture list AFTER it was installed, and nothing done before the
+    cannot be repaired from inside ``capture_structlog``, by construction: the
+    reconfiguration orphans the capture's list AFTER it was installed (see
+    tests/support/structlog_capture.py), and nothing done before the
     capture can reach forward to it. Repairing it would mean monkeypatching
     ``structlog.configure`` for the duration of every capture.
 

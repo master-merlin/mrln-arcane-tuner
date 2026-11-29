@@ -33,31 +33,26 @@ from typing import Any
 import structlog
 from structlog.testing import capture_logs
 
+from app.core.logger import _NOISY_DOWNLOAD_LOGGERS
+
 _PROXY_TYPE = type(structlog.get_logger())
 
 
-def _drop_bind(proxy: Any) -> bool:
-    return proxy.__dict__.pop("bind", None) is not None
-
-
-def drop_cached_binds(also: Iterable[Any] = ()) -> int:
+def drop_cached_binds(also: Iterable[Any] = ()) -> None:
     """Forget the cached ``bind`` of every module-level proxy, and of each in ``also``.
 
     Each proxy then binds again, on its next log call, against whatever
-    processor list is configured at that moment. Returns how many binds it
-    dropped.
+    processor list is configured at that moment.
     """
-    proxies: dict[int, Any] = {}
     for module in list(sys.modules.values()):
         namespace = getattr(module, "__dict__", None)
         if not isinstance(namespace, dict):
             continue
         for value in list(namespace.values()):
             if type(value) is _PROXY_TYPE:
-                proxies[id(value)] = value
+                value.__dict__.pop("bind", None)
     for proxy in also:
-        proxies[id(proxy)] = proxy
-    return sum(_drop_bind(proxy) for proxy in proxies.values())
+        proxy.__dict__.pop("bind", None)
 
 
 @contextlib.contextmanager
@@ -84,10 +79,7 @@ _LEVELS_SETUP_LOGGING_MOVES = (
     "uvicorn.access",
     "uvicorn.error",
     "fastapi",
-    "filelock",
-    "urllib3",
-    "hf_xet",
-    "websockets",
+    *_NOISY_DOWNLOAD_LOGGERS,
 )
 # ``setup_logging`` also empties these three loggers' own handler lists and
 # forces ``propagate`` (app/core/logger.py).
@@ -103,12 +95,9 @@ def logging_restored_ctx() -> Iterator[None]:
     rebinds structlog's global config, and a test that leaves any of those
     moved would silently change every later test in this worker.
 
-    The cached binds are the subtle part. Restoring the config rebinds the
-    default processors to the ORIGINAL list, while a module proxy that logged
-    during the test still holds a bind made against the list that was live
-    then. The next ORDINARY ``capture_logs`` refills the configured list in
-    place and comes back EMPTY, because the proxy still logs through the
-    abandoned list. So the teardown drops the binds too.
+    It drops the cached binds last: a proxy that logged during the test would
+    otherwise stay on the abandoned list (see the module docstring), and a
+    later ordinary ``capture_logs`` would read empty.
 
     Exposed as a context manager (not only as a fixture) so that the teardown
     happens INSIDE a test and can therefore be asserted on.

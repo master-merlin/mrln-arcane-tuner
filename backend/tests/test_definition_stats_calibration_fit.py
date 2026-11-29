@@ -16,11 +16,9 @@ device, not the seam): a 96 GB card with 41 GB held.
 from __future__ import annotations
 
 import contextlib
-import logging
 from types import SimpleNamespace
 
 import pytest
-import structlog
 from structlog.testing import capture_logs
 
 from app.core.logger import setup_logging
@@ -29,6 +27,7 @@ from app.core.system_monitor import SystemMonitor
 from app.engine.models.registry import registry
 from app.engine.utils import vram_estimator as _vram_estimator_module
 from app.engine.utils.vram_estimator import VRAMEstimator
+from tests.support.structlog_capture import logging_restored_ctx
 
 _DEF = "sdxl_base_1.0"
 _CONFIG = {"quantization": "none"}
@@ -118,80 +117,6 @@ def test_the_preflight_estimate_still_judges_fit_against_free_memory(card_held_b
     lines = _estimate_lines(logs)
     assert lines, "the vram_estimate event escaped the capture"
     assert lines[0]["fits"] is False
-
-
-# Every logger whose LEVEL ``setup_logging`` moves: ``config_log_level``
-# (app/core/logger.py:146-162, root + uvicorn* + fastapi) and
-# ``_quiet_noisy_loggers`` (app/core/logger.py:173-176, the download libraries).
-# Restoring only root would leave those thresholds raised for the rest of the
-# worker, so a later test asserting on a filelock/urllib3/websockets INFO line
-# would read an empty log for no reason of its own.
-_LEVELS_SETUP_LOGGING_MOVES = (
-    "",
-    "uvicorn",
-    "uvicorn.access",
-    "uvicorn.error",
-    "fastapi",
-    "filelock",
-    "urllib3",
-    "hf_xet",
-    "websockets",
-)
-# ``setup_logging`` also empties these three loggers' own handler lists and
-# forces ``propagate`` (app/core/logger.py:298-301).
-_UVICORN_LOGGERS = ("uvicorn", "uvicorn.access", "uvicorn.error")
-
-
-@contextlib.contextmanager
-def logging_restored_ctx():
-    """Undo everything ``setup_logging`` touches, including the cached bind.
-
-    It REPLACES root's handler list (app/core/logger.py:243), moves the level of
-    every logger in ``_LEVELS_SETUP_LOGGING_MOVES``, empties the uvicorn
-    loggers' handlers, and rebinds structlog's global config — and a test that
-    leaves any of those moved would silently change every later test in this
-    worker.
-
-    The cached bind is the subtle one. Restoring the config rebinds
-    ``_CONFIG.default_processors`` to the ORIGINAL list
-    (structlog/_config.py:246-247), while the estimator proxy still holds a bind
-    made against the list that was live during the test. The next ORDINARY
-    ``capture_logs`` — in any test written before this file, which does no
-    bind-dropping of its own — refills the configured list in place
-    (structlog/testing.py:86-93) and comes back EMPTY, because the proxy is
-    still logging through the abandoned list. So the teardown drops the bind
-    too, which is what ``test_an_ordinary_capture_after_this_fixture_still_sees_the_event``
-    pins. The proxy repaired is the one this file's tests bind; a test that
-    binds another module's proxy under this fixture must drop that one as well.
-
-    Exposed as a context manager (not only as a fixture) so that the teardown
-    happens INSIDE a test and can therefore be asserted on.
-    """
-    config = structlog.get_config()
-    root = logging.getLogger()
-    handlers = root.handlers[:]
-    levels = {name: logging.getLogger(name).level for name in _LEVELS_SETUP_LOGGING_MOVES}
-    uvicorn_state = {
-        name: (logging.getLogger(name).handlers[:], logging.getLogger(name).propagate)
-        for name in _UVICORN_LOGGERS
-    }
-    try:
-        yield
-    finally:
-        structlog.configure(**config)
-        root.handlers = handlers
-        for name, level in levels.items():
-            logging.getLogger(name).setLevel(level)
-        for name, (uv_handlers, propagate) in uvicorn_state.items():
-            uv_log = logging.getLogger(name)
-            uv_log.handlers, uv_log.propagate = uv_handlers, propagate
-        _drop_cached_bind()
-
-
-@pytest.fixture
-def logging_restored():
-    with logging_restored_ctx():
-        yield
 
 
 def test_the_estimate_log_is_captured_across_a_logging_reconfiguration(

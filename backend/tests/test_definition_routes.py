@@ -142,3 +142,30 @@ def test_create_definition_accepts_valid_family(client, cleanup_definition_artif
     assert resp.status_code == 200, resp.text
     yaml_path = FAMILIES_DIR / "sdxl" / "definitions" / f"{marker_id}.yaml"
     assert yaml_path.exists()
+
+
+def test_estimate_vram_does_not_run_on_the_event_loop(client, monkeypatch):
+    """The estimate builds a meta-device parameter inventory: it must leave the event loop."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from app.engine.models.registry import registry
+    from app.engine.utils.vram_estimator import VRAMEstimator, VRAMReport
+
+    seen: dict[str, bool] = {}
+
+    def estimate(definition, config, *args, **kwargs):
+        try:
+            asyncio.get_running_loop()
+            seen["loop_running"] = True
+        except RuntimeError:
+            seen["loop_running"] = False
+        return VRAMReport(model_weights_mb=7.0)
+
+    def_id = "__estimate_vram_loop_test"
+    monkeypatch.setitem(registry._definitions, def_id, SimpleNamespace(id=def_id, family="sdxl"))
+    monkeypatch.setattr(VRAMEstimator, "estimate", staticmethod(estimate))
+    resp = client.post("/api/jobs/estimate-vram", json={"definition_id": def_id, "config": {}})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["model_weights_mb"] == 7
+    assert seen == {"loop_running": False}

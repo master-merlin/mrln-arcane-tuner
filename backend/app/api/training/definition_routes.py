@@ -187,7 +187,8 @@ async def estimate_vram(request: VRAMEstimateRequest):
             status_code=404, detail=f"Definition '{request.definition_id}' not found"
         )
 
-    report = VRAMEstimator.estimate(defn, request.config)
+    # The estimate builds the transformer's parameter inventory on the meta device: off the loop.
+    report = await asyncio.to_thread(VRAMEstimator.estimate, defn, request.config)
     return report.to_dict()
 
 

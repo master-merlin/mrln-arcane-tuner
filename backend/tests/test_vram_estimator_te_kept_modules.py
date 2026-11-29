@@ -120,10 +120,10 @@ def test_an_unquantized_encoder_is_charged_as_before():
 
 
 def test_the_formula_version_moved_with_the_kept_share():
-    assert VRAM_FORMULA_VERSION == 5
+    assert VRAM_FORMULA_VERSION == 6
 
 
-@pytest.mark.parametrize(("stamp", "applied"), [(4, False), (5, True)])
+@pytest.mark.parametrize(("stamp", "applied"), [(5, False), (6, True)])
 def test_calibration_of_another_formula_version_is_dropped(stamp, applied, monkeypatch):
     import app.core.system_monitor as sysmon
     from app.core.stats import definition_stats_service as svc

@@ -497,7 +497,12 @@ _CALIB_MAX = 4.0
 #: The weights row and the block-swap credit likewise charge what a quantized
 #: transformer keeps unquantized (its ``_keep_in_fp32_modules``) at float32:
 #: 2.38 B parameters on Kandinsky 5 Pro.
-VRAM_FORMULA_VERSION = 5
+#: v6 — every quantized text encoder's input embedding (``vocab_size ×
+#: hidden_size``, no Linear) is charged at its loaded precision, whatever its
+#: class, not T5/UMT5's only (Qwen3 at int8: 371 MB more). An encoder whose
+#: config states no vocabulary or width is budgeted at its loaded size with a
+#: warning, and an encoder the job trains is never priced quantized.
+VRAM_FORMULA_VERSION = 6
 
 #: Bytes per parameter of a module the transformer declares in ``_keep_in_fp32_modules``:
 #: diffusers loads it in float32 whatever ``torch_dtype`` the loader asks for, and the

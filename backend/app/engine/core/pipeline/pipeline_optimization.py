@@ -1030,24 +1030,24 @@ class PipelineOptimizationMixin:
                     ),
                 )
 
-            # Recreate LR scheduler for remaining steps so cosine/linear
-            # decay correctly over the remaining training period.
-            # Without this, the scheduler has num_training_steps=total but
-            # only steps through remaining, traversing only a fraction of
-            # the curve (e.g. 25% of cosine → barely decays).
+            # The schedule the run's settings name, over all its steps, continued at the
+            # first step this start trains: each step gets the learning rate the unbroken
+            # run gives it, warmup is never repeated, and a run extended past its old end
+            # carries on along the longer curve. Built from the settings rather than kept
+            # as restored, because the restored scheduler's lr is the one its own
+            # (possibly shorter) curve set after the checkpoint's last step.
             if first_step > 0 and self.lr_scheduler is not None:
                 max_steps = int(self.config.get("max_train_steps", 1000))
-                remaining = max(max_steps - first_step, 1)
                 warmup = int(self.config.get("lr_warmup_steps", 0))
                 sched_type = self.config.get("lr_scheduler", "constant")
                 self.lr_scheduler = LRSchedulerFactory.create(
-                    sched_type, self.optimizer, warmup, remaining,
+                    sched_type, self.optimizer, warmup, max_steps, first_step=first_step,
                 )
                 self.logger.info(
-                    "scheduler_recreated_for_resume",
+                    "scheduler_continued_for_resume",
                     scheduler=sched_type,
-                    remaining_steps=remaining,
-                    resumed_step=self.global_step,
+                    total_steps=max_steps,
+                    first_step=first_step,
                 )
 
             self._resume_noise_sampler(resume_path)

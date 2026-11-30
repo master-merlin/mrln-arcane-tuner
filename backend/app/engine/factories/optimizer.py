@@ -146,26 +146,35 @@ class LRSchedulerFactory:
         optimizer: torch.optim.Optimizer,
         num_warmup_steps: int,
         num_training_steps: int,
+        first_step: int = 0,
         **kwargs
     ) -> Any:
+        """``first_step`` > 0 starts the schedule at that step (a resume), from the base
+        learning rate (``initial_lr``) an earlier scheduler on the optimizer recorded."""
         logger.debug("creating_scheduler", type=scheduler_type, warmup=num_warmup_steps)
-        
+        last_epoch = first_step - 1
+        if first_step > 0:
+            for group in optimizer.param_groups:
+                group.setdefault("initial_lr", group["lr"])
+
         try:
             from transformers import (
-                get_cosine_schedule_with_warmup, 
-                get_constant_schedule_with_warmup, 
+                get_cosine_schedule_with_warmup,
+                get_constant_schedule_with_warmup,
                 get_linear_schedule_with_warmup
             )
-            
+
             if scheduler_type == "cosine":
-                return get_cosine_schedule_with_warmup(optimizer, num_warmup_steps, num_training_steps)
+                return get_cosine_schedule_with_warmup(
+                    optimizer, num_warmup_steps, num_training_steps, last_epoch=last_epoch
+                )
             elif scheduler_type == "linear":
-                return get_linear_schedule_with_warmup(optimizer, num_warmup_steps, num_training_steps)
-            elif scheduler_type == "constant":
-                return get_constant_schedule_with_warmup(optimizer, num_warmup_steps)
-            
-            # Default
-            return get_constant_schedule_with_warmup(optimizer, num_warmup_steps)
+                return get_linear_schedule_with_warmup(
+                    optimizer, num_warmup_steps, num_training_steps, last_epoch=last_epoch
+                )
+
+            # constant, and the default
+            return get_constant_schedule_with_warmup(optimizer, num_warmup_steps, last_epoch=last_epoch)
             
         except ImportError:
             logger.error("transformers_library_missing_no_scheduler")

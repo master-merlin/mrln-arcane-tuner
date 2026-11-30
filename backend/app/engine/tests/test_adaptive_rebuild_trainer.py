@@ -715,9 +715,12 @@ def test_train_loop_acts_on_the_rebuild_request():
     # before it is emitted; the flag is what run_trainer and the block after
     # the loop read to skip the final save.
     assert hook < act < save < notify < flag
-    # The loop leaves on the flag, and still inside the rebuild block — a break
-    # that landed after the periodic save would write a second checkpoint.
-    assert flag < src.index("break", flag) < src.index("save_every > 0 and step > 0")
+    # The periodic save skips a step the rebuild exit saved (one checkpoint), and the
+    # loop leaves on the flag after the step's due sample, which the relaunch never makes.
+    periodic = src.index("save_every > 0 and step > 0")
+    assert "not self._rebuild_exit" in src[flag:periodic]
+    sample = src.index("self.sampler.generate_samples(step)")
+    assert periodic < sample < src.index("if self._rebuild_exit:\n                break", sample)
     # Save AND announcement inside one try, with the exit flag outside it: if
     # the backend never learns about the rebuild, exiting would end the job
     # with no final LoRA and nothing to relaunch it.

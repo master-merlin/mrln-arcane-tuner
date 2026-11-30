@@ -95,6 +95,7 @@ class _Trainer(StubLoop, PipelineOptimizationMixin):
         sampler: Any = None,
         logger_component: Any = None,
         lr_scheduler: str = "constant",
+        warmup: int = 0,
         validation_every: int | None = None,
     ) -> None:
         self.logger = MagicMock()
@@ -108,7 +109,7 @@ class _Trainer(StubLoop, PipelineOptimizationMixin):
             "noise_offset": 0.0,
             "lora_name": "t",
             "lr_scheduler": lr_scheduler,
-            "lr_warmup_steps": 0,
+            "lr_warmup_steps": warmup,
         }
         self.inventory = [{"id": 0}]
         self.device = torch.device("cpu")
@@ -117,7 +118,7 @@ class _Trainer(StubLoop, PipelineOptimizationMixin):
         self.scaler = torch.amp.GradScaler("cpu", enabled=False)
         self._model = tiny_lora()
         self.optimizer = torch.optim.SGD([p for p in self._model.parameters() if p.requires_grad], lr=1e-3)
-        self.lr_scheduler = LRSchedulerFactory.create(lr_scheduler, self.optimizer, 0, max_steps)
+        self.lr_scheduler = LRSchedulerFactory.create(lr_scheduler, self.optimizer, warmup, max_steps)
         self.ema_handler = None
         self.global_step = 0
         self.sampler = sampler
@@ -142,6 +143,8 @@ class _Trainer(StubLoop, PipelineOptimizationMixin):
             self.config["validation_every_n_steps"] = validation_every
             self._validation_split = object()
         self._trained = trained
+        # The learning rate each trained step used, beside ``trained``.
+        self.lrs: list[float] = []
         self._stop_at = stop_at
         self._kill_at = kill_at
         # The trace's length at each save, by the folder the save wrote.
@@ -178,6 +181,7 @@ class _Trainer(StubLoop, PipelineOptimizationMixin):
     def forward_pass(self, noisy_input, timesteps, text_emb, batch):
         if self._kill_at is not None and self.global_step == self._kill_at:
             raise _Killed()
+        self.lrs.append(self.optimizer.param_groups[0]["lr"])
         return super().forward_pass(noisy_input, timesteps, text_emb, batch)
 
 
@@ -257,6 +261,7 @@ class _Session:
     held: dict[str, int]  # the trace's length at each save, by folder
     observed: dict[str, list] | None  # with the matching kwargs only
     lora: dict[str, torch.Tensor]
+    lrs: tuple[float, ...]  # the learning rate of every step it trained
 
     def copy(self, tmp_path: Path) -> Path:
         """A copy of the run folder, for a test that resumes into it."""
@@ -271,6 +276,8 @@ ROUTE_RUNS: dict[str, tuple[dict, str | None]] = {
     "crash auto-resume": ({"kill_at": 5}, None),
     "soft stop": ({"stop_at": 5}, "checkpoint-000004"),
     "rebuild relaunch": ({"rebuild_at": 4}, "checkpoint-000004"),
+    # A rebuild at a step whose sample is due, and that is a periodic save too.
+    "rebuild relaunch, sample due": ({"rebuild_at": 3}, "checkpoint-000003"),
     "finished, then extended": ({}, "final"),
 }
 ROUTES = list(ROUTE_RUNS)
@@ -290,7 +297,8 @@ def sessions(tmp_path_factory):
             t = _Trainer(out, trained=trained, **extra, **kwargs)
             _train(t)
             cache[key] = _Session(
-                out, tuple(trained), dict(t.held), _observed(t) if matching else None, _lora(t)
+                out, tuple(trained), dict(t.held), _observed(t) if matching else None, _lora(t),
+                tuple(t.lrs),
             )
         return cache[key]
 
@@ -324,6 +332,7 @@ EXPECTED = {
     "crash auto-resume": ([0, 1, 2, 3], [4, 5, 6, 7]),
     "soft stop": ([0, 1, 2, 3, 4], [5, 6, 7]),
     "rebuild relaunch": ([0, 1, 2, 3, 4], [5, 6, 7]),
+    "rebuild relaunch, sample due": ([0, 1, 2, 3], [4, 5, 6, 7]),
     "finished, then extended": (list(range(8)), [8, 9, 10, 11]),
 }
 
@@ -437,25 +446,42 @@ def test_a_60_step_run_resumed_from_its_step_30_checkpoint_logs_32_to_60(tmp_pat
 
 
 @pytest.mark.parametrize("folder, max_steps", [("checkpoint-000003", MAX_STEPS), ("final", 12)])
-def test_the_resumed_schedule_spans_the_steps_left(tmp_path, sessions, folder, max_steps):
-    out = sessions(lr_scheduler="cosine").copy(tmp_path)
-    second = _Trainer(out, trained=[], max_steps=max_steps, lr_scheduler="cosine")
-    second.config["resume_from_checkpoint"] = str(out / folder)
-    real_create = LRSchedulerFactory.create
-    spans: list[int] = []
-
-    def create(scheduler_type, optimizer, num_warmup_steps, num_training_steps, **kw):
-        spans.append(num_training_steps)
-        return real_create(scheduler_type, optimizer, num_warmup_steps, num_training_steps, **kw)
-
-    with patch.object(LRSchedulerFactory, "create", side_effect=create):
-        second._resume_if_needed()
-    scheduler = second.lr_scheduler
-    before = scheduler.last_epoch  # counts the scheduler's steps
+def test_the_resumed_schedule_continues_the_full_length_schedule(tmp_path, sessions, folder, max_steps):
+    """A resume trains each step at the learning rate an unbroken run of its length uses there:
+    a finished run extended to 12 continues on the 12-step curve, not on a new one over 4 steps."""
+    out = sessions(lr_scheduler="cosine", warmup=2).copy(tmp_path)
+    second = _resumed(out, folder, trained=[], max_steps=max_steps, lr_scheduler="cosine", warmup=2)
     _train(second)
 
-    assert spans == [4]
-    assert scheduler.last_epoch - before == 4
+    unbroken = sessions(lr_scheduler="cosine", warmup=2, max_steps=max_steps)
+    assert second.lrs == list(unbroken.lrs[max_steps - 4:])
+
+
+# (warmup, the first session's kwargs, the folder the resume takes)
+SCHEDULE_RESUMES = {
+    "soft stop after the first step, mid-warmup": (2, {"stop_at": 1}, "checkpoint-000000"),
+    "periodic checkpoint mid-warmup": (5, {}, "checkpoint-000003"),
+    "periodic checkpoint mid-decay": (2, {}, "checkpoint-000006"),
+}
+
+
+@pytest.mark.parametrize("schedule", ["linear", "cosine"])
+@pytest.mark.parametrize("case", list(SCHEDULE_RESUMES))
+def test_a_resumed_schedule_continues_the_unbroken_runs_learning_rate(tmp_path, sessions, schedule, case):
+    warmup, first_kwargs, folder = SCHEDULE_RESUMES[case]
+    kwargs = {"lr_scheduler": schedule, "warmup": warmup}
+    unbroken = sessions(**kwargs)
+    first = sessions(**kwargs, **first_kwargs)
+    out = first.copy(tmp_path)
+
+    second = _resumed(out, folder, trained=[], **kwargs)
+    _train(second)
+
+    assert (unbroken.lrs[0], unbroken.lrs[warmup]) == (0.0, 1e-3)  # warms up, then decays
+    assert unbroken.lrs[-1] < unbroken.lrs[warmup]
+    assert list(first.lrs[: first.held[folder]]) + second.lrs == list(unbroken.lrs)
+    got = _lora(second)
+    assert all(torch.equal(unbroken.lora[name], got[name]) for name in got)
 
 
 @pytest.mark.parametrize("folder, max_steps, offset", [

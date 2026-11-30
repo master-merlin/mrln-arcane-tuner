@@ -1497,12 +1497,15 @@ class PipelineTrainMixin:
                     # the UI sees must not be a save that already finished.
                     self.logger_component.resume_step_timer()
                     self._emit_status("Training")
-                if self._rebuild_exit:
-                    break
+                # The loop leaves after this step's sample and epoch hook (below): the
+                # relaunch trains the next step, so what is due at this one is done here.
 
-            # 8. Periodic save
+            # 8. Periodic save (the rebuild exit's checkpoint is this step's one save)
             save_every = int(self.config.get("save_every_n_steps", 0))
-            if save_every > 0 and step > 0 and step % save_every == 0:
+            if (
+                not self._rebuild_exit
+                and save_every > 0 and step > 0 and step % save_every == 0
+            ):
                 self.logger.info("periodic_checkpoint_saving", step=step)
                 self._emit_status("Saving Checkpoint")
                 self.logger_component.pause_step_timer()
@@ -1549,6 +1552,9 @@ class PipelineTrainMixin:
             if step > 0 and step % steps_per_epoch == 0:
                 epoch_num = step // steps_per_epoch
                 self.on_epoch_end(epoch_num)
+
+            if self._rebuild_exit:
+                break
 
             # 10. Profiler window complete → write report and stop early
             #     (a profile run does not need to train to completion).

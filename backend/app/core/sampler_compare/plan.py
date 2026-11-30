@@ -13,8 +13,15 @@ import psutil
 from app.engine.strategies.timestep_keys import NOISE_SAMPLER_KEYS, TIMESTEP_KEYS
 
 BACKEND = Path(__file__).resolve().parents[3]
-# What an arm may set, and what no run takes from the reference job: the sampler's keys.
-ARM_KEYS = frozenset(TIMESTEP_KEYS) | frozenset(NOISE_SAMPLER_KEYS)
+# The opt-in controller's run-config keys: each a bool.
+CONTROLLER_KEYS = ("radc_controller_enabled",)
+# What an arm may set, and what no run takes from the reference job: the sampler's keys and the
+# controller's.
+ARM_KEYS = frozenset(TIMESTEP_KEYS) | frozenset(NOISE_SAMPLER_KEYS) | frozenset(CONTROLLER_KEYS)
+# An arm directive, never a run-config key: the arm's band table is the family's own band shares,
+# resolved before any run (``facts``) and trained as ``band_table``.
+SEED_KEY = "band_table_seed"
+FAMILY_SEED = "family"
 
 CONFIG_VERSION = 1
 IDENTITY_VERSION = 1
@@ -31,7 +38,7 @@ NAME_AND_PATH_KEYS = frozenset({
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _ARM = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
 _REQUIRED = ("version", "name", "reference_job", "arms", "seeds", "steps", "validation", "port", "limits")
-_OPTIONAL = ("dataset", "global_triggerword", "cpu_affinity", "allow_downloads", "work_dir")
+_OPTIONAL = ("dataset", "global_triggerword", "cpu_affinity", "allow_downloads", "work_dir", "baseline")
 _VALIDATION = ("every", "noise_draws", "holdout_fraction", "split_seed")
 _LIMITS = ("temperature_c", "vram_mib", "free_ram_gib", "stall_minutes", "run_minutes",
            "idle_vram_mib", "idle_wait_minutes", "power_limit_w")
@@ -76,6 +83,8 @@ class Comparison:
     cpu_affinity: tuple[int, ...] | None
     allow_downloads: bool
     work_dir: Path
+    # The arm that sets no key (the family default) the promotion verdict compares every arm to.
+    baseline: str | None = None
 
 
 def _integer(value: Any) -> bool:
@@ -138,9 +147,30 @@ def _arms(given: Any) -> dict[str, dict[str, Any]]:
         if not isinstance(settings, dict):
             raise ConfigError(f"arm {arm} must be an object of timestep or noise sampler keys")
         for key in settings:
-            if key not in ARM_KEYS:
+            if key not in ARM_KEYS and key != SEED_KEY:
                 raise ConfigError(f"arm {arm}: {key!r} is no timestep or noise sampler key")
+        for key in CONTROLLER_KEYS:
+            if key in settings and not isinstance(settings[key], bool):
+                raise ConfigError(f"arm {arm}: {key} must be true or false, not {settings[key]!r}")
+        if SEED_KEY in settings:
+            if settings[SEED_KEY] != FAMILY_SEED:
+                raise ConfigError(f"arm {arm}: {SEED_KEY} must be {FAMILY_SEED!r}, not {settings[SEED_KEY]!r}")
+            if settings.get("noise_sampler") != "band_table":
+                raise ConfigError(f"arm {arm}: {SEED_KEY} needs noise_sampler band_table in the arm")
+            if settings.get("band_table") is not None:
+                raise ConfigError(f"arm {arm}: {SEED_KEY} and band_table are both set; give one")
     return {arm: dict(settings) for arm, settings in given.items()}
+
+
+def _baseline(given: Any, arms: dict[str, dict[str, Any]]) -> str | None:
+    if given is None:
+        return None
+    if not isinstance(given, str) or given not in arms:
+        raise ConfigError(f"baseline {given!r} names no arm")
+    if arms[given]:
+        key = next(iter(arms[given]))
+        raise ConfigError(f"the baseline arm {given!r} sets {key}: it must set no key, since it is the family default")
+    return given
 
 
 def load_comparison(path: Path) -> Comparison:
@@ -190,12 +220,14 @@ def load_comparison(path: Path) -> Comparison:
         work_dir = Path(work) if Path(work).is_absolute() else path.resolve().parent / work
     else:
         raise ConfigError("work_dir must be a folder path")
+    arms = _arms(given["arms"])
     return Comparison(
         name=name,
         reference_job=given["reference_job"],
         dataset=given.get("dataset"),
         global_triggerword=given.get("global_triggerword"),
-        arms=_arms(given["arms"]),
+        arms=arms,
+        baseline=_baseline(given.get("baseline"), arms),
         seeds=tuple(seeds),
         steps=_positive_int("steps", given["steps"]),
         validation=_validation(given["validation"]),
@@ -247,8 +279,29 @@ def recreates_masks(config: dict[str, Any]) -> bool:
         entry.get("recreate_masks", False))
 
 
-def run_config(base: dict, c: Comparison, arm: str, seed: int) -> dict:
-    """One run's config: the reference job without its sampler, plus the arm and the comparison."""
+def seeded_arms(c: Comparison) -> tuple[str, ...]:
+    """The arms whose band table is the family's own band shares, in config order."""
+    return tuple(arm for arm, settings in c.arms.items() if SEED_KEY in settings)
+
+
+def seed_context(base: dict, c: Comparison) -> dict:
+    """What a family-seeded table and the controller's start conditions read from the reference
+    job and the comparison."""
+    return {
+        "resolutions": base.get("resolutions"),
+        "bands": base.get("validation_timestep_bands", DEFAULT_BANDS),
+        "steps": c.steps,
+        "noise_draws": c.validation.noise_draws,
+    }
+
+
+def run_config(base: dict, c: Comparison, arm: str, seed: int,
+               tables: dict[str, list[float]] | None = None) -> dict:
+    """One run's config: the reference job without its sampler, plus the arm and the comparison.
+
+    A seeded arm trains ``tables[arm]`` (resolved by ``facts``) as its ``band_table``; the seed
+    directive itself is no run-config key. An arm that sets no controller key runs without the
+    controller wherever the reference job named one."""
     config = copy.deepcopy(base)
     for key in ARM_KEYS:
         config.pop(key, None)
@@ -266,7 +319,15 @@ def run_config(base: dict, c: Comparison, arm: str, seed: int) -> dict:
     # the reference job's own id names that job, not this run.
     config.pop("validation_dataset", None)
     config.pop("job_id", None)
-    config.update(copy.deepcopy(c.arms[arm]))
+    settings = copy.deepcopy(c.arms[arm])
+    if settings.pop(SEED_KEY, None) is not None:
+        if not tables or arm not in tables:
+            raise ConfigError(f"arm {arm}: {SEED_KEY} has no resolved band table")
+        settings["band_table"] = list(tables[arm])
+    for key in CONTROLLER_KEYS:
+        if key in base and key not in settings:
+            settings[key] = False
+    config.update(settings)
     config.update(
         seed=seed,
         max_train_steps=c.steps,
@@ -289,11 +350,13 @@ def run_config(base: dict, c: Comparison, arm: str, seed: int) -> dict:
 
 
 def identity(c: Comparison, definition_id: str, dataset_digest: str, config: dict, effective: dict,
-             model_source: dict, metadata_digest: str, masks_rebuilt: bool = False) -> dict:
+             model_source: dict, metadata_digest: str, masks_rebuilt: bool = False,
+             band_seed: dict | None = None) -> dict:
     """What sets a run's result: a finished run is reused only for an equal identity.
     ``model_source`` is where the weights load from (``isolation.model_source``);
     ``metadata_digest`` the dataset's rows in the comparison's metadata snapshot
-    (``isolation.dataset_metadata_digest``)."""
+    (``isolation.dataset_metadata_digest``); ``band_seed`` the recipe of a seeded arm's table,
+    present only for such an arm (an arm without one keeps the identity it had)."""
     content = {
         "version": IDENTITY_VERSION,
         "definition_id": definition_id,
@@ -306,6 +369,8 @@ def identity(c: Comparison, definition_id: str, dataset_digest: str, config: dic
         "effective_sampler": effective,
         "passes": passes(c.steps, c.validation.every),
     }
+    if band_seed is not None:
+        content[SEED_KEY] = band_seed
     return json.loads(json.dumps(content))  # the form it has once read back from its file
 
 

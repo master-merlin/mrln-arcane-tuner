@@ -1207,7 +1207,7 @@ def test_a_family_without_a_router_places_nothing(tmp_path, monkeypatch):
     t = make_trainer(WAN22, {"expert_swap_mode": "swap"}, out=tmp_path / "run")
     t.optimizer = torch.optim.AdamW(t._collect_expert_params(), lr=0.01)
     t.expert_router = None
-    t._resume_expert_router(str(tmp_path))
+    t._resume_expert_router(str(tmp_path), 0)
 
     assert calls == []
 

@@ -29,6 +29,7 @@ from pydantic import BaseModel, Field
 from safetensors.torch import load_file as st_load
 from typing import Any
 
+from app.engine.components.run_history import is_step
 from app.engine.core import training_adapter
 from app.engine.strategies.timestep_keys import noise_sampler_labels, without_off_noise_sampler
 from app.engine.utils.safe_save import is_file_lock_error, retry_file_lock, safe_save_file
@@ -45,6 +46,8 @@ class CheckpointState(BaseModel):
     model_config = {"arbitrary_types_allowed": True}
 
     global_step: int = 0
+    # The loop index a resume from this checkpoint trains first (``next_step_of``).
+    next_step: int = 0
     elapsed_time: float = 0.0
     config: dict[str, Any] = Field(default_factory=dict)
     timestamp: float = 0.0
@@ -52,6 +55,41 @@ class CheckpointState(BaseModel):
     adapters_loaded: list[str] = Field(default_factory=list)
     te_cache: dict[str, dict[str, torch.Tensor]] | None = None
     cache_manifest: dict[str, list[str]] | None = None
+
+
+def next_step_of(meta: dict[str, Any], folder_name: str, last_good: str | None = None) -> int:
+    """The loop index a resume from this ``training_state.json`` trains first.
+
+    A stored ``next_step`` wins. A checkpoint saved without one gets the step a resume
+    from it has always started at: the one after its ``global_step``, which a periodic
+    save writes after that index trained. Two cases name no trained index: a saved 0
+    (a soft stop with only step 0 done, which repeats it), and a final save, whose
+    ``global_step`` is the run's step count, the index after the last one trained.
+
+    Raises ``CheckpointUnreadable`` when ``global_step`` is no step number.
+    """
+    step = meta.get("global_step", 0)
+    if not is_step(step):
+        raise CheckpointUnreadable(
+            f"{folder_name}/training_state.json has global_step {step!r}, not a step number; "
+            f"not resumable; last good: {last_good or 'none'}"
+        )
+    config = meta.get("config")
+    max_steps = config.get("max_train_steps") if isinstance(config, dict) else None
+    finished = folder_name == "final" or (is_step(max_steps) and step >= max_steps)
+    derived = step if step == 0 or finished else step + 1
+    if "next_step" not in meta:
+        return derived
+    stored = meta["next_step"]
+    if is_step(stored) and stored >= 0:
+        return stored
+    logger.warning(
+        "checkpoint_next_step_unreadable",
+        folder=folder_name,
+        stored=repr(stored),
+        next_step=derived,
+    )
+    return derived
 
 
 # ── Config Override Categories ───────────────────────────────────────────
@@ -691,6 +729,7 @@ class CheckpointManager:
         adaptive_state: dict[str, Any] | None = None,
         optimizer_param_names: list[str] | None = None,
         radc_controller_state: dict[str, Any] | None = None,
+        next_step: int | None = None,
     ) -> str:
         """
         Save a full checkpoint (distribution LoRA + resume state).
@@ -712,6 +751,8 @@ class CheckpointManager:
                 narrowed param set after a rebuild restart (spec §5).
             radc_controller_state: The opt-in RADC controller and its observer's open sums,
                 written under ``training_state.json["radc_controller"]`` only when given.
+            next_step: The loop index a resume from this checkpoint trains first,
+                written as ``training_state.json["next_step"]`` only when given.
 
         Returns:
             Path to the checkpoint directory.
@@ -784,7 +825,7 @@ class CheckpointManager:
 
         # 2. Save resume state
         try:
-            self._save_train_state(staging_path, components, optimizer, scheduler, scaler, config, step, ema_handler, elapsed_time, te_cache=te_cache, cache_manifest=cache_manifest, adaptive_state=adaptive_state, optimizer_param_names=optimizer_param_names, radc_controller_state=radc_controller_state)
+            self._save_train_state(staging_path, components, optimizer, scheduler, scaler, config, step, ema_handler, elapsed_time, te_cache=te_cache, cache_manifest=cache_manifest, adaptive_state=adaptive_state, optimizer_param_names=optimizer_param_names, radc_controller_state=radc_controller_state, next_step=next_step)
 
             # 2b. Also save step-numbered checkpoint when final (rollback safety)
             if is_final:
@@ -794,7 +835,7 @@ class CheckpointManager:
                 os.makedirs(step_staging)
                 staged.append((step_staging, step_save_path))
                 logger.info("saving_step_numbered_final", step=step, path=step_save_path)
-                self._save_train_state(step_staging, components, optimizer, scheduler, scaler, config, step, ema_handler, elapsed_time, te_cache=te_cache, cache_manifest=cache_manifest, adaptive_state=adaptive_state, optimizer_param_names=optimizer_param_names, radc_controller_state=radc_controller_state)
+                self._save_train_state(step_staging, components, optimizer, scheduler, scaler, config, step, ema_handler, elapsed_time, te_cache=te_cache, cache_manifest=cache_manifest, adaptive_state=adaptive_state, optimizer_param_names=optimizer_param_names, radc_controller_state=radc_controller_state, next_step=next_step)
 
             # Every folder is complete and flushed: publish them (numbered
             # sibling first, so the last step is never the only copy moved).
@@ -1013,6 +1054,7 @@ class CheckpointManager:
         adaptive_state: dict[str, Any] | None = None,
         optimizer_param_names: list[str] | None = None,
         radc_controller_state: dict[str, Any] | None = None,
+        next_step: int | None = None,
     ) -> None:
         """Save all training state files for resume."""
         logger.info("saving_train_state", path=path)
@@ -1186,6 +1228,9 @@ class CheckpointManager:
             "config": without_off_noise_sampler(config),
             "timestamp": time.time(),
         }
+        if next_step is not None:
+            # The loop index a resume trains first; ``global_step`` keeps its meaning.
+            state["next_step"] = next_step
         if cache_manifest:
             state["cache_manifest"] = cache_manifest
         if adaptive_state:
@@ -1423,6 +1468,7 @@ class CheckpointManager:
                     f"last good: {last_good or 'none'} ({type(e).__name__})"
                 ) from e
             state.global_step = meta.get("global_step", 0)
+            state.next_step = next_step_of(meta, folder_name, last_good)
             state.elapsed_time = meta.get("elapsed_time", 0.0)
             state.config = meta.get("config", {})
             state.timestamp = meta.get("timestamp", 0.0)

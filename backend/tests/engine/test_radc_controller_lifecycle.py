@@ -3,12 +3,15 @@ backward, decided after each validation pass, its table set between optimizer st
 decision that cannot be stored is a warning, never a stop."""
 from __future__ import annotations
 
+import json
 import os
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 
+from app.engine.components.checkpoints import next_step_of
 from app.engine.components.radc_controller import log as decision_log
 from app.engine.components.radc_controller.estimate import STALE
 from app.engine.core.pipeline import validation_pass
@@ -30,15 +33,18 @@ class _RadcLoop(_LoopStub):
 
     validation_timestep_domain = (0.0, 1000.0)
 
-    def __init__(self, tmp_path, config, *, steps=8, grad_accum=1, loss=improving, resume_from=None, global_step=0):
+    def __init__(self, tmp_path, config, *, steps=8, grad_accum=1, loss=improving, resume_from=None):
         super().__init__(tmp_path, config, steps=steps, grad_accum=grad_accum)
         self._validation_split = object()
         self._log_writer = MagicMock()
         self.loss = loss
         if resume_from is not None:
-            # What the resume leaves before the controller is built: the step and the sampler's state.
+            # What the resume leaves before the controller is built: the checkpoint's step, the
+            # first step it names, and the sampler's state.
             self.config["resume_from_checkpoint"] = str(resume_from)
-            self.global_step = global_step
+            meta = json.loads((Path(resume_from) / "training_state.json").read_text(encoding="utf-8"))
+            self.global_step = meta["global_step"]
+            self._resume_next_step = next_step_of(meta, Path(resume_from).name)
             self._resume_noise_sampler(str(resume_from))
         self._configure_radc_controller()
 

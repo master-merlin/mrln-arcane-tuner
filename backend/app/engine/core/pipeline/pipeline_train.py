@@ -93,6 +93,9 @@ class _RegionTimer:
 class PipelineTrainMixin:
     """Main training loop with gradient accumulation, checkpointing, and sampling."""
 
+    # The first step this start trains: set by a resume from its checkpoint's ``next_step``.
+    _resume_next_step: int = 0
+
     # ── Optional lightweight step profiler (diagnostic; inert unless armed) ──
     #
     # Gated by ``profile_steps`` in the run config. When unset/0 every hook is a
@@ -666,8 +669,8 @@ class PipelineTrainMixin:
         return lineage[-1][0] if lineage else None
 
     def _start_step(self) -> int:
-        """The first step this start trains: the one after a resumed checkpoint's, else 0."""
-        return self.global_step + 1 if self.global_step > 0 else 0
+        """The first step this start trains: the one the resumed checkpoint names, else 0."""
+        return self._resume_next_step
 
     def _begin_run_history(self) -> None:
         """Name this start, and keep in the run's histories only the branch it continues.
@@ -721,7 +724,9 @@ class PipelineTrainMixin:
             from app.engine.components.radc_controller.log import append_event
 
             self._radc_resume_event = False
-            step = int(self.global_step)
+            # The last trained step, where the history's rule looks for a start's marker
+            # (``first - 1``); a checkpoint's label is that step only for a periodic save.
+            step = first - 1
             reason = append_event(output_dir, {"event": "resume", "step": step}, segment=self._segment)
             if reason:
                 self._radc_job_log(f"RADC controller: the resume at step {step} was not stored: {reason}", warning=True)
@@ -954,12 +959,14 @@ class PipelineTrainMixin:
             config=self.config,
         )
 
+        start_step = self._start_step()
+
         # Step-0 baseline sample: generate a sample BEFORE any training
         # to show the model's starting point.  Controlled by config.
         if (
             self.sampler
             and self.config.get("sample_before_training", True)
-            and self.global_step == 0
+            and start_step == 0
         ):
             self.logger.info("generating_step0_baseline_sample")
             self._emit_status("Sampling")
@@ -976,7 +983,6 @@ class PipelineTrainMixin:
         if save_every_cfg > 0:
             self.logger_component._save_every = save_every_cfg
 
-        start_step = self._start_step()
         sps_window: list[float] = []  # Sliding window for Samples/s smoothing
         # Set only by the adaptive rebuild exit below; read after the loop and
         # by run_trainer, which must not write a final LoRA for a run the
@@ -1005,10 +1011,10 @@ class PipelineTrainMixin:
             # ── Signal check ──
             signal_action = self.signal_manager.handle_signals()
             if signal_action == "soft_stop":
-                # ``step`` hasn't run: the checkpoint records the last step that did,
-                # as a periodic save after it would, so the resume runs ``step``.
-                # Nothing has run between that step's end and here. A saved 0 means
-                # "start at 0", so a stop with only step 0 done repeats it once.
+                # ``step`` hasn't run: the checkpoint is labelled with the last step
+                # that did, as a periodic save after it would be, and names ``step``
+                # as the one its resume trains first. Nothing has run between that
+                # step's end and here. A stop before step 0 ran is labelled 0 too.
                 completed = max(step - 1, 0)
                 self.global_step = completed
                 self.logger.info("soft_stop_saving_checkpoint", step=completed, next_step=step)
@@ -1030,6 +1036,7 @@ class PipelineTrainMixin:
                     adaptive_state=_ctl.get_state() if _ctl is not None else None,
                     optimizer_param_names=getattr(self, "_optimizer_param_names", None),
                     radc_controller_state=self._radc_checkpoint_state(),
+                    next_step=step,
                 )
                 self.logger.info("soft_stop_checkpoint_saved", step=completed)
                 self._soft_stop_exit = True
@@ -1490,12 +1497,15 @@ class PipelineTrainMixin:
                     # the UI sees must not be a save that already finished.
                     self.logger_component.resume_step_timer()
                     self._emit_status("Training")
-                if self._rebuild_exit:
-                    break
+                # The loop leaves after this step's sample and epoch hook (below): the
+                # relaunch trains the next step, so what is due at this one is done here.
 
-            # 8. Periodic save
+            # 8. Periodic save (the rebuild exit's checkpoint is this step's one save)
             save_every = int(self.config.get("save_every_n_steps", 0))
-            if save_every > 0 and step > 0 and step % save_every == 0:
+            if (
+                not self._rebuild_exit
+                and save_every > 0 and step > 0 and step % save_every == 0
+            ):
                 self.logger.info("periodic_checkpoint_saving", step=step)
                 self._emit_status("Saving Checkpoint")
                 self.logger_component.pause_step_timer()
@@ -1542,6 +1552,9 @@ class PipelineTrainMixin:
             if step > 0 and step % steps_per_epoch == 0:
                 epoch_num = step // steps_per_epoch
                 self.on_epoch_end(epoch_num)
+
+            if self._rebuild_exit:
+                break
 
             # 10. Profiler window complete → write report and stop early
             #     (a profile run does not need to train to completion).
@@ -1611,6 +1624,9 @@ class PipelineTrainMixin:
             ),
             optimizer_param_names=getattr(self, "_optimizer_param_names", None),
             radc_controller_state=self._radc_checkpoint_state(),
+            # The index after the last one trained. A loop that trained nothing (a
+            # resume past a lowered max_train_steps) never moves it back.
+            next_step=max(start_step, max_steps),
         )
         self._emit_status("Training")
 
@@ -1670,6 +1686,8 @@ class PipelineTrainMixin:
             adaptive_state=controller.get_state() if controller is not None else None,
             optimizer_param_names=getattr(self, "_optimizer_param_names", None),
             radc_controller_state=self._radc_checkpoint_state(),
+            # Saved after ``step`` trained: the resume trains the one after it.
+            next_step=step + 1,
         )
 
     # ── File-based IPC helpers ────────────────────────────────────────

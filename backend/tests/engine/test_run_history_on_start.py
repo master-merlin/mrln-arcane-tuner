@@ -29,8 +29,8 @@ CONTROLLER = "radc_controller.jsonl"
 class _Run(lifecycle._RadcLoop):
     """One start in ``out``: keeps a checkpoint after each step in ``keep``, as a periodic save does."""
 
-    def __init__(self, out, *, steps=20, keep=(), resume_from=None, global_step=0):
-        super().__init__(out, dict(CONFIG), steps=steps, resume_from=resume_from, global_step=global_step)
+    def __init__(self, out, *, steps=20, keep=(), resume_from=None):
+        super().__init__(out, dict(CONFIG), steps=steps, resume_from=resume_from)
         _controlled(self)
         self.checkpoint_manager = CheckpointManager(str(out))
         self._validation_split = SimpleNamespace(representatives=[{"key": f"img{i}"} for i in range(6)])
@@ -60,8 +60,14 @@ def _start(trainer, stop_at=None):
     return trainer
 
 
+def _resume_from(out, folder, **kwargs):
+    """A resume as ``_resume_if_needed`` leaves it: the checkpoint's step, and the first step its
+    own saved state names."""
+    return _Run(out, resume_from=out / folder, **kwargs)
+
+
 def _resume(out, step, **kwargs):
-    return _Run(out, resume_from=out / f"checkpoint-{step:06d}", global_step=step, **kwargs)
+    return _resume_from(out, f"checkpoint-{step:06d}", **kwargs)
 
 
 def _lines(path):
@@ -262,3 +268,63 @@ def test_every_start_passes_the_trim_before_its_first_pass(tmp_path, monkeypatch
     _start(run)
     assert "trim" in order and "pass" in order
     assert order.index("trim") < order.index("pass")
+
+
+def test_a_resume_from_a_final_checkpoint_records_the_old_end_as_its_first_step(tmp_path):
+    first = _start(_Run(tmp_path, steps=10))
+    second = _start(_resume_from(tmp_path, "final", steps=16))
+
+    records = _lines(tmp_path / VALIDATION)
+    assert [r["step"] for r in records] == [0, 3, 6, 9, 12, 15]
+    assert [r["segment"] for r in records] == [first._segment] * 4 + [second._segment] * 2
+    lineage = [[first._segment, 0], [second._segment, 10]]
+    assert [r["lineage"] for r in records if r["segment"] == second._segment] == [lineage] * 2
+
+
+def test_a_soft_stop_after_the_first_step_keeps_the_pass_of_step_0(tmp_path):
+    first = _start(_Run(tmp_path, steps=10), stop_at=1)
+    assert (tmp_path / "checkpoint-000000").is_dir()
+    second = _start(_resume_from(tmp_path, "checkpoint-000000", steps=10))
+
+    records = _lines(tmp_path / VALIDATION)
+    assert [r["step"] for r in records] == [0, 3, 6, 9]
+    assert records[0]["segment"] == first._segment
+    assert [r["lineage"] for r in records[1:]] == [[[first._segment, 0], [second._segment, 1]]] * 3
+    assert _set_aside(tmp_path, VALIDATION) == []
+
+
+def test_a_resume_event_of_a_final_checkpoint_survives_the_next_trim(tmp_path):
+    _start(_Run(tmp_path, steps=10))
+    second = _start(_resume_from(tmp_path, "final", steps=16, keep=(13,)))
+    _start(_resume_from(tmp_path, "checkpoint-000013", steps=16))
+
+    events = [line for line in _lines(tmp_path / CONTROLLER) if "event" in line]
+    assert {"schema": 1, "event": "resume", "step": 9, "segment": second._segment} in events
+
+
+def _resume_events(out):
+    return [line for line in _lines(out / CONTROLLER) if line.get("event") == "resume"]
+
+
+def test_a_resume_event_stays_beside_a_decision_at_the_first_step(tmp_path):
+    """A run of 9 passes at step 9 on its extension; the resume event is the last trained step's."""
+    _start(_Run(tmp_path, steps=9))
+    second = _start(_resume_from(tmp_path, "final", steps=12, keep=(10,)))
+    decisions = [line["step"] for line in _lines(tmp_path / CONTROLLER) if line.get("segment") == second._segment
+                 and "event" not in line]
+    assert 9 in decisions, "no decision at the first step: vacuous"
+    _start(_resume_from(tmp_path, "checkpoint-000010", steps=12))
+
+    assert {"schema": 1, "event": "resume", "step": 8, "segment": second._segment} in _resume_events(tmp_path)
+
+
+def test_a_resume_past_a_lowered_end_keeps_its_resume_event(tmp_path):
+    """A run of 8, resumed with 6 (nothing trains), then with 12: each resume event is at step 7."""
+    _start(_Run(tmp_path, steps=8))
+    shorter = _start(_resume_from(tmp_path, "final", steps=6))
+    longer = _start(_resume_from(tmp_path, "final", steps=12, keep=(9,)))
+    _start(_resume_from(tmp_path, "checkpoint-000009", steps=12))
+
+    events = _resume_events(tmp_path)
+    assert {"schema": 1, "event": "resume", "step": 7, "segment": shorter._segment} in events
+    assert {"schema": 1, "event": "resume", "step": 7, "segment": longer._segment} in events

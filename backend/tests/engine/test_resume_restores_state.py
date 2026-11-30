@@ -16,7 +16,6 @@ from unittest.mock import patch
 import pytest
 import torch
 import torch.nn as nn
-from peft import LoraConfig, get_peft_model
 
 from app.engine.components import signal_manager
 from app.engine.components.checkpoints import CheckpointManager
@@ -26,6 +25,7 @@ from app.engine.strategies.band_policy import BandPolicy
 from app.engine.strategies.ema import EMAHandler
 from tests.engine import test_radc_controller_lifecycle as lifecycle
 from tests.engine.radc_controller_support import flush_of, record_at
+from tests.support.stub_loop import tiny_lora
 from tests.engine.families.wan22.test_wan22_router_resume import (
     CPU,
     HIGH,
@@ -38,14 +38,6 @@ from tests.engine.families.wan22.test_wan22_router_resume import (
 )
 
 
-def _tiny_lora(fill: float = 0.5) -> Any:
-    torch.manual_seed(0)
-    model = get_peft_model(nn.Sequential(nn.Linear(4, 4)), LoraConfig(r=2, lora_alpha=2, target_modules=["0"]))
-    with torch.no_grad():
-        model.base_model.model[0].lora_B["default"].weight.fill_(fill)
-    return model
-
-
 def _trainable(model: nn.Module) -> list[tuple[str, nn.Parameter]]:
     return [(name, p) for name, p in model.named_parameters() if p.requires_grad]
 
@@ -56,7 +48,7 @@ def _trainable(model: nn.Module) -> list[tuple[str, nn.Parameter]]:
 def test_a_grad_scalers_state_comes_back_exactly(tmp_path):
     """An enabled scaler that backed off once and then grew its tracker: the load gives back
     that scale and that tracker, not a fresh scaler's."""
-    model = _tiny_lora()
+    model = tiny_lora()
     params = [p for _, p in _trainable(model)]
     optimizer = torch.optim.AdamW(params, lr=1e-2)
     scaler = torch.amp.GradScaler("cpu", init_scale=2.0**10, growth_interval=1000)
@@ -135,7 +127,7 @@ def _ema_source(kind: str, model: nn.Module) -> Any:
 
 
 def _ema_round_trip(tmp_path: Path, kind: str) -> tuple[EMAHandler, dict[str, torch.Tensor], EMAHandler, Any]:
-    model = _tiny_lora()
+    model = tiny_lora()
     ema = EMAHandler(_ema_source(kind, model), decay=0.9)
     optimizer = torch.optim.AdamW([p for _, p in _trainable(model)], lr=1e-1)
     for _ in range(3):
@@ -150,7 +142,7 @@ def _ema_round_trip(tmp_path: Path, kind: str) -> tuple[EMAHandler, dict[str, to
     manager = CheckpointManager(str(tmp_path / "run"))
     folder = manager.save_checkpoint(step=3, components={"unet": model}, ema_handler=ema, config={"lora_name": "t"})
 
-    fresh = EMAHandler(_ema_source(kind, _tiny_lora()), decay=0.9)
+    fresh = EMAHandler(_ema_source(kind, tiny_lora()), decay=0.9)
     assert any(not torch.equal(fresh.shadow[name], saved[name]) for name in saved), "the load has work to do"
     state = manager.load_checkpoint(folder, ema_handler=fresh)
     return ema, saved, fresh, state
@@ -175,7 +167,7 @@ def test_the_ema_decay_comes_back(tmp_path, kind):
 
 def test_the_saved_ema_state_names_only_parameters():
     """Every reader of ``ema_shadow.pt`` takes each key for a parameter name."""
-    model = _tiny_lora()
+    model = tiny_lora()
     ema = EMAHandler(model, decay=0.9)
 
     assert ema.state_dict().keys() == {name for name, _ in _trainable(model)}
@@ -216,7 +208,7 @@ def test_a_resume_missing_a_trainable_shadow_still_warns(tmp_path, monkeypatch):
 
     real = ema_module.logger
     monkeypatch.setattr(ema_module, "logger", _Logger())
-    fresh = EMAHandler(_tiny_lora(), decay=0.9)
+    fresh = EMAHandler(tiny_lora(), decay=0.9)
     one = next(iter(fresh.shadow))
     fresh.load_state_dict({one: fresh.shadow[one].clone()})
 
@@ -288,8 +280,7 @@ def test_a_resumed_controller_decides_as_the_run_that_never_stopped(tmp_path):
     assert first.radc_controller.get_state()["trial"] is not None, "no open trial to continue: vacuous"
     folder = tmp_path / "first" / "checkpoint-000007"
 
-    resumed = _controlled(lifecycle._RadcLoop(tmp_path / "resumed", config, steps=20, resume_from=folder,
-                                              global_step=7))
+    resumed = _controlled(lifecycle._RadcLoop(tmp_path / "resumed", config, steps=20, resume_from=folder))
     assert resumed.radc_observer.snapshot() == stopped
     assert resumed.radc_controller.get_state() == first.radc_controller.get_state()
     _run_with_stop(resumed, None)
@@ -317,8 +308,7 @@ def test_a_resume_after_a_decision_draws_its_first_step_under_it(tmp_path, stop_
     assert (decision["step"], decision["action"]) == (stop_at - 1, action)
     folder = tmp_path / "first" / f"checkpoint-{stop_at - 1:06d}"
     resumed = _controlled(lifecycle._RadcLoop(tmp_path / "resumed", lifecycle.ON, steps=6,
-                                              loss=lifecycle.apply_then_worse, resume_from=folder,
-                                              global_step=stop_at - 1))
+                                              loss=lifecycle.apply_then_worse, resume_from=folder))
     seen = lifecycle.record_draw_versions(resumed)
     _run_with_stop(resumed, None)
     assert decision["version"] == first.radc_controller.policy.version
@@ -355,8 +345,7 @@ def _checkpoint(tmp_path, *, controller=None, sampler_policy=None):
 
 def _resume(tmp_path, folder, **config):
     (tmp_path / "out").mkdir(exist_ok=True)
-    return lifecycle._RadcLoop(tmp_path / "out", {**lifecycle.ON, **config}, steps=4, resume_from=folder,
-                               global_step=2)
+    return lifecycle._RadcLoop(tmp_path / "out", {**lifecycle.ON, **config}, steps=4, resume_from=folder)
 
 
 def test_a_resume_whose_controller_and_sampler_disagree_stops_naming_both_versions(tmp_path):
@@ -501,14 +490,16 @@ def _save_calls(source: str) -> list[str]:
     return calls
 
 
-def _calls_without_the_state(source: str) -> list[str]:
-    return [call for call in _save_calls(source) if "radc_controller_state=self._radc_checkpoint_state()" not in call]
+def _calls_without(source: str, needle: str) -> list[str]:
+    return [call for call in _save_calls(source) if needle not in call]
 
 
-def test_every_checkpoint_save_carries_the_controller_state():
+@pytest.mark.parametrize("needle", ["radc_controller_state=self._radc_checkpoint_state()", "next_step="])
+def test_every_checkpoint_save_carries_the_argument(needle):
+    """Every save of the loop carries the controller's state and names the step its resume trains first."""
     source = inspect.getsource(pipeline_train)
     assert len(_save_calls(source)) == 3  # soft stop, periodic, final
-    assert _calls_without_the_state(source) == []
+    assert _calls_without(source, needle) == []
     # The positive control: a call without the argument is reported.
     bare = "def f(self):\n    self.checkpoint_manager.save_checkpoint(step=1, components={})\n"
-    assert len(_calls_without_the_state(bare)) == 1
+    assert len(_calls_without(bare, needle)) == 1

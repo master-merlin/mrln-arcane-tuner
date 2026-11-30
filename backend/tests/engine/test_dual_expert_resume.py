@@ -31,6 +31,7 @@ This module pins the fix:
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -40,6 +41,7 @@ from peft import LoraConfig, PeftModel, get_peft_model
 
 from app.engine.components.checkpoints import CheckpointManager
 from app.engine.core.pipeline.pipeline_optimization import PipelineOptimizationMixin
+from app.engine.core.pipeline.pipeline_train import PipelineTrainMixin
 
 
 # ── Tiny real PeftModel helpers ────────────────────────────────────────────
@@ -120,6 +122,9 @@ class _FakeTrainer(PipelineOptimizationMixin):
         self.global_step = 0
         self.logger_component = _FakeLoggerComponent()
         self._te_cache: dict = {}
+
+    # The one first-step rule; this stub has no train mixin to inherit it from.
+    _start_step = PipelineTrainMixin._start_step
 
     def _get_primary_model(self):
         return self._primary
@@ -287,3 +292,99 @@ class TestSingleExpertResumeUnaffected:
 
         assert torch.equal(_lora_b(fresh), _lora_b(saved))
         assert t.logger.warnings == []
+
+
+# ── The router's hook runs for the step before the resume's first ───────────
+
+
+class _HookDriver:
+    swap_mode = "resident"
+
+    def __init__(self) -> None:
+        self.hooked: list[int] = []
+
+    def on_optimizer_step(self, step: int) -> None:
+        self.hooked.append(step)
+
+
+@pytest.mark.parametrize("folder, step, is_final, max_steps, hooked", [
+    ("checkpoint-000003", 3, False, 8, 3),
+    ("final", 8, True, 12, 7),  # a finished run of 8, extended to 12: its first step is 8
+])
+def test_a_resume_routes_the_step_before_its_first(tmp_path, folder, step, is_final, max_steps, hooked):
+    mgr = CheckpointManager(str(tmp_path))
+    saved = _tiny_peft(fill=3.0, seed=1)
+    mgr.save_checkpoint(
+        step=step,
+        components={"unet": saved},
+        config={"lora_name": "test", "max_train_steps": 8},
+        is_final=is_final,
+        next_step=8 if is_final else None,
+    )
+    fresh = _tiny_peft(fill=0.0, seed=2)
+    t = _FakeTrainer(fresh, {"unet": fresh}, mgr, str(tmp_path / folder))
+    t.config["max_train_steps"] = max_steps
+    t.driver = _HookDriver()
+    t.expert_router = object()
+
+    t._resume_if_needed()
+
+    assert t.driver.hooked == [hooked]
+
+
+def test_routing_by_progress_matches_the_unbroken_run(tmp_path):
+    """Each step of the resumed run trains on the expert the unbroken run's did."""
+    from tests.engine.families.wan22.test_wan22_router_resume import WAN22, make_trainer, run_steps, save
+
+    config = {"max_train_steps": 8, "timestep_sampling": "uniform"}
+    unbroken = run_steps(make_trainer(WAN22, config, out=tmp_path / "ref"), 0, 8)
+    first = make_trainer(WAN22, config, out=tmp_path / "run")
+    run_steps(first, 0, 4)
+    folder = save(first, 3)
+
+    resumed = make_trainer(WAN22, config, out=tmp_path / "run")
+    resumed.config["resume_from_checkpoint"] = str(folder)
+    resumed._resume_if_needed()
+
+    assert resumed._start_step() == 4
+    assert run_steps(resumed, 4, 8) == {s: unbroken[s] for s in range(4, 8)}
+
+
+def test_a_final_checkpoints_router_reads_the_progress_of_its_last_step(tmp_path):
+    """A finished run of 8, extended to 12 without its router file: the hook for step 7 reads the
+    progress the unbroken run read there, and the steps after it train on the unbroken run's experts."""
+    from tests.engine.families.wan22.test_wan22_router_resume import (
+        ROUTER_FILE,
+        WAN22,
+        make_trainer,
+        run_steps,
+        strip_file,
+    )
+
+    config = {"max_train_steps": 12, "timestep_sampling": "radc"}
+    unbroken = run_steps(make_trainer(WAN22, config, out=tmp_path / "ref"), 0, 12)
+    first = make_trainer(WAN22, {**config, "max_train_steps": 8}, out=tmp_path / "run")
+    run_steps(first, 0, 8)
+    first.global_step = 8
+    folder = Path(first.checkpoint_manager.save_checkpoint(
+        step=8, components=first._build_trainable_components(), config=dict(first.config),
+        is_final=True, next_step=8,
+    ))
+    strip_file(folder, ROUTER_FILE)
+
+    resumed = make_trainer(WAN22, config, out=tmp_path / "run")
+    resumed.config["resume_from_checkpoint"] = str(folder)
+    seen: list[float] = []
+    real = resumed.training_progress
+
+    def progress() -> float:
+        seen.append(real())
+        return seen[-1]
+
+    resumed.training_progress = progress
+    resumed._resume_if_needed()
+
+    assert resumed._start_step() == 8
+    assert seen and set(seen) == {7 / 12}
+    assert resumed.global_step == 8  # the checkpoint's label, as before the hook
+    assert run_steps(resumed, 8, 12) == {s: unbroken[s] for s in range(8, 12)}

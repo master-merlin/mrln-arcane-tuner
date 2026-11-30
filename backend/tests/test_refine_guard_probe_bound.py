@@ -12,20 +12,31 @@ is not an endpoint the CTA should wait on — the sentence says "unreachable".
 The endpoint under test is a REAL socket that listens and never accepts
 (connections complete in the kernel backlog and then hang), the shape a
 wedged server or a firewall's black-hole presents. Both entry points are
-exercised — they share the one ``asyncio.wait_for`` in ``endpoint_readiness``
-and nothing else bounds them. Mutation that turns this red: drop the
-``wait_for`` (the test's own 3 s deadline fails, instead of hanging 120 s).
+exercised — they share the one ``asyncio.wait_for`` in ``endpoint_readiness``.
+The caption listing ALSO receives the bound as its httpx timeout, so that
+test takes the inner timeout away (the real listing runs with none) and
+asserts the outer bound's value and that it cancelled the listing; the
+refine listing runs on the client's own 120 s, which only the outer bound
+can cut short. The real timer is armed through a spy that records its bound.
 
-The silent tests measure a real wait; the positive control measures none (see
-its docstring for why and for the mutations that turn it red).
+No test reads a clock or asserts an elapsed time: a loaded host only makes
+them slower. Mutations that turn the silent tests red:
+
+- M1, drop the ``wait_for``: the test's own ``_DEADLINE_S`` fails.
+- M2, a literal bound instead of ``PROBE_TIMEOUT_S``: the recorded bound.
+- M3, a literal httpx timeout in the caption listing: the listing's timeout.
+
+The positive control disarms the timer (see its docstring for why and for
+the mutations that turn it red).
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import socket
-import time
+import sys
 
 import pytest
 
@@ -79,6 +90,17 @@ def _run(coro):
     return asyncio.run(asyncio.wait_for(coro, _DEADLINE_S))
 
 
+def test_the_probe_bound_tests_read_no_clock() -> None:
+    """The silent tests decide by which layer ended the wait and with which
+    bound, never by elapsed wall time: a loaded host must not turn them red."""
+    assert "time" not in vars(sys.modules[__name__])
+    for test in (test_refine_probe_of_a_silent_endpoint_is_unreachable_within_the_bound,
+                 test_caption_probe_of_a_silent_endpoint_is_unreachable_within_the_bound):
+        source = inspect.getsource(test)
+        assert "perf_counter" not in source, test.__name__
+        assert "elapsed" not in source, test.__name__
+
+
 def test_shipped_bound_is_a_few_seconds() -> None:
     """The constant the UI waits on: single digits, never the client's 120 s."""
     assert 0 < refine_guard.PROBE_TIMEOUT_S <= 5.0
@@ -86,16 +108,19 @@ def test_shipped_bound_is_a_few_seconds() -> None:
 
 def test_refine_probe_of_a_silent_endpoint_is_unreachable_within_the_bound(
         monkeypatch, silent_port) -> None:
+    """The refine listing runs on the client's 120 s inference timeout, so
+    only the outer bound can end it before the test's deadline: the verdict
+    proves that bound fired, and the spy that it was ``PROBE_TIMEOUT_S``."""
     monkeypatch.setattr(refine_guard, "PROBE_TIMEOUT_S", _TEST_BOUND_S)
+    spy = _BoundSpy(armed=True)
+    monkeypatch.setattr(refine_guard, "asyncio", spy)
     url = f"http://127.0.0.1:{silent_port}"
 
-    t0 = time.perf_counter()
     ready = _run(refine_guard.refine_readiness(OllamaClient(base_url=url)))
-    elapsed = time.perf_counter() - t0
 
     assert ready.available is False
     assert ready.reason == refine_guard.unreachable_reason(url), ready.reason
-    assert elapsed < _TEST_BOUND_S + 1.5, f"probe took {elapsed:.2f}s"
+    assert spy.bounds == [_TEST_BOUND_S]
 
 
 def test_caption_probe_of_a_silent_endpoint_is_unreachable_within_the_bound(

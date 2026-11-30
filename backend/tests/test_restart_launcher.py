@@ -22,6 +22,7 @@ import socket
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 import psutil
@@ -74,6 +75,9 @@ def _run_launcher(tmp_path: Path, child: list[str], *, env_extra: dict | None = 
     env = {**_base_env(), **(env_extra or {})}
     beat = (f"restart_launcher.HEARTBEAT_INTERVAL = {heartbeat!r};"
             if heartbeat is not None else "")
+    # The launcher passes the child's argv through, so this token reaches the
+    # replacement's own command line and names it as this run's, and only it.
+    marker = f"--test-run={uuid.uuid4().hex}"
     cmd = [
         sys.executable, "-c",
         "import sys, restart_launcher;"
@@ -84,25 +88,24 @@ def _run_launcher(tmp_path: Path, child: list[str], *, env_extra: dict | None = 
         "--old-pid", "0",
         "--ready-timeout", ready_timeout,
         "--port-free-timeout", port_free_timeout,
-        "--", *child,
+        "--", *child, marker,
     ]
-    since = time.time()
     try:
         proc = subprocess.run(cmd, cwd=str(BACKEND), env=env, capture_output=True,
                               text=True, timeout=timeout)
     finally:
-        _end_replacements(log, since)
+        _end_replacements(log, marker)
     return proc, log
 
 
-def _end_replacements(log: Path, since: float) -> None:
+def _end_replacements(log: Path, marker: str) -> None:
     """End every replacement this launcher run spawned, with its descendants.
 
     The launcher leaves a served replacement running by design; in a test it
     would keep its port bound into the next ``ports`` test. Its pid is in the
     ``restart_child_spawned`` record. A pid is only ended when the process
-    holding it was created after the run began and carries the ``--port`` the
-    launcher hands every replacement, so a reused pid is never touched.
+    holding it carries this run's *marker* as one exact argument, so a pid the
+    replacement left and another process took is never touched.
     """
     if not log.exists():
         return
@@ -111,7 +114,7 @@ def _end_replacements(log: Path, since: float) -> None:
             continue
         try:
             child = psutil.Process(entry["pid"])
-            if child.create_time() < since - 1.0 or "--port" not in child.cmdline():
+            if marker not in child.cmdline():
                 continue
             family = [*child.children(recursive=True), child]
         except psutil.Error:
@@ -791,6 +794,26 @@ def test_no_replacement_outlives_its_launcher_run(tmp_path):
     assert spawned, _events(log)
     assert [pid for pid in spawned if psutil.pid_exists(pid)] == []
     assert restart_launcher.port_is_free("127.0.0.1", port)
+
+
+def test_cleanup_never_ends_a_process_that_reused_a_replacements_pid(tmp_path):
+    """The replacement may exit and its pid be taken, before cleanup, by an
+    unrelated process started during the run that also carries ``--port`` (a
+    developer's own ``uvicorn other:app --port 9000``). The cleanup must leave
+    it alone: only this run's own replacement carries the run's marker."""
+    decoy = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)",
+                              "--port", "9000"])
+    try:
+        log = tmp_path / "restart.log"
+        log.write_text(json.dumps({"event": "restart_child_spawned", "pid": decoy.pid})
+                       + "\n", encoding="utf-8")
+
+        _end_replacements(log, f"--test-run={uuid.uuid4().hex}")
+
+        assert decoy.poll() is None, "cleanup ended a process that is not this run's"
+    finally:
+        decoy.kill()
+        decoy.wait(timeout=10)
 
 
 def test_last_child_output_never_returns_our_own_records(tmp_path):

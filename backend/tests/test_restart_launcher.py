@@ -147,6 +147,45 @@ def _child_that_serves(port: int, argv_dump: Path | None = None) -> list[str]:
             "--host", "127.0.0.1", "--port", str(port)]
 
 
+def _child_that_serves_after_beats(port: int, console: Path, *, beats: int = 2,
+                                   give_up_s: float = 20.0) -> list[str]:
+    """A replacement that binds only once the console holds *beats* heartbeats.
+
+    The start is slow by construction rather than by a sleep: however long one
+    pass of the launcher's watch loop takes on a loaded machine, the child is
+    still not listening until the terminal has been told twice. A launcher
+    that stops beating never gets served; past *give_up_s* the child says so on
+    stderr (which lands in the restart log) and exits 7.
+    """
+    code = (
+        "import sys, socket, time\n"
+        "console = sys.argv[1]\n"
+        "p = int(sys.argv[sys.argv.index('--port') + 1])\n"
+        f"deadline = time.monotonic() + {give_up_s!r}\n"
+        "while True:\n"
+        "    try:\n"
+        "        with open(console, encoding='utf-8', errors='replace') as fh:\n"
+        "            text = fh.read()\n"
+        "    except OSError:\n"
+        "        text = ''\n"
+        "    if sum('still starting' in ln for ln in text.splitlines())"
+        f" >= {beats!r}:\n"
+        "        break\n"
+        "    if time.monotonic() > deadline:\n"
+        "        sys.stderr.write('NEVER-TOLD-TWICE')\n"
+        "        sys.exit(7)\n"
+        "    time.sleep(0.05)\n"
+        "s = socket.socket(); s.bind(('127.0.0.1', p)); s.listen(5)\n"
+        "time.sleep(30)\n"
+    )
+    return [sys.executable, "-c", code, str(console),
+            "--host", "127.0.0.1", "--port", str(port)]
+
+
+def _beats(text: str) -> list[str]:
+    return [ln for ln in text.splitlines() if "still starting" in ln]
+
+
 # ── the defect: a failed start must be discoverable ──────────────────────
 
 
@@ -461,26 +500,44 @@ class TestTheTerminalIsToldWhatIsHappening:
 
     def test_a_slow_start_keeps_saying_so_instead_of_going_silent(self, tmp_path):
         """The whole defect in one assertion: a boot that takes minutes must
-        keep speaking. The heartbeat is shortened so the test costs seconds; the
-        code path is the shipped one and the interval is the only knob."""
+        keep speaking. The replacement binds only after it has read two
+        heartbeats on the console, so the start is slow by construction and
+        holds however long a pass of the watch loop takes: a launcher that goes
+        silent is never served and the child gives up (exit 7). The heartbeat
+        is shortened so the test costs seconds; the code path is the shipped
+        one and the interval is the only knob."""
         port = _free_port()
         console = tmp_path / "console.txt"
-        slow = [sys.executable, "-c",
-                "import sys, socket, time;"
-                "p=int(sys.argv[sys.argv.index('--port')+1]);"
-                "time.sleep(2.5);"
-                "s=socket.socket();s.bind(('127.0.0.1',p));s.listen(5);"
-                "time.sleep(30)",
-                "--host", "127.0.0.1", "--port", str(port)]
         proc, log = _run_launcher(
-            tmp_path, slow, console=console, heartbeat=0.5,
+            tmp_path, _child_that_serves_after_beats(port, console),
+            console=console, heartbeat=0.2, ready_timeout="60", timeout=120.0,
             env_extra=_settings(tmp_path, '{"application": {"backend_port": %d}}' % port))
 
-        assert proc.returncode == 0, proc.stderr
+        assert proc.returncode == 0, log.read_text(encoding="utf-8", errors="replace")
         text = console.read_text(encoding="utf-8")
-        beats = [ln for ln in text.splitlines() if "still starting" in ln]
+        lines = text.splitlines()
+        beats = _beats(text)
         assert len(beats) >= 2, text
-        assert "Do NOT end this task" in text, text
+        assert all("Do NOT end this task" in beat for beat in beats), text
+        second_beat = [i for i, ln in enumerate(lines) if "still starting" in ln][1]
+        serving = next(i for i, ln in enumerate(lines)
+                       if f"serving http://127.0.0.1:{port}" in ln)
+        assert second_beat < serving, text
+
+    def test_a_start_that_serves_at_once_never_says_still_starting(self, tmp_path):
+        """The negative control for the heartbeat: a replacement that is
+        listening before the first interval ends is never reported as still
+        starting."""
+        port = _free_port()
+        console = tmp_path / "console.txt"
+        proc, log = _run_launcher(
+            tmp_path, _child_that_serves(port), console=console, heartbeat=3600.0,
+            env_extra=_settings(tmp_path, '{"application": {"backend_port": %d}}' % port))
+
+        assert proc.returncode == 0, log.read_text(encoding="utf-8", errors="replace")
+        text = console.read_text(encoding="utf-8")
+        assert _beats(text) == [], text
+        assert "replacement started" in text, text
 
     def test_narration_never_travels_through_the_launchers_own_stdio(self, tmp_path):
         """Keeps e2e3cfc8's property. The console is a DEVICE this process opens

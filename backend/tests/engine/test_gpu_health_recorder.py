@@ -1735,22 +1735,80 @@ def _on_the_way_out(writer: JobLogWriter) -> None:
 def test_on_the_way_out_a_write_stuck_on_the_disk_holds_the_job_for_a_bound_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    waits = _virtual_waits(monkeypatch)
     monkeypatch.setattr(job_log_writer, "LOCK_WAIT_S", 0.3)
-    fake = _FileThatStallsOn("gpu_health_summary")
+    monkeypatch.setattr(job_log_writer, "NOTE_WAIT_S", 0.2)
+    fake = _FileThatStallsOn("gpu_health_summary", waits)
     writer = _writer_on(tmp_path, fake)
     _on_the_way_out(writer)
     try:
-        started = time.monotonic()
         # The lock is free: it is the write itself that doesn't return.
-        assert _returns_within(5.0, lambda: writer.log("gpu_health_summary: x")) is False
+        assert writer.log("gpu_health_summary: x") is False
+        assert waits.waited == [0.3]
         assert writer.stuck is True
-        assert _returns_within(5.0, lambda: writer.log("a traceback line")) is False
-        assert _returns_within(5.0, lambda: writer.exit(1, error="broke")) is None
-        assert _returns_within(5.0, writer.close) is None
-        assert time.monotonic() - started < 2.5
+        assert writer.log("a traceback line") is False
+        assert waits.waited == [0.3]  # a stuck log is waited on no more
+        assert writer.exit(1, error="broke") is None
+        assert waits.waited == [0.3, 0.3]  # the exit line waits its full bound once more
+        assert writer.close() is None
+        assert waits.waited == [0.3, 0.3]
         assert not any('"exit"' in part for part in fake.parts)
+        assert waits.unbounded == []
     finally:
         fake.release.set()
+
+
+class _Call:
+    """Each way a line is written, on a writer whose lock a stalled write holds."""
+
+    @staticmethod
+    def emit(writer: JobLogWriter) -> None:
+        assert writer.log("a line") is False
+
+    @staticmethod
+    def emit_on_the_way_out(writer: JobLogWriter) -> None:
+        _on_the_way_out(writer)
+        assert writer.log("a line") is False
+
+    @staticmethod
+    def exit(writer: JobLogWriter) -> None:
+        assert writer.exit(0) is None
+
+    @staticmethod
+    def close(writer: JobLogWriter) -> None:
+        assert writer.close() is None
+
+
+@pytest.mark.parametrize("way", ["emit", "emit_on_the_way_out", "exit", "close"])
+def test_every_way_a_line_is_written_gives_up_after_one_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    way: str,
+) -> None:
+    waits = _virtual_waits(monkeypatch)
+    monkeypatch.setattr(job_log_writer, "LOCK_WAIT_S", 0.3)
+    fake = _FileThatStallsOnAReading(waits)
+    writer = _writer_on(tmp_path, fake)
+    stalled = threading.Thread(
+        target=writer.emit, args=("gpu_health", {"readable": True}), daemon=True,
+    )
+    stalled.start()
+    assert fake.in_write.wait(MUST_HAPPEN_S)
+    call = getattr(_Call, way)
+    try:
+        call(writer)
+        assert waits.waited == [0.3]
+        assert fake.parts == []
+        call(writer)  # the log is stuck now: no second bound
+        assert waits.waited == [0.3]
+        assert fake.parts == []
+        assert waits.unbounded == []
+    finally:
+        fake.release.set()
+    stalled.join(MUST_HAPPEN_S)
+
+    assert [json.loads(part)["type"] for part in fake.parts] == ["gpu_health"]
+    if way == "exit":
+        assert "exit() called twice" in capsys.readouterr().err
 
 
 def test_on_the_way_out_lines_land_in_order_and_the_exit_line_last(tmp_path: Path) -> None:

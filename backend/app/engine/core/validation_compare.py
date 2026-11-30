@@ -270,7 +270,8 @@ def _not_a_split(split: Any) -> str | None:
 
 def load_run(arm: str, folder: str | Path) -> Run:
     """Read one run's two files; refuse a history whose steps repeat or go back, or with a
-    record that the last record's lineage doesn't admit (another branch, or another training)."""
+    record that the lineage of the last record carrying one doesn't admit (another branch, or
+    another training). An untagged record after a tagged one makes the history unreadable."""
     folder = Path(folder).resolve()
     run = Run(arm=arm, folder=folder, split_text=_read(folder / SPLIT_FILE))
     try:
@@ -284,6 +285,7 @@ def load_run(arm: str, folder: str | Path) -> Run:
     last: int | None = None
     grid: list[float] | None = None
     lines: dict[int, int] = {}
+    tagged = False
     for line, text in enumerate(_read(path).splitlines(), start=1):
         if not text.strip():
             continue
@@ -298,13 +300,20 @@ def load_run(arm: str, folder: str | Path) -> Run:
         if grid is not None and record["band_centres"] != grid:
             raise Refusal(f"{path}: step {step} has other band centres than the steps before it (a mixed band grid).")
         grid = record["band_centres"]
+        if record.get("segment") is not None:
+            tagged = True
+        elif tagged:
+            # Every start since the first tagged one names itself: an untagged record after it
+            # can't be told apart from another training's, and would hide the branch check.
+            raise Unreadable(f"{path}: line {line} (step {step}): an untagged record follows tagged ones")
         run.records[step] = record
         lines[step] = line
         last = step
     if not run.records:
         raise Unreadable(f"{path}: no validation records")
-    if "lineage" in run.records[last]:
-        lineage, _ = run_history.checked_lineage(run.records[last]["lineage"])
+    newest = next((record for record in reversed(run.records.values()) if "lineage" in record), None)
+    if newest is not None:
+        lineage, _ = run_history.checked_lineage(newest["lineage"])
         for step, record in run.records.items():
             if not run_history.admits(lineage, None, record):
                 raise Refusal(

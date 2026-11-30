@@ -175,6 +175,30 @@ def test_old_records_before_a_lineage_load(tmp_path):
     assert sorted(vc.load_run("A", a).records) == [0, 3, 9]
 
 
+def test_an_untagged_tail_never_switches_off_the_branch_check(tmp_path):
+    records = [
+        _tagged(0, "s1", [["s1", 0]]),
+        _tagged(6, "s2", [["s1", 0], ["s2", 4]]),
+        _tagged(9, "s3", [["s1", 0], ["s3", 8]]),
+        _v2(12, _losses([1, 1])),
+    ]
+    a = _write(tmp_path / "a", records)
+    with pytest.raises(vc.Unreadable) as unreadable:
+        vc.load_run("A", a)
+    message = str(unreadable.value)
+    assert f"{a / vc.METRICS_FILE}: line 4 (step 12): an untagged record follows tagged ones" in message
+    b = _write(tmp_path / "b", records[:3])
+    with pytest.raises(vc.Refusal, match=r"line 2 \(step 6\) was not written on the branch"):
+        vc.load_run("B", b)
+
+
+def test_an_all_legacy_history_loads(tmp_path):
+    a = _write(tmp_path / "a", [_v2(s, _losses([1, 1])) for s in (0, 3, 6)])
+    run = vc.load_run("A", a)
+    assert sorted(run.records) == [0, 3, 6]
+    assert run.untraced == 0
+
+
 def test_old_records_beside_segmented_ones_are_counted_in_a_note(tmp_path):
     a = _write(tmp_path / "a", [_v2(0, _losses([1, 1])), _v2(3, _losses([1, 1])), _tagged(9, "s1", [["s1", 8]])])
     b = _write(tmp_path / "b", [_v2(s, _losses([1, 1])) for s in (0, 3, 9)])

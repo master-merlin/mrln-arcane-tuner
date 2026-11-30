@@ -12,7 +12,10 @@ the resumed run trains it again. Traces are compared as lists, so a step trained
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import inspect
+import textwrap
 import time
 from pathlib import Path
 from typing import Any
@@ -72,11 +75,14 @@ class _RebuildAt:
 
 
 class _Sampler:
-    def __init__(self) -> None:
+    """Samples when the displayed step (``step + 1``) is a multiple of ``every``, as the real one does."""
+
+    def __init__(self, every: int = 0) -> None:
+        self.every = every
         self.calls: list[int] = []
 
     def should_sample(self, step: int) -> bool:
-        return False
+        return self.every > 0 and (step + 1) % self.every == 0
 
     def generate_samples(self, step: int, final: bool = False) -> None:
         self.calls.append(step)
@@ -96,6 +102,7 @@ class _Trainer(PipelineTrainMixin, PipelineOptimizationMixin):
         sampler: Any = None,
         logger_component: Any = None,
         lr_scheduler: str = "constant",
+        validation_every: int | None = None,
     ) -> None:
         self.logger = MagicMock()
         self.config = {
@@ -136,11 +143,18 @@ class _Trainer(PipelineTrainMixin, PipelineOptimizationMixin):
         self.latent_manager.encode_and_cache_batch.side_effect = lambda *a, **k: torch.ones(1, 4)
         if rebuild_at is not None:
             self.adaptive_controller = _RebuildAt(rebuild_at)
+        # Steps whose held-out pass ran (the real ``_maybe_validate`` decides; the pass is recorded).
+        self._validated: list[int] = []
+        if validation_every is not None:
+            self.config["validation_every_n_steps"] = validation_every
+            self._validation_split = object()
         self._trained = trained
         self._stop_at = stop_at
         self._kill_at = kill_at
         # The trace's length at each save, by the folder the save wrote.
         self.held: dict[str, int] = {}
+        # The label of every save that is not the final one, in order.
+        self.labels: list[int] = []
         real_save = self.checkpoint_manager.save_checkpoint
 
         def save(*args, **kwargs):
@@ -148,6 +162,8 @@ class _Trainer(PipelineTrainMixin, PipelineOptimizationMixin):
             self.held[Path(folder).name] = len(self._trained)
             if kwargs.get("is_final"):
                 self.held[f"checkpoint-{kwargs['step']:06d}"] = len(self._trained)
+            else:
+                self.labels.append(kwargs["step"])
             return folder
 
         self.checkpoint_manager.save_checkpoint = save
@@ -163,6 +179,9 @@ class _Trainer(PipelineTrainMixin, PipelineOptimizationMixin):
 
     def _adaptive_step_extras(self):
         return {}
+
+    def _enter_validation_split(self):
+        pass  # the split is a stand-in: there is no file to write
 
     def _iter_training_batches(self, batch_size):
         while True:
@@ -214,12 +233,19 @@ class _Trainer(PipelineTrainMixin, PipelineOptimizationMixin):
         return None
 
 
+def _recorded_pass(trainer, split, step):
+    trainer._validated.append(step)
+    return {}
+
+
 def _train(t: _Trainer) -> None:
     from app.engine.components import signal_manager
+    from app.engine.core.pipeline import validation_pass
 
     with (
         patch("app.core.db.DatabaseEngine.get_instance", side_effect=RuntimeError("no db in test")),
         patch.object(signal_manager, "TrainingSignalManager", return_value=_Signals(t, t._stop_at)),
+        patch.object(validation_pass, "run_validation_pass", _recorded_pass),
     ):
         asyncio.run(t.train())
 
@@ -399,3 +425,70 @@ def test_a_60_step_run_resumed_from_its_step_30_checkpoint_logs_32_to_60(tmp_pat
     assert len(resumed) == 29
     assert (resumed[0], resumed[-1]) == (32, 60)
     assert logged_at_save["checkpoint-000030"] + resumed == list(range(1, 61))
+
+
+# ── Per-step state reads the same first step ──
+
+
+def _extended_final(out: Path, **kwargs) -> None:
+    """A finished run of 8 steps: its ``final`` holds steps 0..7."""
+    _train(_Trainer(out, trained=[], **kwargs))
+
+
+@pytest.mark.parametrize("route, folder, max_steps", [
+    ("periodic", "checkpoint-000003", MAX_STEPS),
+    ("finished, then extended", "final", 12),
+])
+def test_the_resumed_schedule_spans_the_steps_left(tmp_path, route, folder, max_steps):
+    out = tmp_path / "run"
+    _extended_final(out, lr_scheduler="cosine")
+    second = _Trainer(out, trained=[], max_steps=max_steps, lr_scheduler="cosine")
+    second.config["resume_from_checkpoint"] = str(out / folder)
+    real_create = LRSchedulerFactory.create
+    spans: list[int] = []
+
+    def create(scheduler_type, optimizer, num_warmup_steps, num_training_steps, **kw):
+        spans.append(num_training_steps)
+        return real_create(scheduler_type, optimizer, num_warmup_steps, num_training_steps, **kw)
+
+    with patch.object(LRSchedulerFactory, "create", side_effect=create):
+        second._resume_if_needed()
+    scheduler = second.lr_scheduler
+    before = scheduler.last_epoch  # counts the scheduler's steps
+    _train(second)
+
+    assert spans == [4]
+    assert scheduler.last_epoch - before == 4
+
+
+@pytest.mark.parametrize("folder, max_steps, offset", [
+    ("checkpoint-000003", MAX_STEPS, 4),
+    ("final", 12, 8),
+])
+def test_the_first_resumed_step_is_one_session_step(tmp_path, folder, max_steps, offset):
+    out = tmp_path / "run"
+    _extended_final(out)
+
+    second = _resumed(out, folder, trained=[], max_steps=max_steps)
+
+    assert second.logger_component.step_offset == offset
+
+
+def _second_formulas(source: str) -> list[str]:
+    """Every conditional expression that works a first step out of ``global_step`` itself."""
+    found = []
+    for node in ast.walk(ast.parse(textwrap.dedent(source))):
+        if isinstance(node, ast.IfExp) and "global_step" in ast.unparse(node.body) and \
+                "global_step" in ast.unparse(node.test):
+            found.append(ast.unparse(node))
+    return found
+
+
+def test_no_second_start_step_formula():
+    from app.engine.core.pipeline import pipeline_optimization
+
+    assert _second_formulas(inspect.getsource(pipeline_optimization)) == []
+    # The positive control: the formula a reader copied is found.
+    bad = "start_step = self.global_step + 1 if self.global_step > 0 else 0\n"
+    assert len(_second_formulas(bad)) == 1
+

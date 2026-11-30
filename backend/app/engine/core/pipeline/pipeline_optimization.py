@@ -981,7 +981,8 @@ class PipelineOptimizationMixin:
             # The step ``train()`` starts at, read by every per-step state through ``_start_step``.
             self._resume_next_step = checkpoint_state.next_step
             self.logger_component.elapsed_offset = checkpoint_state.elapsed_time
-            self.logger_component.step_offset = checkpoint_state.global_step
+            # Steps before the first one this start trains: the first counts as one session step.
+            self.logger_component.step_offset = self._start_step()
             # Apply merged config (checkpoint base + user overrides like
             # max_train_steps, learning_rate, etc.) so subsequent saves
             # persist the correct values.
@@ -1032,9 +1033,10 @@ class PipelineOptimizationMixin:
             # Without this, the scheduler has num_training_steps=total but
             # only steps through remaining, traversing only a fraction of
             # the curve (e.g. 25% of cosine → barely decays).
-            if self.global_step > 0 and self.lr_scheduler is not None:
+            first_step = self._start_step()
+            if first_step > 0 and self.lr_scheduler is not None:
                 max_steps = int(self.config.get("max_train_steps", 1000))
-                remaining = max(max_steps - self.global_step, 1)
+                remaining = max(max_steps - first_step, 1)
                 warmup = int(self.config.get("lr_warmup_steps", 0))
                 sched_type = self.config.get("lr_scheduler", "constant")
                 self.lr_scheduler = LRSchedulerFactory.create(
@@ -1095,8 +1097,7 @@ class PipelineOptimizationMixin:
         self._place_swapped_experts_optimizer_state()
 
         self._primary_before_resume = self._get_primary_model()
-        start_step = self.global_step + 1 if self.global_step > 0 else 0
-        self.driver.on_optimizer_step(start_step - 1)
+        self.driver.on_optimizer_step(self._start_step() - 1)
 
     def _place_swapped_experts_optimizer_state(self) -> None:
         """In swap mode, put both experts' restored state where a run that never stopped has it.

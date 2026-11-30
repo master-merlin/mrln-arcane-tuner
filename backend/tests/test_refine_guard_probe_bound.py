@@ -12,31 +12,40 @@ is not an endpoint the CTA should wait on — the sentence says "unreachable".
 The endpoint under test is a REAL socket that listens and never accepts
 (connections complete in the kernel backlog and then hang), the shape a
 wedged server or a firewall's black-hole presents. Both entry points are
-exercised — they share the one ``asyncio.wait_for`` in ``endpoint_readiness``.
-The caption listing ALSO receives the bound as its httpx timeout, so that
-test takes the inner timeout away (the real listing runs with none) and
-asserts the outer bound's value and that it cancelled the listing; the
-refine listing runs on the client's own 120 s, which only the outer bound
-can cut short. The real timer is armed through a spy that records its bound.
+exercised — they share the one bound in ``endpoint_readiness``. Each silent
+test runs the real listing with NO httpx timeout, so only the outer bound can
+end it, and proves that bound did: the spy's armed timer fired (with
+``PROBE_TIMEOUT_S``), the listing was cancelled (read inside the event loop,
+before ``asyncio.run``'s shutdown cancels anything), and the listener holds a
+pending connection. The armed timer starts only once the listener holds that
+connection, so a slow host cannot fire it before the silent socket is reached.
 
 No test reads a clock or asserts an elapsed time: a loaded host only makes
 them slower. Mutations that turn the silent tests red:
 
-- M1, drop the ``wait_for``: the test's own ``_DEADLINE_S`` fails.
+- M1, drop the bound: the test's own ``_DEADLINE_S`` fails.
 - M2, a literal bound instead of ``PROBE_TIMEOUT_S``: the recorded bound.
 - M3, a literal httpx timeout in the caption listing: the listing's timeout.
+- M4, ``asyncio.shield`` around the listing: the listing is not cancelled.
+- M5, a listing that fails fast (``ConnectError``): no timer fired, nothing
+  cancelled, the listener never reached.
 
-The positive control disarms the timer (see its docstring for why and for
-the mutations that turn it red).
+The bound may be ``asyncio.wait_for`` or ``async with asyncio.timeout``: the
+spy records and arms either. The positive control disarms the timer (see its
+docstring for why and for the mutations that turn it red).
 """
 
 from __future__ import annotations
 
+import ast
 import asyncio
-import inspect
+import contextlib
+import pathlib
+import select
 import socket
-import sys
+from collections.abc import Callable
 
+import httpx
 import pytest
 
 from app.core.llm import openai_compat, provider_settings, refine_guard
@@ -46,17 +55,24 @@ from app.core.llm.ollama_client import OllamaClient
 #: raced: a slow host makes the tests slower, not red.
 _TEST_BOUND_S = 0.05
 #: The tests' own hang deadline, far above any load race: a removed bound
-#: fails HERE instead of waiting out the client's 120 s or hanging the suite.
+#: fails HERE instead of hanging the suite.
 _DEADLINE_S = 30.0
+#: How often the armed timer looks for the listener's pending connection.
+_POLL_S = 0.001
 
 
 @pytest.fixture
-def silent_port():
-    """A loopback port whose listener never reads or answers."""
+def silent_listener():
+    """A loopback listener that never accepts, reads or answers."""
     with socket.socket() as srv:
         srv.bind(("127.0.0.1", 0))
         srv.listen(1)
-        yield srv.getsockname()[1]
+        yield srv
+
+
+def _has_pending_connection(srv: socket.socket) -> bool:
+    """A connection the kernel completed and nobody accepted."""
+    return bool(select.select([srv], [], [], 0)[0])
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -89,24 +105,41 @@ def _run(coro):
     return asyncio.run(asyncio.wait_for(coro, _DEADLINE_S))
 
 
-def _patch_bound(monkeypatch, *, armed: bool) -> _BoundSpy:
+def _patch_bound(monkeypatch, *, armed: bool,
+                 reached: Callable[[], bool] | None = None) -> _BoundSpy:
     """Patch ``PROBE_TIMEOUT_S`` to ``_TEST_BOUND_S`` and install a
     ``_BoundSpy`` as ``refine_guard``'s ``asyncio``."""
     monkeypatch.setattr(refine_guard, "PROBE_TIMEOUT_S", _TEST_BOUND_S)
-    spy = _BoundSpy(armed=armed)
+    spy = _BoundSpy(armed=armed, reached=reached)
     monkeypatch.setattr(refine_guard, "asyncio", spy)
     return spy
 
 
+_CLOCK_MODULES = {"time", "datetime"}
+_CLOCK_NAMES = {"monotonic", "monotonic_ns", "perf_counter", "perf_counter_ns",
+                "process_time", "time", "time_ns", "now", "utcnow", "today"}
+
+
 def test_the_probe_bound_tests_read_no_clock() -> None:
     """The silent tests decide by which layer ended the wait and with which
-    bound, never by elapsed wall time: a loaded host must not turn them red."""
-    assert "time" not in vars(sys.modules[__name__])
-    for test in (test_refine_probe_of_a_silent_endpoint_is_unreachable_within_the_bound,
-                 test_caption_probe_of_a_silent_endpoint_is_unreachable_within_the_bound):
-        source = inspect.getsource(test)
-        assert "perf_counter" not in source, test.__name__
-        assert "elapsed" not in source, test.__name__
+    bound, never by elapsed wall time: a loaded host must not turn them red.
+    Walks the whole module, helpers included: no ``time``/``datetime`` import,
+    and no clock read by name or attribute (``monotonic()``, ``loop.time()``,
+    ``asyncio.get_running_loop().time()``, ``datetime.now()``)."""
+    tree = ast.parse(pathlib.Path(__file__).read_text(encoding="utf-8"))
+    reads: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            reads += [a.name for a in node.names
+                      if a.name.split(".")[0] in _CLOCK_MODULES]
+        elif isinstance(node, ast.ImportFrom):
+            if (node.module or "").split(".")[0] in _CLOCK_MODULES:
+                reads.append(f"from {node.module} import ...")
+        elif isinstance(node, ast.Attribute) and node.attr in _CLOCK_NAMES:
+            reads.append(ast.unparse(node))
+        elif isinstance(node, ast.Name) and node.id in _CLOCK_NAMES:
+            reads.append(node.id)
+    assert reads == []
 
 
 def test_shipped_bound_is_a_few_seconds() -> None:
@@ -115,83 +148,138 @@ def test_shipped_bound_is_a_few_seconds() -> None:
 
 
 def test_refine_probe_of_a_silent_endpoint_is_unreachable_within_the_bound(
-        monkeypatch, silent_port) -> None:
-    """The refine listing runs on the client's 120 s inference timeout, so
-    only the outer bound can end it before the test's deadline: the verdict
-    proves that bound fired, and the spy that it was ``PROBE_TIMEOUT_S``."""
-    spy = _patch_bound(monkeypatch, armed=True)
-    url = f"http://127.0.0.1:{silent_port}"
+        monkeypatch, silent_listener) -> None:
+    """The refine listing is the real ``OllamaClient.list_models`` against the
+    real silent socket, on an httpx client with no timeout at all: only the
+    outer bound can end it, and the test proves it did — the armed timer
+    fired with ``PROBE_TIMEOUT_S`` and cancelled the listing."""
+    spy = _patch_bound(monkeypatch, armed=True,
+                       reached=lambda: _has_pending_connection(silent_listener))
+    url = f"http://127.0.0.1:{silent_listener.getsockname()[1]}"
 
-    ready = _run(refine_guard.refine_readiness(OllamaClient(base_url=url)))
+    async def go():
+        async with httpx.AsyncClient(timeout=httpx.Timeout(None)) as http:
+            client = OllamaClient(base_url=url, client=http)
+            listing = _ListingSpy(client.list_models)
+            client.list_models = listing
+            ready = await refine_guard.refine_readiness(client)
+            return ready, listing.cancelled
+
+    ready, cancelled = _run(go())
 
     assert ready.available is False
     assert ready.reason == refine_guard.unreachable_reason(url), ready.reason
     assert spy.bounds == [_TEST_BOUND_S]
+    assert spy.timeouts == 1
+    assert cancelled
+    assert _has_pending_connection(silent_listener)
 
 
 def test_caption_probe_of_a_silent_endpoint_is_unreachable_within_the_bound(
-        monkeypatch, silent_port) -> None:
+        monkeypatch, silent_listener) -> None:
     """The caption listing is the real async client against the real silent
     socket, with its own httpx timeout taken away: only the outer bound can
-    end it, so the verdict proves that bound fired, with ``PROBE_TIMEOUT_S``,
+    end it, so the test proves that bound fired, with ``PROBE_TIMEOUT_S``,
     and cancelled the listing. The listing still records the timeout the probe
     handed it."""
-    spy = _patch_bound(monkeypatch, armed=True)
+    spy = _patch_bound(monkeypatch, armed=True,
+                       reached=lambda: _has_pending_connection(silent_listener))
     listing = _ListingSpy(openai_compat.list_models_async)
     monkeypatch.setattr(openai_compat, "list_models_async", listing)
-    base = f"http://127.0.0.1:{silent_port}/v1"
+    base = f"http://127.0.0.1:{silent_listener.getsockname()[1]}/v1"
     mgr = _FakeSettingsManager(
         {provider_settings.MODULE: {"providers": {"custom": {"base_url": base}}}})
     monkeypatch.setattr(provider_settings, "_manager", lambda: mgr)
 
-    ready = _run(refine_guard.caption_provider_readiness("custom", "llava:13b"))
+    async def go():
+        ready = await refine_guard.caption_provider_readiness("custom", "llava:13b")
+        return ready, listing.cancelled
+
+    ready, cancelled = _run(go())
 
     assert ready.available is False
     assert ready.reason == refine_guard.unreachable_reason(
         base, refine_guard.CAPTION_SURFACE), ready.reason
     assert spy.bounds == [_TEST_BOUND_S]
+    assert spy.timeouts == 1
     assert listing.calls == [(base, _TEST_BOUND_S)]
-    assert listing.cancelled
+    assert cancelled
+    assert _has_pending_connection(silent_listener)
 
 
 class _BoundSpy:
     """Stands in for the ``asyncio`` name inside ``refine_guard``.
 
-    ``wait_for`` records the bound it was asked for. Unarmed, it arms no
-    timer; armed, it arms the real one with that bound. Every other
-    attribute is the real module's.
+    ``wait_for`` and ``timeout`` record the bound they were asked for.
+    Unarmed, they arm no timer. Armed, they arm a real ``asyncio.timeout``
+    that fires the bound's delay after ``reached()`` first holds, and count
+    in ``timeouts`` each wait it ended. Every other attribute is the real
+    module's.
     """
 
-    def __init__(self, armed: bool = False) -> None:
+    def __init__(self, armed: bool = False,
+                 reached: Callable[[], bool] | None = None) -> None:
         self.armed = armed
+        self.reached = reached
         self.bounds: list[float] = []
+        self.timeouts = 0
 
     async def wait_for(self, aw, timeout):
         self.bounds.append(timeout)
-        if self.armed:
-            return await asyncio.wait_for(aw, timeout)
-        return await aw
+        if not self.armed:
+            return await aw
+        async with self._armed(timeout):
+            return await aw
+
+    def timeout(self, delay):
+        self.bounds.append(delay)
+        if not self.armed:
+            return contextlib.nullcontext()
+        return self._armed(delay)
+
+    @contextlib.asynccontextmanager
+    async def _armed(self, delay):
+        try:
+            async with asyncio.timeout(None) as deadline:
+                fire = asyncio.create_task(self._fire_once_reached(deadline, delay))
+                try:
+                    yield
+                finally:
+                    fire.cancel()
+        except TimeoutError:
+            self.timeouts += 1
+            raise
+
+    async def _fire_once_reached(self, deadline, delay) -> None:
+        if self.reached is not None:
+            while not self.reached():
+                await asyncio.sleep(_POLL_S)
+        await asyncio.sleep(delay)
+        deadline.reschedule(0)  # a deadline already past: the timer fires now
 
     def __getattr__(self, name):
         return getattr(asyncio, name)
 
 
 class _ListingSpy:
-    """Stands in for ``openai_compat.list_models_async``: records each call's
-    ``(base_url, timeout)`` and whether a cancellation ended it, and awaits
-    the real listing with NO httpx timeout, so nothing but the probe's outer
-    bound can end it."""
+    """Stands in for a listing (``OllamaClient.list_models`` or
+    ``openai_compat.list_models_async``): records each call's
+    ``(base_url, timeout)`` where a timeout is passed, and whether a
+    cancellation ended it, and awaits the real listing with NO httpx timeout,
+    so nothing but the probe's outer bound can end it."""
 
     def __init__(self, real) -> None:
         self.real = real
         self.calls: list[tuple[str, float | None]] = []
         self.cancelled = False
 
-    async def __call__(self, *, base_url: str, api_key: str | None,
-                       timeout: float | None) -> list[str]:
-        self.calls.append((base_url, timeout))
+    async def __call__(self, **kwargs) -> list[str]:
+        if "timeout" in kwargs:
+            self.calls.append((kwargs["base_url"], kwargs["timeout"]))
+            # Explicitly no timeout in any phase; a bare None reads as "unset".
+            kwargs["timeout"] = httpx.Timeout(None)
         try:
-            return await self.real(base_url=base_url, api_key=api_key, timeout=None)
+            return await self.real(**kwargs)
         except asyncio.CancelledError:
             self.cancelled = True
             raise

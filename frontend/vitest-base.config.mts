@@ -1,3 +1,4 @@
+import { availableParallelism } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vitest/config';
 import { SpecCompletenessReporter } from './src/testing/spec-completeness';
@@ -15,7 +16,8 @@ export default defineConfig({
     disableConsoleIntercept: true,
     // Every scheduled spec file is accounted for: one that never finishes fails the run by name.
     reporters: ['default', new SpecCompletenessReporter({ root: repositoryRoot })],
-    // The worker count is bounded; vitest's worker-count environment variable can still lower it.
-    maxWorkers: 4,
+    // At most 4 workers, and never more than the cores leave (vitest's own default is one
+    // fewer than the cores). vitest's worker-count environment variable replaces this value.
+    maxWorkers: Math.min(4, Math.max(1, availableParallelism() - 1)),
   },
 });

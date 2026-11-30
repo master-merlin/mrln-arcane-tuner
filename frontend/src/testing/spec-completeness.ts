@@ -5,6 +5,11 @@
  *
  * It imports nothing from Node or vitest: the runner config loads it in Node, and its
  * own spec loads it in the jsdom test environment.
+ *
+ * The Angular unit-test builder does not exit with vitest's own status: it fails the
+ * build when `process.exitCode` is 1 after the run (its check for coverage thresholds),
+ * which is what the default `fail` sets. A builder that drops that check would let a
+ * missing file pass again; the dropped-file run in the Try list proves the exit code.
  */
 
 /** The states in which a test module has run to its end. */

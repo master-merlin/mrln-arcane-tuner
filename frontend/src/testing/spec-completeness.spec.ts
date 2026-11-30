@@ -64,7 +64,7 @@ describe('SpecCompletenessReporter', () => {
     expect(fail).toHaveBeenCalledTimes(0);
   });
 
-  it('the default fail sets exit code 1 and restores nothing', () => {
+  it('the default fail writes the names to stderr and sets exit code 1', () => {
     const proc = nodeProcess();
     const savedExitCode = proc.exitCode;
     const writes: string[] = [];

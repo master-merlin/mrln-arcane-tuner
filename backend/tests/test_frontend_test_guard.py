@@ -27,7 +27,8 @@ GATE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "gate.yml"
 
 #: `--reporters`, `--reporter`, with `=` or a space: each replaces the config's list.
 REPORTER_FLAG = re.compile(r"--reporters?\b")
-WORKER_CAP = re.compile(r"\bmaxWorkers\s*:\s*(\d+)")
+#: `maxWorkers: 4`, or `maxWorkers: Math.min(4, ...)`: the number is the ceiling.
+WORKER_CAP = re.compile(r"\bmaxWorkers\s*:\s*(?:Math\.min\(\s*)?(\d+)")
 REPORTERS_LIST = re.compile(r"\breporters\s*:\s*\[(.*?)\]", re.DOTALL)
 
 
@@ -62,9 +63,12 @@ def test_runner_config_installs_the_completeness_reporter() -> None:
     assert "SpecCompletenessReporter" in reporters.group(1)
 
     angular = json.loads((FRONTEND / "angular.json").read_text(encoding="utf-8"))
-    options = angular["projects"]["frontend"]["architect"]["test"]["options"]
+    test_target = angular["projects"]["frontend"]["architect"]["test"]
+    options = test_target["options"]
     assert options["runnerConfig"] == "vitest-base.config.mts"
     assert "reporters" not in options
+    for name, configuration in (test_target.get("configurations") or {}).items():
+        assert "reporters" not in configuration, f"test configuration {name!r} replaces the reporters"
 
 
 def test_no_test_command_replaces_the_reporters() -> None:
@@ -73,7 +77,9 @@ def test_no_test_command_replaces_the_reporters() -> None:
 
     gate_commands = workflow_run_commands(GATE_WORKFLOW.read_text(encoding="utf-8"))
     assert "npm run test -- --watch=false" in gate_commands
-    assert reporter_overrides(gate_commands) == []
+    for workflow in sorted(GATE_WORKFLOW.parent.glob("*.y*ml")):
+        commands = workflow_run_commands(workflow.read_text(encoding="utf-8"))
+        assert reporter_overrides(commands) == [], workflow.name
 
     # Positive controls: a flag on one line, and a flag inside a multiline body.
     assert reporter_overrides(["ng test --reporters=dot"]) == ["ng test --reporters=dot"]
@@ -91,4 +97,5 @@ def test_runner_config_caps_workers_at_four() -> None:
 
     # Positive controls.
     assert config_worker_cap("maxWorkers: 8") == 8
+    assert config_worker_cap("maxWorkers: Math.min(8, cores)") == 8
     assert config_worker_cap("") is None

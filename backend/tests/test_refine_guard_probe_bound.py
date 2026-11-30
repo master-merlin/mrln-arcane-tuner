@@ -213,7 +213,8 @@ class _BoundSpy:
     ``wait_for`` and ``timeout`` record the bound they were asked for.
     Unarmed, they arm no timer. Armed, they arm a real ``asyncio.timeout``
     that fires the bound's delay after ``reached()`` first holds, and count
-    in ``timeouts`` each wait it ended. Every other attribute is the real
+    in ``timeouts`` each wait that timer ended (its own deadline expired, not
+    a ``TimeoutError`` from another layer). Every other attribute is the real
     module's.
     """
 
@@ -239,15 +240,19 @@ class _BoundSpy:
 
     @contextlib.asynccontextmanager
     async def _armed(self, delay):
+        deadline = asyncio.timeout(None)
         try:
-            async with asyncio.timeout(None) as deadline:
+            async with deadline:
                 fire = asyncio.create_task(self._fire_once_reached(deadline, delay))
                 try:
                     yield
                 finally:
                     fire.cancel()
         except TimeoutError:
-            self.timeouts += 1
+            # Only this spy's own deadline counts: a TimeoutError from any
+            # other layer (an inner timeout) is no evidence the bound fired.
+            if deadline.expired():
+                self.timeouts += 1
             raise
 
     async def _fire_once_reached(self, deadline, delay) -> None:
@@ -268,8 +273,9 @@ class _ListingSpy:
     cancellation ended it, and awaits the real listing with NO httpx timeout,
     so nothing but the probe's outer bound can end it."""
 
-    def __init__(self, real) -> None:
+    def __init__(self, real, inner_bound: float | None = None) -> None:
         self.real = real
+        self.inner_bound = inner_bound
         self.calls: list[tuple[str, float | None]] = []
         self.cancelled = False
 
@@ -278,11 +284,41 @@ class _ListingSpy:
             self.calls.append((kwargs["base_url"], kwargs["timeout"]))
             # Explicitly no timeout in any phase; a bare None reads as "unset".
             kwargs["timeout"] = httpx.Timeout(None)
-        try:
-            return await self.real(**kwargs)
-        except asyncio.CancelledError:
-            self.cancelled = True
-            raise
+        # ``inner_bound`` (the control test only): a timeout layer of its own
+        # inside the outer bound, which must not count as the outer's.
+        async with asyncio.timeout(self.inner_bound):
+            try:
+                return await self.real(**kwargs)
+            except asyncio.CancelledError:
+                self.cancelled = True
+                raise
+
+
+def test_an_inner_timeout_is_not_counted_as_the_outer_bound(
+        monkeypatch, silent_listener) -> None:
+    """Another timeout layer inside the probe's bound ends the listing first
+    (it starts before the armed timer and is shorter): the spy must not count
+    that ``TimeoutError`` as its own timer firing — only its own deadline's
+    expiry is the outer bound's evidence."""
+    spy = _patch_bound(monkeypatch, armed=True,
+                       reached=lambda: _has_pending_connection(silent_listener))
+    url = f"http://127.0.0.1:{silent_listener.getsockname()[1]}"
+
+    async def go():
+        async with httpx.AsyncClient(timeout=httpx.Timeout(None)) as http:
+            client = OllamaClient(base_url=url, client=http)
+            listing = _ListingSpy(client.list_models, inner_bound=_TEST_BOUND_S / 5)
+            client.list_models = listing
+            ready = await refine_guard.refine_readiness(client)
+            return ready, listing.cancelled
+
+    ready, cancelled = _run(go())
+
+    assert ready.available is False
+    assert ready.reason == refine_guard.unreachable_reason(url), ready.reason
+    assert spy.bounds == [_TEST_BOUND_S]
+    assert cancelled
+    assert spy.timeouts == 0
 
 
 def test_positive_control_an_answering_endpoint_is_judged_not_timed_out(

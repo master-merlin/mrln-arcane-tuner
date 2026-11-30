@@ -29,16 +29,15 @@ import time
 
 import pytest
 
-from app.core.llm import provider_settings, refine_guard
+from app.core.llm import openai_compat, provider_settings, refine_guard
 from app.core.llm.ollama_client import OllamaClient
 
-#: Patched-in bound for the behavioural tests: fast, and still a real wait.
-_TEST_BOUND_S = 0.5
-#: The test's own deadline — a removed bound fails HERE, never hangs the suite.
-_DEADLINE_S = 3.0
-#: The positive control's own deadline, far above any load race: a wedged
-#: listing fails here instead of waiting out the client's 120 s.
-_LIVE_DEADLINE_S = 30.0
+#: Patched-in bound for the behavioural tests. Its value is asserted, never
+#: raced: a slow host makes the tests slower, not red.
+_TEST_BOUND_S = 0.05
+#: The tests' own hang deadline, far above any load race: a removed bound
+#: fails HERE instead of waiting out the client's 120 s or hanging the suite.
+_DEADLINE_S = 30.0
 
 
 @pytest.fixture
@@ -58,9 +57,11 @@ def _refine_guard_is_left_as_found():
     whatever order other autouse fixtures set up in."""
     asyncio_before = refine_guard.asyncio
     bound_before = refine_guard.PROBE_TIMEOUT_S
+    listing_before = openai_compat.list_models_async
     yield
     assert refine_guard.asyncio is asyncio_before
     assert refine_guard.PROBE_TIMEOUT_S == bound_before
+    assert openai_compat.list_models_async is listing_before
 
 
 class _FakeSettingsManager:
@@ -99,42 +100,85 @@ def test_refine_probe_of_a_silent_endpoint_is_unreachable_within_the_bound(
 
 def test_caption_probe_of_a_silent_endpoint_is_unreachable_within_the_bound(
         monkeypatch, silent_port) -> None:
+    """The caption listing is the real async client against the real silent
+    socket, with its own httpx timeout taken away: only the outer bound can
+    end it, so the verdict proves that bound fired, with ``PROBE_TIMEOUT_S``,
+    and cancelled the listing. The listing still records the timeout the probe
+    handed it."""
     monkeypatch.setattr(refine_guard, "PROBE_TIMEOUT_S", _TEST_BOUND_S)
+    spy = _BoundSpy(armed=True)
+    monkeypatch.setattr(refine_guard, "asyncio", spy)
+    listing = _ListingSpy(openai_compat.list_models_async)
+    monkeypatch.setattr(openai_compat, "list_models_async", listing)
     base = f"http://127.0.0.1:{silent_port}/v1"
     mgr = _FakeSettingsManager(
         {provider_settings.MODULE: {"providers": {"custom": {"base_url": base}}}})
     monkeypatch.setattr(provider_settings, "_manager", lambda: mgr)
 
-    t0 = time.perf_counter()
     ready = _run(refine_guard.caption_provider_readiness("custom", "llava:13b"))
-    elapsed = time.perf_counter() - t0
 
     assert ready.available is False
     assert ready.reason == refine_guard.unreachable_reason(
         base, refine_guard.CAPTION_SURFACE), ready.reason
-    assert elapsed < _TEST_BOUND_S + 1.5, f"probe took {elapsed:.2f}s"
+    assert spy.bounds == [_TEST_BOUND_S]
+    assert listing.timeouts == [_TEST_BOUND_S]
+    assert listing.base_urls == [base]
+    assert listing.ended == ["cancelled"]
 
 
 class _BoundSpy:
     """Stands in for the ``asyncio`` name inside ``refine_guard``.
 
-    ``wait_for`` and ``timeout`` record the bound they were asked for and arm
-    no timer; every other attribute is the real module's.
+    ``wait_for`` and ``timeout`` record the bound they were asked for. Unarmed,
+    they arm no timer; armed, they arm the real one with that bound. Every
+    other attribute is the real module's.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, armed: bool = False) -> None:
+        self.armed = armed
         self.bounds: list[float] = []
 
     async def wait_for(self, aw, timeout):
         self.bounds.append(timeout)
+        if self.armed:
+            return await asyncio.wait_for(aw, timeout)
         return await aw
 
     def timeout(self, delay):
         self.bounds.append(delay)
+        if self.armed:
+            return asyncio.timeout(delay)
         return contextlib.nullcontext()
 
     def __getattr__(self, name):
         return getattr(asyncio, name)
+
+
+class _ListingSpy:
+    """Stands in for ``openai_compat.list_models_async``: records what the
+    probe asked for and how the call ended, and awaits the real listing with
+    NO httpx timeout, so nothing but the probe's outer bound can end it."""
+
+    def __init__(self, real) -> None:
+        self.real = real
+        self.base_urls: list[str] = []
+        self.timeouts: list[float] = []
+        self.ended: list[str] = []
+
+    async def __call__(self, *, base_url: str, api_key: str | None,
+                       timeout: float) -> list[str]:
+        self.base_urls.append(base_url)
+        self.timeouts.append(timeout)
+        try:
+            models = await self.real(base_url=base_url, api_key=api_key, timeout=None)
+        except asyncio.CancelledError:
+            self.ended.append("cancelled")
+            raise
+        except BaseException as e:
+            self.ended.append(type(e).__name__)
+            raise
+        self.ended.append("returned")
+        return models
 
 
 def test_positive_control_an_answering_endpoint_is_judged_not_timed_out(
@@ -143,7 +187,7 @@ def test_positive_control_an_answering_endpoint_is_judged_not_timed_out(
     the real socket, its answer decides the verdict, and the probe asked for
     ``PROBE_TIMEOUT_S`` — recorded, with the timer disarmed: a live answer raced
     against a short bound is decided by the host's load (client construction
-    alone can spend most of it). Its hang bound is its own ``_LIVE_DEADLINE_S``.
+    alone can spend most of it). Its hang bound is ``_DEADLINE_S``.
 
     Red when the timeout replaces the call (``raise TimeoutError``: the
     verdict; a canned list under the bound: no ``/api/tags`` hit), the bound
@@ -155,7 +199,7 @@ def test_positive_control_an_answering_endpoint_is_judged_not_timed_out(
     fake_ollama.models[:] = ["qwen2.5:7b-instruct"]
 
     def live(coro):
-        return asyncio.run(asyncio.wait_for(coro, _LIVE_DEADLINE_S))
+        return asyncio.run(asyncio.wait_for(coro, _DEADLINE_S))
 
     ready = live(refine_guard.refine_readiness(
         OllamaClient(base_url=fake_ollama.url), "qwen2.5:7b-instruct"))

@@ -942,8 +942,8 @@ def test_a_definition_the_product_cannot_compare_is_refused_before_the_copy_or_a
     def product_facts(definition_id, arms, env, context):  # the product's own checks, as its child runs them
         try:
             return facts_module.facts_here("sdxl_base_1.0", arms, context)
-        except ValueError as exc:
-            raise RuntimeError(f"the product facts child exited with 1: {exc}") from None
+        except facts_module.Refused as exc:
+            raise RuntimeError(str(exc)) from None
 
     def download(*args):
         raise AssertionError("a download for a definition the comparison refuses")

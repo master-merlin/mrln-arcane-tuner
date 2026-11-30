@@ -133,8 +133,8 @@ def test_the_dry_run_refuses_a_controller_arm_that_misses_a_setting(world, capsy
     def product_facts(definition_id, arms, env, context):  # the product's own checks, as its child runs them
         try:
             return facts_module.facts_here(definition_id, arms, context)
-        except ValueError as exc:
-            raise RuntimeError(f"the product facts child exited with 1: {exc}") from None
+        except facts_module.Refused as exc:
+            raise RuntimeError(str(exc)) from None
 
     ctrl = {"noise_sampler": "band_table", "band_table": [0.125] * 8, "radc_controller_enabled": True}
     path = _config(world, arms={"family": {}, "ctrl": ctrl}, baseline="family",
@@ -145,6 +145,7 @@ def test_the_dry_run_refuses_a_controller_arm_that_misses_a_setting(world, capsy
     problems = [line for line in capsys.readouterr().out.splitlines() if line.startswith("PROBLEM:")]
     assert len(problems) == 1
     assert "radc_controller_enabled needs validation_noise_draws of 2 or more" in problems[0]
+    assert problems[0].startswith("PROBLEM: the comparison can't train ")
     assert world.backend_starts == 0 and world.trainer_starts == 0
 
 

@@ -31,6 +31,8 @@ from app.engine.strategies.timestep_keys import (
 )
 
 MARKER = "SAMPLER-COMPARE-FACTS "
+REFUSED_MARKER = "SAMPLER-COMPARE-REFUSED "
+TAIL_CHARS = 1500
 CHILD_TIMEOUT_S = 300
 DOWNLOAD_TIMEOUT_S = 6 * 3600  # a missing model of tens of GB on a slow line, still bounded
 MASKS_TIMEOUT_S = 3600  # every masked picture of a large dataset, made again once
@@ -273,9 +275,13 @@ def _effective(definition: Any, settings: dict, own_draw: bool, seed: dict | Non
     return out
 
 
+class Refused(ValueError):
+    """The comparison can't run as asked; its message is the one sentence the user reads."""
+
+
 def facts_here(definition_id: str, arms: dict[str, dict], context: dict | None = None) -> dict:
     """The facts, resolved in this process (it imports the engine, and with it torch). A definition
-    no comparison can train (``refusal``) raises ``ValueError`` naming why. ``context`` is what a
+    no comparison can train (``refusal``) raises ``Refused`` naming why. ``context`` is what a
     seeded table and the controller's start conditions read (:func:`normalised_context`)."""
     from app.engine.core.pipeline.pipeline_data import _resolve_api_port
     from app.engine.models.registry import registry
@@ -284,11 +290,11 @@ def facts_here(definition_id: str, arms: dict[str, dict], context: dict | None =
     registry.initialize()
     definition = registry.get_definition(definition_id)
     if definition is None:
-        raise ValueError(f"no model definition {definition_id!r}")
+        raise Refused(f"no model definition {definition_id!r}")
     own_draw = _own_draw(definition)
     reason, seeds = refusal(definition, arms, own_draw, context)
     if reason:
-        raise ValueError(f"the comparison can't train {definition_id}: {reason}")
+        raise Refused(f"the comparison can't train {definition_id}: {reason}")
     resolved = {arm: _effective(definition, settings, own_draw, seeds.get(arm)) for arm, settings in arms.items()}
     return {"api_port": _resolve_api_port(), "family": definition.family, "arms": resolved,
             "hub_paths": hub_paths(definition), "local_hub_paths": loader_hub_paths(definition)}
@@ -330,6 +336,23 @@ def run_child(argv: list[str], env: dict[str, str], timeout_s: float) -> tuple[i
     return proc.returncode, out, err
 
 
+def tail(text: str) -> str:
+    """The last ``TAIL_CHARS`` of ``text``, starting at a line start rather than mid-word."""
+    if len(text) <= TAIL_CHARS:
+        return text
+    cut = text[-TAIL_CHARS:]
+    if text[-TAIL_CHARS - 1] == "\n":
+        return cut
+    newline = cut.find("\n")
+    return cut[newline + 1:] if newline != -1 else cut
+
+
+def _marked(stdout: str, marker: str) -> Any:
+    """The JSON on the last ``marker`` line of ``stdout``, or None."""
+    return next((json.loads(line[len(marker):]) for line in reversed(stdout.splitlines())
+                 if line.startswith(marker)), None)
+
+
 def facts_in_child(definition_id: str, arms: dict[str, dict], env: dict[str, str], python: str,
                    context: dict | None = None) -> dict:
     """``facts_here`` in a child of ``python`` under ``env``, bounded by ``CHILD_TIMEOUT_S``."""
@@ -341,11 +364,14 @@ def facts_in_child(definition_id: str, arms: dict[str, dict], env: dict[str, str
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"the product facts child did not answer within {CHILD_TIMEOUT_S} s") from None
     if code != 0:
-        raise RuntimeError(f"the product facts child exited with {code}: {stderr[-1500:]}")
-    for line in reversed(stdout.splitlines()):
-        if line.startswith(MARKER):
-            return json.loads(line[len(MARKER):])
-    raise RuntimeError(f"the product facts child printed no facts: {stdout[-1500:]}")
+        refused = _marked(stdout, REFUSED_MARKER)
+        if refused is not None:
+            raise RuntimeError(refused)
+        raise RuntimeError(f"the product facts child exited with {code}: {tail(stderr)}")
+    found = _marked(stdout, MARKER)
+    if found is None:
+        raise RuntimeError(f"the product facts child printed no facts: {tail(stdout)}")
+    return found
 
 
 def _family_loader(definition: Any) -> Any:
@@ -421,7 +447,7 @@ def prefetch_in_child(definition_id: str, env: dict[str, str], python: str) -> N
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"the weight download did not finish within {DOWNLOAD_TIMEOUT_S / 3600:g} h") from None
     if code != 0:
-        raise RuntimeError(f"the weight download exited with {code}: {stderr[-1500:]}")
+        raise RuntimeError(f"the weight download exited with {code}: {tail(stderr)}")
 
 
 def rebuild_masks_here(dataset: str, opacity: float) -> dict:
@@ -453,11 +479,10 @@ def rebuild_masks_in_child(dataset: Path, opacity: float, env: dict[str, str], p
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"rebuilding the masked pictures did not finish within {MASKS_TIMEOUT_S} s") from None
     if code != 0:
-        raise RuntimeError(f"rebuilding the masked pictures exited with {code}: {stderr[-1500:]}")
-    result = next((json.loads(line[len(MARKER):]) for line in reversed(stdout.splitlines())
-                   if line.startswith(MARKER)), None)
+        raise RuntimeError(f"rebuilding the masked pictures exited with {code}: {tail(stderr)}")
+    result = _marked(stdout, MARKER)
     if result is None:
-        raise RuntimeError(f"rebuilding the masked pictures printed no result: {stdout[-1500:]}")
+        raise RuntimeError(f"rebuilding the masked pictures printed no result: {tail(stdout)}")
     if result["failed"] or result["skipped"]:
         names = ", ".join(result["failed"]) or f"{result['skipped']} skipped"
         raise RuntimeError(f"the masked pictures of {names} could not be rebuilt from their masks; nothing "
@@ -474,7 +499,13 @@ def main(argv: list[str]) -> int:
         return 0
     definition_id, arms, *rest = argv
     context = json.loads(rest[0]) if rest else None
-    sys.stdout.write(MARKER + json.dumps(facts_here(definition_id, json.loads(arms), context)) + "\n")
+    try:
+        found = facts_here(definition_id, json.loads(arms), context)
+    except Refused as exc:  # the user reads this sentence alone, not a traceback under the engine's warnings
+        sys.stdout.write(REFUSED_MARKER + json.dumps(str(exc)) + "\n")
+        sys.stdout.flush()
+        return 2
+    sys.stdout.write(MARKER + json.dumps(found) + "\n")
     sys.stdout.flush()
     return 0
 

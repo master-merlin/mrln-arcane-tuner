@@ -345,8 +345,29 @@ def test_the_dry_runs_facts_child_refuses_a_definition_it_cannot_compare(tmp_pat
     settings.write_text("{}", encoding="utf-8")
     env = {**os.environ, "MRLN_SETTINGS_PATH": str(settings), "MRLN_SERVER_LOG_PATH": str(tmp_path / "server.log"),
            "PYTHONDONTWRITEBYTECODE": "1"}
-    with pytest.raises(RuntimeError, match="(?s)exited with .*declares no flow-matching timestep sampling"):
-        facts.facts_in_child("sdxl_base_1.0", {"a": {"timestep_sampling": "radc"}}, env, sys.executable)
+    arms = {"a": {"timestep_sampling": "radc"}}
+    with pytest.raises(ValueError) as here:
+        facts.facts_here("sdxl_base_1.0", arms)
+    with pytest.raises(RuntimeError) as child:
+        facts.facts_in_child("sdxl_base_1.0", arms, env, sys.executable)
+    # The refusal is the whole message: no exit code, no warnings, no traceback.
+    assert str(child.value) == str(here.value)
+    assert "declares no flow-matching timestep sampling" in str(child.value)
+    assert "Traceback" not in str(child.value) and "\n" not in str(child.value)
+
+
+def test_a_crashed_facts_child_reports_its_code_and_a_tail_cut_at_a_line(monkeypatch):
+    lines = [f"W1130 warning line {i} about something deprecated" for i in range(80)]
+    stderr = "\n".join([*lines, "Traceback (most recent call last):", "KeyError: 'boom'"]) + "\n"
+    monkeypatch.setattr(facts, "run_child", lambda argv, env, timeout_s: (1, "", stderr))
+    with pytest.raises(RuntimeError) as crashed:
+        facts.facts_in_child("moss-image-base", {"a": {}}, {}, sys.executable)
+    text = str(crashed.value)
+    head, tail = text.split(": ", 1)
+    assert head == "the product facts child exited with 1"
+    assert stderr.endswith(tail)
+    assert stderr[len(stderr) - len(tail) - 1] == "\n"  # the tail starts at a line start
+    assert len(tail) <= 1500 and "KeyError: 'boom'" in tail
 
 
 CONTEXT = {"resolutions": [1024], "bands": 8, "steps": 64, "noise_draws": 2}

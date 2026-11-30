@@ -1030,24 +1030,32 @@ class PipelineOptimizationMixin:
                     ),
                 )
 
-            # The schedule the run's settings name, over all its steps, continued at the
-            # first step this start trains: each step gets the learning rate the unbroken
-            # run gives it, warmup is never repeated, and a run extended past its old end
+            # The schedule the run's settings name, over all its steps, continued where the
+            # restored scheduler stood: each step gets the learning rate the unbroken run
+            # gives it, warmup is never repeated, and a run extended past its old end
             # carries on along the longer curve. Built from the settings rather than kept
             # as restored, because the restored scheduler's lr is the one its own
             # (possibly shorter) curve set after the checkpoint's last step.
             if first_step > 0 and self.lr_scheduler is not None:
+                # The restored scheduler's own count of steps taken, not the loop's index:
+                # a window with no valid backward pass advances the index but takes no
+                # scheduler step. A checkpoint without scheduler state (an older one, or a
+                # changed schedule type) has no count to read: the first step stands in.
+                position = first_step
+                if "scheduler" in checkpoint_state.components_loaded:
+                    position = int(self.lr_scheduler.last_epoch)
                 max_steps = int(self.config.get("max_train_steps", 1000))
                 warmup = int(self.config.get("lr_warmup_steps", 0))
                 sched_type = self.config.get("lr_scheduler", "constant")
                 self.lr_scheduler = LRSchedulerFactory.create(
-                    sched_type, self.optimizer, warmup, max_steps, first_step=first_step,
+                    sched_type, self.optimizer, warmup, max_steps, first_step=position,
                 )
                 self.logger.info(
                     "scheduler_continued_for_resume",
                     scheduler=sched_type,
                     total_steps=max_steps,
                     first_step=first_step,
+                    schedule_position=position,
                 )
 
             self._resume_noise_sampler(resume_path)

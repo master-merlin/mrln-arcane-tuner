@@ -97,7 +97,9 @@ class _Trainer(StubLoop, PipelineOptimizationMixin):
         lr_scheduler: str = "constant",
         warmup: int = 0,
         validation_every: int | None = None,
+        nan_at: int | None = None,
     ) -> None:
+        self._nan_at = nan_at
         self.logger = MagicMock()
         self.config = {
             "max_train_steps": max_steps,
@@ -183,6 +185,12 @@ class _Trainer(StubLoop, PipelineOptimizationMixin):
             raise _Killed()
         self.lrs.append(self.optimizer.param_groups[0]["lr"])
         return super().forward_pass(noisy_input, timesteps, text_emb, batch)
+
+    def _compute_step_loss(self, pred, target, timesteps, batch, grad_accum):
+        loss = super()._compute_step_loss(pred, target, timesteps, batch, grad_accum)
+        if self.global_step == self._nan_at:
+            return loss * float("nan")  # the window has no valid backward pass: no step is taken
+        return loss
 
 
 def _recorded_pass(trainer, split, step):
@@ -480,6 +488,23 @@ def test_a_resumed_schedule_continues_the_unbroken_runs_learning_rate(tmp_path, 
     assert (unbroken.lrs[0], unbroken.lrs[warmup]) == (0.0, 1e-3)  # warms up, then decays
     assert unbroken.lrs[-1] < unbroken.lrs[warmup]
     assert list(first.lrs[: first.held[folder]]) + second.lrs == list(unbroken.lrs)
+    got = _lora(second)
+    assert all(torch.equal(unbroken.lora[name], got[name]) for name in got)
+
+
+def test_a_resume_after_a_skipped_window_continues_the_schedules_own_position(tmp_path, sessions):
+    """Step 1's window is all NaN: the loop moves on, the schedule doesn't. The checkpoint at
+    step 3 holds a schedule three steps in, not four, and the resume continues from there."""
+    kwargs = {"lr_scheduler": "linear", "warmup": 2, "nan_at": 1}
+    unbroken = sessions(**kwargs)
+    out = unbroken.copy(tmp_path)
+
+    second = _resumed(out, "checkpoint-000003", trained=[], **kwargs)
+    _train(second)
+
+    # The schedule's step 3 (5/6 of the peak), where the step count's 4 would give 4/6.
+    assert second.lrs[0] == pytest.approx(1e-3 * 5 / 6)
+    assert second.lrs == list(unbroken.lrs[4:])
     got = _lora(second)
     assert all(torch.equal(unbroken.lora[name], got[name]) for name in got)
 

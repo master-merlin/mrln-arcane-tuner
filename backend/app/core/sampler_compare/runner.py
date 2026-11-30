@@ -12,6 +12,7 @@ the queue by name. Nothing is deleted: a partial run is moved aside.
 from __future__ import annotations
 
 import datetime
+import functools
 import hashlib
 import contextlib
 import json
@@ -34,6 +35,7 @@ from typing import Any
 import port_resolver
 import psutil
 import restart_launcher
+import yaml
 
 from app.core.container_config import auth_token
 from app.core.db.engine import DatabaseEngine
@@ -139,11 +141,7 @@ class Seams:
 # ── One comparison per work folder ──────────────────────────────────────────
 
 LOCK_FILE = "run.lock"
-_HELD: set[str] = set()  # the work folders this process holds: the lock is taken once per process
-
-
-def _lock_path(c: Comparison) -> Path:
-    return c.work_dir / LOCK_FILE
+_HELD: set[str] = set()  # the folders this process holds: the lock is taken once per process
 
 
 def _try_lock(fd: int) -> bool:
@@ -172,7 +170,7 @@ def _unlock(fd: int) -> None:
 
 
 def _busy(c: Comparison) -> str:
-    return (f"another comparison is running in {c.work_dir} (it holds {_lock_path(c)}); "
+    return (f"another comparison is running in {c.work_dir} (it holds {c.work_dir / LOCK_FILE}); "
             "wait for it to end, or give this one another name")
 
 
@@ -181,18 +179,19 @@ class WorkFolderBusy(RuntimeError):
 
 
 @contextlib.contextmanager
-def work_lock(c: Comparison):
-    """The work folder for this process alone while the block runs: a second launch is refused
-    before it reads, moves or writes anything there. Taken again in the same process, it is kept."""
-    key = os.path.realpath(c.work_dir)
+def folder_lock(folder: Path, busy: str):
+    """``folder`` for this process alone while the block runs: a second start is refused
+    (``WorkFolderBusy(busy)``) before it reads, moves or writes anything there. Taken again in the
+    same process, it is kept."""
+    key = os.path.realpath(folder)
     if key in _HELD:
         yield
         return
-    c.work_dir.mkdir(parents=True, exist_ok=True)
-    fd = os.open(_lock_path(c), os.O_RDWR | os.O_CREAT)
+    folder.mkdir(parents=True, exist_ok=True)
+    fd = os.open(folder / LOCK_FILE, os.O_RDWR | os.O_CREAT)
     try:
         if not _try_lock(fd):
-            raise WorkFolderBusy(_busy(c))
+            raise WorkFolderBusy(busy)
         _HELD.add(key)
         try:
             yield
@@ -203,18 +202,29 @@ def work_lock(c: Comparison):
         os.close(fd)
 
 
-def lock_problem(c: Comparison) -> str | None:
-    """Why the work folder is busy now, or None; creates nothing (the dry run's check)."""
-    if os.path.realpath(c.work_dir) in _HELD or not _lock_path(c).exists():
+def folder_lock_problem(folder: Path, busy: str) -> str | None:
+    """``busy`` when another process holds ``folder`` now, else None; creates nothing."""
+    lock = folder / LOCK_FILE
+    if os.path.realpath(folder) in _HELD or not lock.exists():
         return None
-    fd = os.open(_lock_path(c), os.O_RDONLY)
+    fd = os.open(lock, os.O_RDONLY)
     try:
         if not _try_lock(fd):
-            return _busy(c)
+            return busy
         _unlock(fd)
         return None
     finally:
         os.close(fd)
+
+
+def work_lock(c: Comparison):
+    """The comparison's work folder for this process alone (``folder_lock``)."""
+    return folder_lock(c.work_dir, _busy(c))
+
+
+def lock_problem(c: Comparison) -> str | None:
+    """Why the work folder is busy now, or None; creates nothing (the dry run's check)."""
+    return folder_lock_problem(c.work_dir, _busy(c))
 
 
 # ── The reference job and what it asks for ──────────────────────────────────
@@ -290,12 +300,49 @@ def _mask_rebuild(c: Comparison, seams: Seams, base: dict) -> Callable[[Path], N
     return lambda target: seams.rebuild_masks(target, opacity, env)
 
 
+_DEFINITION_FOLDERS = (BACKEND / "app" / "engine" / "models" / "definitions",
+                       *sorted((BACKEND / "app" / "engine" / "models" / "families").glob("*/definitions")))
+
+
+@functools.cache
+def _definition_families() -> dict[str, str]:
+    """Each definition id -> its family, from the definition files the registry loads
+    (``ModelRegistry.load_definitions``), read here without importing the engine or its log."""
+    out: dict[str, str] = {}
+    for folder in _DEFINITION_FOLDERS:
+        for path in sorted(folder.glob("*.y*ml")) if folder.is_dir() else ():
+            try:
+                given = yaml.safe_load(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, yaml.YAMLError):
+                continue  # the registry skips it too; the facts child says what is wrong
+            if isinstance(given, dict) and isinstance(given.get("id"), str) and isinstance(given.get("family"), str):
+                out[given["id"]] = given["family"]
+    return out
+
+
+def definition_family(definition_id: str) -> str | None:
+    """The family ``definition_id``'s definition file names, or None when no file names it."""
+    return _definition_families().get(definition_id)
+
+
+def _family_refused(c: Comparison, family: str | None) -> None:
+    raise ConfigError(f"the reference job {c.reference_job} trains the family {family!r}, not {c.family!r}")
+
+
+def _check_family(c: Comparison, family: str | None) -> None:
+    """A reference job of another family than the comparison's is refused; a definition no file
+    names is left to the facts child."""
+    if c.family is not None and family is not None and family != c.family:
+        _family_refused(c, family)
+
+
 def prepare(c: Comparison, seams: Seams, copy: bool) -> Prepared:
     """Read the reference job and the user's settings, ask the product for its facts (which refuse
-    a definition no comparison can train), then copy (or, without ``copy``, only hash) the dataset
+    a definition no comparison can train, and a family other than the comparison's), then copy (or, without ``copy``, only hash) the dataset
     and resolve every run's requested identity. The settings copy is written later
     (``run_queue``), once no finished run is refused."""
     base, definition_id = read_reference(seams.user_db, c.reference_job)
+    _check_family(c, definition_family(definition_id))  # before the facts child starts or writes anything
     settings = isolation.read_settings(seams.user_settings)
     dataset = plan.run_dataset(base, c)
     source = source_dataset(seams.user_db, dataset)
@@ -309,6 +356,8 @@ def prepare(c: Comparison, seams: Seams, copy: bool) -> Prepared:
                 c, root / isolation.ISOLATED_PATHS["MRLN_DB_PATH"] / "facts.db", root=root), context)
     if int(facts["api_port"]) != c.port:
         raise ConfigError(f"the trainer's loopback calls would go to port {facts['api_port']}, not {c.port}")
+    if c.family is not None and facts.get("family") != c.family:  # the child answers for every definition
+        _family_refused(c, facts.get("family"))
     manifest = isolation.copy_dataset(source, c.work_dir, copy=copy,
                                       rebuild=_mask_rebuild(c, seams, base) if copy else None,
                                       recipe=isolation.mask_recipe(_mask_opacity(base)))
@@ -642,6 +691,9 @@ def _pinned(affinity: tuple[int, ...] | None):
         me.cpu_affinity(before)
 
 
+ChildrenSurvived = facts_module.ChildrenSurvived  # one signal for a run's children and a preparation child
+
+
 class _Children:
     """The backend and trainer, and every process seen under them: each kept on ``affinity`` and
     all killed by ``stop``."""
@@ -650,6 +702,7 @@ class _Children:
         self.affinity = sorted(affinity) if affinity else None
         self.procs: list[subprocess.Popen] = []
         self.seen: dict[int, psutil.Process] = {}
+        self.unlisted: set[int] = set()  # roots whose processes could not be listed once: never verified ended
 
     def start(self, argv: list[str], env: dict, log) -> subprocess.Popen:
         with _pinned(self.affinity):
@@ -659,8 +712,9 @@ class _Children:
         return proc
 
     def note(self, proc: subprocess.Popen) -> None:
-        """Every process under ``proc`` is remembered and, with an affinity, put on it."""
-        for p in facts_module.tree(proc.pid):  # empty when gone: what it started was noted earlier
+        """Every process under ``proc`` is remembered and, with an affinity, put on it; a listing
+        that fails is remembered too (``unlisted``)."""
+        for p in facts_module.tree(proc.pid, self.unlisted):  # empty when gone: what it started was noted earlier
             p = self.seen.setdefault(p.pid, p)
             if self.affinity:
                 try:
@@ -680,14 +734,22 @@ class _Children:
         return total
 
     def stop(self) -> None:
+        """Kill every process seen; raise ``ChildrenSurvived`` when any of them, the backend and
+        trainer or a process under them, still runs after the kill, or when the processes under one
+        of them could not be listed (their end can't be shown)."""
         for proc in self.procs:
             self.note(proc)
-        facts_module.kill_all(list(self.seen.values()), KILL_WAIT_S)
+        alive = facts_module.kill_all(list(self.seen.values()), KILL_WAIT_S) or []
+        unended = []
         for proc in self.procs:
             try:
                 proc.wait(timeout=KILL_WAIT_S)
             except subprocess.TimeoutExpired:
-                raise RuntimeError(f"process {proc.pid} survived a kill for {KILL_WAIT_S} s") from None
+                unended.append(proc)
+        alive = facts_module.still_running(alive)  # those that ended while the backend and trainer were waited for
+        survivors = unended + [p for p in alive if p.pid not in {proc.pid for proc in unended}]
+        if survivors or self.unlisted:
+            raise ChildrenSurvived(facts_module.survived_kill(survivors, KILL_WAIT_S, self.unlisted))
 
 
 def _token_headers() -> dict[str, str]:
@@ -946,7 +1008,10 @@ def existing_run(c: Comparison, label: str, folder: Path, requested: dict,
 
 def run_queue(c: Comparison, seams: Seams, prepared: Prepared | None = None) -> str | None:
     """Run the queue to its end or its first stop, holding the work folder (``work_lock``);
-    -> the stop's reason, or None. A work folder another process holds is left untouched."""
+    -> the stop's reason, or None. A work folder another process holds is left untouched. A run
+    whose child outlived its kill is recorded and stops the queue, which then raises
+    ``ChildrenSurvived`` (its ``stop`` set), also when recording it fails (that error is in its
+    ``stop``): nothing more may start beside that child."""
     try:
         with work_lock(c):
             return _run_queue(c, seams, prepared)
@@ -960,39 +1025,56 @@ def _run_queue(c: Comparison, seams: Seams, prepared: Prepared | None) -> str | 
     status = _Status(c, seams)
     try:
         prepared = prepared or prepare(c, seams, copy=True)
+    except ChildrenSurvived as exc:
+        exc.stop = str(exc)
+        with contextlib.suppress(OSError):
+            status.write(running=None, queue_stop=exc.stop)
+        raise
     except (ConfigError, RuntimeError, OSError, sqlite3.Error) as exc:
         status.write(running=None, queue_stop=str(exc))
         return str(exc)
     stop = refused_runs(c, prepared)
+    survived: ChildrenSurvived | None = None
     if stop is None:  # the settings the identities were resolved from, and no others
         isolation.write_settings(prepared.settings, c.work_dir / isolation.ISOLATED_PATHS["MRLN_SETTINGS_PATH"])
-    for arm, seed in plan.queue(c) if stop is None else ():
-        label = plan.label(arm, seed)
-        folder = run_dir(c, label, prepared.definition_id)
-        requested = prepared.requested[label]
-        state, why = existing_run(c, label, folder, requested, prepared.manifest)
-        if state == "refuse":
-            stop = f"{label} (run earlier): {why}"
-            break
-        if state == "reuse":
-            _append(c, _record(arm, seed, reused=True, complete=True, run_dir=str(folder)))
-            continue
-        if state == "partial":
-            if seams.port_taken(c.port):  # a run of this folder may still be serving there: move nothing
-                why = f"before the run: port {c.port} is already taken: refusing to use or touch that process"
-                _append(c, _record(arm, seed, stopped_for=why))
-                stop = f"{label}: {why}"
+    try:
+        for arm, seed in plan.queue(c) if stop is None else ():
+            label = plan.label(arm, seed)
+            folder = run_dir(c, label, prepared.definition_id)
+            requested = prepared.requested[label]
+            state, why = existing_run(c, label, folder, requested, prepared.manifest)
+            if state == "refuse":
+                stop = f"{label} (run earlier): {why}"
                 break
-            move_aside(c, label, folder)
-        try:
-            record = run_one(c, arm, seed, requested, prepared.manifest, seams, status)
-        except Exception as exc:  # noqa: BLE001 - the queue still ends with a verdict, a record and a status
-            record = _failed_run(c, arm, seed, exc)
-        _append(c, record)
-        if record["stopped_for"]:
-            stop = f"{label}: {record['stopped_for']}"
-            break
-    status.write(running=None, queue_stop=stop)
+            if state == "reuse":
+                _append(c, _record(arm, seed, reused=True, complete=True, run_dir=str(folder)))
+                continue
+            if state == "partial":
+                if seams.port_taken(c.port):  # a run of this folder may still be serving there: move nothing
+                    why = f"before the run: port {c.port} is already taken: refusing to use or touch that process"
+                    _append(c, _record(arm, seed, stopped_for=why))
+                    stop = f"{label}: {why}"
+                    break
+                move_aside(c, label, folder)
+            try:
+                record = run_one(c, arm, seed, requested, prepared.manifest, seams, status)
+            except Exception as exc:  # noqa: BLE001 - the queue still ends with a verdict, a record and a status
+                record = _failed_run(c, arm, seed, exc)
+                if isinstance(exc, ChildrenSurvived):
+                    survived = exc
+                    survived.stop = f"{label}: {record['stopped_for']}"
+            _append(c, record)
+            if record["stopped_for"]:
+                stop = f"{label}: {record['stopped_for']}"
+                break
+        status.write(running=None, queue_stop=stop)
+    except Exception as exc:  # recording a survivor failed: the survivor still stops everything after it
+        if survived is None:
+            raise
+        survived.stop = f"{survived.stop}; recording it failed: {type(exc).__name__}: {exc}"
+        raise survived from exc
+    if survived is not None:
+        raise survived
     return stop
 
 

@@ -33,10 +33,11 @@ NAME_AND_PATH_KEYS = frozenset({
     "validation_output_dir", "validation_split_path", "validation_metrics_path",
 })
 
-_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+NAME_MAX = 64  # a comparison name's longest spelling (``check_name``)
+_NAME = re.compile(rf"^[A-Za-z0-9][A-Za-z0-9_.-]{{0,{NAME_MAX - 1}}}$")
 _ARM = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
 _REQUIRED = ("version", "name", "reference_job", "arms", "seeds", "steps", "validation", "port", "limits")
-_OPTIONAL = ("dataset", "global_triggerword", "cpu_affinity", "allow_downloads", "work_dir", "baseline")
+_OPTIONAL = ("dataset", "global_triggerword", "cpu_affinity", "allow_downloads", "work_dir", "baseline", "family")
 _VALIDATION = ("every", "noise_draws", "holdout_fraction", "split_seed")
 _LIMITS = ("temperature_c", "vram_mib", "free_ram_gib", "stall_minutes", "run_minutes",
            "idle_vram_mib", "idle_wait_minutes", "power_limit_w")
@@ -83,6 +84,8 @@ class Comparison:
     work_dir: Path
     # The arm that sets no key (the family default) the promotion verdict compares every arm to.
     baseline: str | None = None
+    # The family the reference job must train (``runner.prepare`` refuses another), or None.
+    family: str | None = None
 
 
 def _integer(value: Any) -> bool:
@@ -93,7 +96,8 @@ def _number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def _keys(where: str, given: dict, required: tuple[str, ...], optional: tuple[str, ...] = ()) -> None:
+def check_keys(where: str, given: dict, required: tuple[str, ...], optional: tuple[str, ...] = ()) -> None:
+    """``given`` is an object with every required key and no key beyond the optional ones."""
     if not isinstance(given, dict):
         raise ConfigError(f"{where} must be an object")
     for key in required:
@@ -111,7 +115,7 @@ def _positive_int(where: str, value: Any) -> int:
 
 
 def _limits(given: Any) -> Limits:
-    _keys("limits", given, _LIMITS)
+    check_keys("limits", given, _LIMITS)
     for key in _LIMITS:
         value = given[key]
         if key == "power_limit_w" and value is None:
@@ -122,7 +126,7 @@ def _limits(given: Any) -> Limits:
 
 
 def _validation(given: Any) -> Validation:
-    _keys("validation", given, _VALIDATION)
+    check_keys("validation", given, _VALIDATION)
     fraction = given["holdout_fraction"]
     if not _number(fraction) or not 0 < fraction < 1:
         raise ConfigError(f"validation.holdout_fraction must lie between 0 and 1, not {fraction!r}")
@@ -173,22 +177,45 @@ def _baseline(given: Any, arms: dict[str, dict[str, Any]]) -> str | None:
     return given
 
 
+def read_config(path: Path) -> Any:
+    """A config file's JSON; an unreadable file is a ``ConfigError``."""
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ConfigError(f"{path}: {exc}") from None
+
+
+def check_name(name: Any) -> str:
+    if not isinstance(name, str) or not _NAME.match(name):
+        raise ConfigError(f"name {name!r} must be letters, digits, '.', '_' or '-'")
+    return name
+
+
+def resolve_work_dir(given: Any, default: Path, base_dir: Path) -> Path:
+    """The work folder ``given`` names (a relative one under ``base_dir``), ``default`` when None."""
+    if given is None:
+        return default
+    if isinstance(given, str) and given:
+        return Path(given) if Path(given).is_absolute() else Path(base_dir) / given
+    raise ConfigError("work_dir must be a folder path")
+
+
 def load_comparison(path: Path) -> Comparison:
     """Read and check a comparison's config file."""
     path = Path(path)
-    try:
-        given = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ConfigError(f"{path}: {exc}") from None
-    _keys(str(path), given, _REQUIRED, _OPTIONAL)
+    return comparison_from(read_config(path), str(path), path.resolve().parent)
+
+
+def comparison_from(given: Any, where: str, base_dir: Path) -> Comparison:
+    """Check a comparison's config given as an object (``where`` names it in a refusal); a relative
+    ``work_dir`` lies under ``base_dir``."""
+    check_keys(where, given, _REQUIRED, _OPTIONAL)
     if given["version"] != CONFIG_VERSION:
         raise ConfigError(f"version {given['version']!r} is not {CONFIG_VERSION}")
-    name = given["name"]
-    if not isinstance(name, str) or not _NAME.match(name):
-        raise ConfigError(f"name {name!r} must be letters, digits, '.', '_' or '-'")
+    name = check_name(given["name"])
     if not isinstance(given["reference_job"], str) or not given["reference_job"]:
         raise ConfigError("reference_job must be a job id")
-    for key in ("dataset", "global_triggerword"):
+    for key in ("dataset", "global_triggerword", "family"):
         if given.get(key) is not None and not isinstance(given[key], str):
             raise ConfigError(f"{key} must be text")
     seeds = given["seeds"]
@@ -213,13 +240,7 @@ def load_comparison(path: Path) -> Comparison:
     downloads = given.get("allow_downloads", False)
     if not isinstance(downloads, bool):
         raise ConfigError("allow_downloads must be true or false")
-    work = given.get("work_dir")
-    if work is None:
-        work_dir = BACKEND / "outputs" / "sampler_compare" / name
-    elif isinstance(work, str) and work:
-        work_dir = Path(work) if Path(work).is_absolute() else path.resolve().parent / work
-    else:
-        raise ConfigError("work_dir must be a folder path")
+    work_dir = resolve_work_dir(given.get("work_dir"), BACKEND / "outputs" / "sampler_compare" / name, base_dir)
     arms = _arms(given["arms"])
     return Comparison(
         name=name,
@@ -236,6 +257,7 @@ def load_comparison(path: Path) -> Comparison:
         cpu_affinity=tuple(affinity) if affinity is not None else None,
         allow_downloads=downloads,
         work_dir=work_dir,
+        family=given.get("family"),
     )
 
 

@@ -25,7 +25,7 @@ def _finished(world, mode="ok", modes=None, **changes):
 
 
 def _write(world, c, queue_stop=None):
-    code = report.write_report(c, queue_stop, runner.prepare(c, world.seams(), copy=False))
+    code, _ = report.write_report(c, queue_stop, runner.prepare(c, world.seams(), copy=False))
     return code, json.loads((c.work_dir / "report.json").read_text(encoding="utf-8"))
 
 

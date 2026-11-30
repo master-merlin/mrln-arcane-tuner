@@ -392,3 +392,16 @@ def test_an_arm_without_the_new_keys_keeps_its_earlier_identity(tmp_path):
         "save_every_n_steps": 0,
         "resume_from_checkpoint": "",
     }
+
+
+def test_comparison_from_gives_what_the_file_gives(tmp_path):
+    given = {**json.loads(json.dumps(CONFIG)), "work_dir": "work"}
+    assert plan.comparison_from(given, "x", tmp_path) == plan.load_comparison(_write(tmp_path, given))
+    assert plan.comparison_from(given, "x", tmp_path).work_dir == tmp_path / "work"
+
+
+def test_a_family_key_must_be_text(tmp_path):
+    with pytest.raises(plan.ConfigError, match="family must be text"):
+        _comparison(tmp_path, family=3)
+    assert _comparison(tmp_path, family="moss_image").family == "moss_image"
+    assert _comparison(tmp_path).family is None

@@ -12,6 +12,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -304,38 +305,108 @@ def facts_here(definition_id: str, arms: dict[str, dict], context: dict | None =
             "hub_paths": hub_paths(definition), "local_hub_paths": loader_hub_paths(definition)}
 
 
-def kill_all(processes: list[psutil.Process], wait_s: float) -> None:
-    """Kill every process given and wait up to ``wait_s`` for them to end."""
+class ChildrenSurvived(RuntimeError):
+    """A child (a backend, a trainer, or a preparation child) outlived its kill: nothing more may
+    start beside it on this machine. ``stop`` is the queue's stop once the queue has recorded the run."""
+
+    stop: str | None = None
+
+
+def kill_all(processes: list[psutil.Process], wait_s: float) -> list[psutil.Process]:
+    """Kill every process given and wait up to ``wait_s`` for them to end; -> those not shown
+    ended (``still_running``)."""
+    deadline = time.monotonic() + wait_s
     for p in processes:
         try:
             p.kill()
         except psutil.Error:
-            pass  # gone already
-    psutil.wait_procs(processes, timeout=wait_s)
+            pass  # gone, or not ours to kill: the wait below decides
+    try:
+        return psutil.wait_procs(processes, timeout=wait_s)[1]
+    except psutil.Error:  # a wait it can't make: whatever isn't shown ended counts as alive
+        alive = still_running(processes)
+        while alive and time.monotonic() < deadline:
+            time.sleep(0.1)
+            alive = still_running(alive)
+        return alive
 
 
-def tree(pid: int) -> list[psutil.Process]:
-    """The process ``pid`` and everything under it, as far as it still runs."""
+def still_running(processes: list[psutil.Process]) -> list[psutil.Process]:
+    """Those of ``processes`` not shown ended. Only a process that is gone (its pid ended or now
+    another process's) or a zombie or dead one is dropped; one that can't be inspected (access
+    denied, or any other error) counts as still running."""
+    out = []
+    for p in processes:
+        try:
+            if not p.is_running() or p.status() in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD):
+                continue
+        except psutil.NoSuchProcess:  # a ZombieProcess too
+            continue
+        except psutil.Error:
+            pass  # can't tell: alive
+        out.append(p)
+    return out
+
+
+def survived_kill(processes: list, wait_s: float, unlisted: set[int] | frozenset[int] = frozenset()) -> str:
+    """The reason ``ChildrenSurvived`` gives for ``processes`` outliving a kill, and for the roots in
+    ``unlisted``, whose processes could not be listed, so that their end can't be shown."""
+    parts = []
+    if processes:
+        pids = ", ".join(str(p.pid) for p in processes)
+        parts.append(f"process{'es' if len(processes) > 1 else ''} {pids} survived a kill for {wait_s:g} s")
+    if unlisted:
+        roots = ", ".join(str(pid) for pid in sorted(unlisted))
+        parts.append(f"the processes under process{'es' if len(unlisted) > 1 else ''} {roots} could not be "
+                     "listed: their end after the kill is unverified")
+    return "; ".join(parts)
+
+
+def tree(pid: int, unlisted: set[int] | None = None) -> list[psutil.Process]:
+    """The process ``pid`` and everything under it that could be listed. A root shown gone gives
+    nothing; a root that can't be opened, or whose children can't be listed, is added to
+    ``unlisted`` (what it started can't be shown ended), and the root itself is still given when
+    it could be opened, to be killed and waited for."""
     try:
         root = psutil.Process(pid)
-        return [root, *root.children(recursive=True)]
-    except psutil.Error:
+    except psutil.NoSuchProcess:
         return []
+    except psutil.Error:
+        if unlisted is not None:
+            unlisted.add(pid)
+        return []
+    try:
+        return [root, *root.children(recursive=True)]
+    except psutil.NoSuchProcess:  # the root ended while listed
+        return [root]
+    except psutil.Error:
+        if unlisted is not None:
+            unlisted.add(pid)
+        return [root]
 
 
-def run_child(argv: list[str], env: dict[str, str], timeout_s: float) -> tuple[int, str, str]:
+def run_child(argv: list[str], env: dict[str, str], timeout_s: float,
+              what: str = "a child") -> tuple[int, str, str]:
     """(exit code, stdout, stderr) of ``argv``; past ``timeout_s`` it and every process under it
-    are killed and ``subprocess.TimeoutExpired`` raises."""
+    are killed and ``subprocess.TimeoutExpired`` raises, or, when one of them outlives the kill
+    (still running, still holding the pipes, or under it unlisted: ``tree``), ``ChildrenSurvived``
+    naming ``what``."""
     proc = subprocess.Popen(argv, cwd=BACKEND, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, encoding="utf-8", errors="replace")
     try:
         out, err = proc.communicate(timeout=timeout_s)
     except subprocess.TimeoutExpired as expired:
-        kill_all(tree(proc.pid), KILL_WAIT_S)
+        unlisted: set[int] = set()
+        alive = kill_all(tree(proc.pid, unlisted), KILL_WAIT_S)
+        held = False
         try:
             proc.communicate(timeout=KILL_WAIT_S)
         except subprocess.TimeoutExpired:
-            pass  # a survivor still holds the pipes: the timeout is the answer either way
+            held = True  # something under it still holds the pipes
+        alive = still_running(alive) or ([proc] if held else [])
+        if alive or unlisted:
+            raise ChildrenSurvived(f"{what} passed its {timeout_s:g} s and "
+                                   f"{survived_kill(alive, KILL_WAIT_S, unlisted)}") from None
         raise expired from None
     return proc.returncode, out, err
 
@@ -364,7 +435,7 @@ def facts_in_child(definition_id: str, arms: dict[str, dict], env: dict[str, str
     if context is not None:
         argv.append(json.dumps(context))
     try:
-        code, stdout, stderr = run_child(argv, env, CHILD_TIMEOUT_S)
+        code, stdout, stderr = run_child(argv, env, CHILD_TIMEOUT_S, what="the product facts child")
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"the product facts child did not answer within {CHILD_TIMEOUT_S} s") from None
     if code != 0:
@@ -447,7 +518,7 @@ def prefetch_in_child(definition_id: str, env: dict[str, str], python: str) -> N
     """``prefetch_here`` in a child of ``python`` under ``env``, bounded by ``DOWNLOAD_TIMEOUT_S``."""
     argv = [python, "-m", "app.core.sampler_compare.facts", "--prefetch", definition_id]
     try:
-        code, _, stderr = run_child(argv, env, DOWNLOAD_TIMEOUT_S)
+        code, _, stderr = run_child(argv, env, DOWNLOAD_TIMEOUT_S, what="the weight download")
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"the weight download did not finish within {DOWNLOAD_TIMEOUT_S / 3600:g} h") from None
     if code != 0:
@@ -479,7 +550,7 @@ def rebuild_masks_in_child(dataset: Path, opacity: float, env: dict[str, str], p
     raises naming every mask whose picture could not be rebuilt."""
     argv = [python, "-m", "app.core.sampler_compare.facts", "--masks", str(dataset), repr(float(opacity))]
     try:
-        code, stdout, stderr = run_child(argv, env, MASKS_TIMEOUT_S)
+        code, stdout, stderr = run_child(argv, env, MASKS_TIMEOUT_S, what="rebuilding the masked pictures")
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"rebuilding the masked pictures did not finish within {MASKS_TIMEOUT_S} s") from None
     if code != 0:

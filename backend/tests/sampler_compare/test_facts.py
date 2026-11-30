@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import psutil
 import pytest
@@ -243,6 +244,168 @@ def test_a_child_past_its_time_is_ended_with_everything_it_started(tmp_path):
         time.sleep(0.1)
 
 
+_SPAWNS_A_DETACHED_PROCESS = (
+    "import os, pathlib, subprocess, sys, time\n"
+    "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], stdin=subprocess.DEVNULL,\n"
+    "                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+    "pathlib.Path(sys.argv[1]).write_text(f'{os.getpid()} {g.pid}')\n"
+    "time.sleep(120)\n")
+
+
+def _denied(self, recursive=False):
+    raise psutil.AccessDenied(self.pid)
+
+
+def _end(pids_file):
+    """Every process the test child wrote down, ended."""
+    if pids_file.exists():
+        processes = []
+        for pid in pids_file.read_text().split():
+            try:
+                processes.append(psutil.Process(int(pid)))
+            except psutil.Error:
+                pass
+        facts.kill_all(processes, 10)
+
+
+def test_a_tree_that_cant_be_listed_says_so_and_a_gone_one_does_not(monkeypatch):
+    me, unlisted = os.getpid(), set()
+    assert [p.pid for p in facts.tree(me, unlisted)][:1] == [me] and unlisted == set()
+    monkeypatch.setattr(psutil.Process, "children", _denied)
+    assert [p.pid for p in facts.tree(me, unlisted)] == [me] and unlisted == {me}
+    gone = subprocess.Popen([sys.executable, "-c", "pass"])
+    gone.wait(timeout=30)
+    unlisted.clear()
+    assert facts.tree(gone.pid, unlisted) == [] and unlisted == set()
+    monkeypatch.setattr(psutil, "Process", lambda pid: _denied(type("P", (), {"pid": pid})()))
+    assert facts.tree(me, unlisted) == [] and unlisted == {me}
+
+
+@pytest.mark.parametrize("listed", [False, True], ids=["children-unlisted", "children-listed"])
+def test_a_child_past_its_time_whose_children_cant_be_listed_is_a_survivor(tmp_path, monkeypatch, listed):
+    """A process under the child that holds none of its pipes: when the child's children can't be
+    listed, its end can't be shown, and the child is a survivor; when they can, all are killed."""
+    pids = tmp_path / "pids.txt"
+    if not listed:
+        monkeypatch.setattr(psutil.Process, "children", _denied)
+    run = lambda: facts.run_child([sys.executable, "-c", _SPAWNS_A_DETACHED_PROCESS, str(pids)],  # noqa: E731
+                                  dict(os.environ), timeout_s=8, what="the test child")
+    try:
+        if listed:
+            with pytest.raises(subprocess.TimeoutExpired):
+                run()
+        else:
+            with pytest.raises(facts.ChildrenSurvived,
+                               match=r"^the test child passed its 8 s and the processes under process \d+ could "
+                                     r"not be listed: their end after the kill is unverified$"):
+                run()
+    finally:
+        monkeypatch.undo()
+        if not listed:
+            _end(pids)
+    if listed:
+        started = [int(pid) for pid in pids.read_text().split()]
+        deadline = time.monotonic() + 10
+        while not all(_gone(pid) for pid in started):
+            assert time.monotonic() < deadline, f"still alive: {started}"
+            time.sleep(0.1)
+
+
+def test_a_child_past_its_time_that_survives_its_kill_raises_children_survived(tmp_path, monkeypatch):
+    real_kill_all = facts.kill_all
+    seen = []
+
+    def survives(processes, wait_s):  # nothing is killed: every process is still running after it
+        seen.extend(processes)
+        return list(processes)
+
+    monkeypatch.setattr(facts, "kill_all", survives)
+    monkeypatch.setattr(facts, "KILL_WAIT_S", 1)
+    try:
+        with pytest.raises(facts.ChildrenSurvived) as survived:
+            facts.run_child([sys.executable, "-c", "import time; time.sleep(120)"], dict(os.environ), timeout_s=3,
+                            what="the test child")
+    finally:
+        real_kill_all(seen, 10)
+    named = ("process " if len(seen) == 1 else "processes ") + ", ".join(str(p.pid) for p in seen)
+    assert str(survived.value) == f"the test child passed its 3 s and {named} survived a kill for 1 s"
+
+
+class _Probe:
+    """A process after its kill whose inspection answers ``status`` (a value, or an error raised)."""
+
+    def __init__(self, pid, status, running=True):
+        self.pid, self._status, self._running = pid, status, running
+
+    def is_running(self):
+        return self._running
+
+    def status(self):
+        if isinstance(self._status, Exception):
+            raise self._status
+        return self._status
+
+    def kill(self):
+        pass
+
+    def wait(self, timeout=None):
+        if isinstance(self._status, Exception):
+            raise self._status
+        raise psutil.TimeoutExpired(timeout, self.pid)
+
+
+def _probes():
+    return {"denied": _Probe(1, psutil.AccessDenied(1)), "running": _Probe(2, psutil.STATUS_RUNNING),
+            "gone": _Probe(3, psutil.NoSuchProcess(3)), "zombie": _Probe(4, psutil.STATUS_ZOMBIE),
+            "dead": _Probe(5, psutil.STATUS_DEAD), "reused": _Probe(6, psutil.STATUS_RUNNING, running=False),
+            "zombie-raised": _Probe(7, psutil.ZombieProcess(7))}
+
+
+def test_only_a_process_shown_ended_is_dropped_as_ended():
+    probes = _probes()
+    assert [p.pid for p in facts.still_running(list(probes.values()))] == [1, 2]
+
+
+def test_a_kill_whose_wait_cant_be_made_counts_what_cant_be_shown_ended_as_alive():
+    probes = _probes()
+    assert sorted(p.pid for p in facts.kill_all([probes["denied"], probes["gone"]], 0.2)) == [1]
+
+
+@pytest.mark.parametrize(("probe", "survives"), [("denied", True), ("gone", False), ("zombie", False)])
+def test_a_child_past_its_time_whose_descendant_cant_be_inspected_is_a_survivor(monkeypatch, probe, survives):
+    real_kill_all = facts.kill_all
+    descendant = _probes()[probe]
+
+    def kill_all(processes, wait_s):  # the child really ends and closes its pipes; one process under it
+        return real_kill_all(processes, wait_s) + [descendant]
+
+    monkeypatch.setattr(facts, "kill_all", kill_all)
+    run = lambda: facts.run_child([sys.executable, "-c", "import time; time.sleep(120)"],  # noqa: E731
+                                  dict(os.environ), timeout_s=3, what="the test child")
+    if survives:
+        with pytest.raises(facts.ChildrenSurvived, match="^the test child passed its 3 s and process 1 survived"):
+            run()
+    else:
+        with pytest.raises(subprocess.TimeoutExpired):
+            run()
+
+
+@pytest.mark.parametrize(
+    "call",
+    [lambda: facts.facts_in_child("moss-image-base", {"a": {}}, {}, sys.executable),
+     lambda: facts.prefetch_in_child("moss-image-base", {}, sys.executable),
+     lambda: facts.rebuild_masks_in_child(Path("x"), 1.0, {}, sys.executable)],
+    ids=["facts", "prefetch", "masks"],
+)
+def test_a_preparation_child_that_survives_its_kill_is_children_survived(monkeypatch, call):
+    def survive(argv, env, timeout_s, what="a child"):
+        raise facts.ChildrenSurvived(f"{what} passed its {timeout_s:g} s and process 7 survived a kill for 30 s")
+
+    monkeypatch.setattr(facts, "run_child", survive)
+    with pytest.raises(facts.ChildrenSurvived, match="process 7 survived a kill"):
+        call()
+
+
 def test_an_unknown_definition_is_an_error_naming_it():
     with pytest.raises(ValueError, match="no-such-model"):
         facts.facts_here("no-such-model", {"a": {}})
@@ -359,7 +522,7 @@ def test_the_dry_runs_facts_child_refuses_a_definition_it_cannot_compare(tmp_pat
 def test_a_crashed_facts_child_reports_its_code_and_a_tail_cut_at_a_line(monkeypatch):
     lines = [f"W1130 warning line {i} about something deprecated" for i in range(80)]
     stderr = "\n".join([*lines, "Traceback (most recent call last):", "KeyError: 'boom'"]) + "\n"
-    monkeypatch.setattr(facts, "run_child", lambda argv, env, timeout_s: (1, "", stderr))
+    monkeypatch.setattr(facts, "run_child", lambda argv, env, timeout_s, what="": (1, "", stderr))
     with pytest.raises(RuntimeError) as crashed:
         facts.facts_in_child("moss-image-base", {"a": {}}, {}, sys.executable)
     text = str(crashed.value)

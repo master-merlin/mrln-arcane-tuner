@@ -34,18 +34,13 @@ import sys
 sys.dont_write_bytecode = True  # the checkout is shared and only read while a comparison runs
 
 import argparse  # noqa: E402
-import sqlite3  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 _BACKEND = Path(__file__).absolute().parents[1]
 if str(_BACKEND) not in sys.path:
     sys.path.insert(0, str(_BACKEND))
 
-from huggingface_hub.constants import HF_HUB_CACHE  # noqa: E402
-
-from app.core.sampler_compare import isolation, plan, report, runner  # noqa: E402
-
-_FAILURES = (plan.ConfigError, RuntimeError, OSError, sqlite3.Error, ValueError, KeyError)
+from app.core.sampler_compare import launch, plan, runner  # noqa: E402
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -62,63 +57,6 @@ def _say(text: str) -> None:
     sys.stdout.flush()
 
 
-def dry_run(c: plan.Comparison, seams: runner.Seams) -> int:
-    """Every check a run makes before it starts, and what it would copy; starts no backend or trainer."""
-    problems: list[str] = []
-
-    def problem(text: str) -> None:
-        problems.append(text)
-        _say(f"PROBLEM: {text}")
-
-    _say(f"comparison {c.name}: work folder {c.work_dir}")
-    busy = runner.lock_problem(c)
-    if busy:
-        problem(busy)
-    labels = [plan.label(arm, seed) for arm, seed in plan.queue(c)]
-    _say(f"queue ({len(labels)} runs): {', '.join(labels)}")
-    if c.baseline is not None:
-        _say(f"baseline: {c.baseline}")
-    try:
-        prepared = runner.prepare(c, seams, copy=False)
-    except _FAILURES as exc:
-        problem(str(exc))
-        prepared = None
-    if prepared is not None:
-        _say(f"reference job {c.reference_job}: {prepared.definition_id}, read from {seams.user_db} (read-only)")
-        for arm in c.arms:
-            sampler = report.sampler_text(prepared.facts, arm)
-            _say(f"arm {arm}: " + ", ".join(f"{key} {value}" for key, value in sampler.items()))
-        work = c.work_dir
-        _say(f"copy plan: dataset {prepared.dataset!r} from {prepared.source} ({len(prepared.manifest)} files, "
-             f"without .cache and .thumbnails) -> {work / isolation.DATASET_FOLDER}; database {seams.user_db} "
-             f"(read-only) -> {work / isolation.METADATA_SNAPSHOT} once, and from it "
-             f"{work / isolation.ISOLATED_PATHS['MRLN_DB_PATH']}/<run>.db for each run; settings "
-             f"{seams.user_settings} -> {work / isolation.ISOLATED_PATHS['MRLN_SETTINGS_PATH']}; server log -> "
-             f"{work / isolation.ISOLATED_PATHS['MRLN_SERVER_LOG_PATH']}; runs -> {work / 'runs'}")
-        for arm, seed in plan.queue(c):
-            name = plan.label(arm, seed)
-            folder = runner.run_dir(c, name, prepared.definition_id)
-            state, why = runner.existing_run(c, name, folder, prepared.requested[name], prepared.manifest,
-                                             record=False)
-            if state == "refuse":
-                problem(f"{name} (run earlier) would be refused: {why}")
-            elif state == "reuse":
-                _say(f"{name}: finished earlier; reused")
-            elif state == "partial":
-                _say(f"{name}: partial; would be moved aside to {c.work_dir / 'partial'}")
-    for failed, read in runner.checks(c, seams, seams.read_card()):
-        if failed:
-            problem(failed)
-        else:
-            _say(read)
-    if c.allow_downloads:
-        _say(f"downloads on: a missing weight downloads, and the shared weight cache {HF_HUB_CACHE} is written to")
-    else:
-        _say("downloads off: a missing weight fails the run; the shared weight cache is only read")
-    _say("dry run: " + ("OK" if not problems else "PROBLEMS above"))
-    return 0 if not problems else 1
-
-
 def main(argv: list[str] | None = None, seams: runner.Seams | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
@@ -131,29 +69,13 @@ def main(argv: list[str] | None = None, seams: runner.Seams | None = None) -> in
         return 2
     seams = seams or runner.Seams.real(c)
     if args.dry_run:
-        return dry_run(c, seams)
-    try:
-        with runner.work_lock(c):  # held through the report; a second launch touches nothing
-            return _launch(c, seams, args.report_only)
-    except runner.WorkFolderBusy as exc:
-        _say(f"stopped: {exc}")
-        return 1
-
-
-def _launch(c: plan.Comparison, seams: runner.Seams, report_only: bool) -> int:
-    try:
-        prepared = runner.prepare(c, seams, copy=not report_only)
-    except _FAILURES as exc:
-        _say(f"stopped: {exc}")
-        return 1
-    try:
-        stop = None if report_only else runner.run_queue(c, seams, prepared)
-        code = report.write_report(c, stop, prepared)
-    except Exception as exc:  # noqa: BLE001 - the reason, never a traceback
-        _say(f"stopped: {type(exc).__name__}: {exc}")
-        return 1
-    _say(f"queue {'stopped: ' + stop if stop else 'done'}; report: {c.work_dir / 'report.txt'}")
-    return 1 if stop else code
+        try:
+            return launch.dry_run(c, seams, _say)
+        except runner.ChildrenSurvived:  # said already, with the reason
+            return 1
+    outcome = launch.run(c, seams, args.report_only)  # the work folder held through the report
+    _say(outcome.line)
+    return outcome.code
 
 
 if __name__ == "__main__":

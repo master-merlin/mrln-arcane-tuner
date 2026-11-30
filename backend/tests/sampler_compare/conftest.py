@@ -4,6 +4,7 @@ child processes)."""
 import json
 import socket
 import sqlite3
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -11,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from app.core.sampler_compare import facts as facts_module
-from app.core.sampler_compare import isolation, plan, runner
+from app.core.sampler_compare import isolation, matrix, plan, runner
 from app.core.sampler_compare.runner import port_taken
 from app.core.sampler_compare.telemetry import Card
 from app.engine.strategies.timestep_keys import NOISE_SAMPLER_SCHEMA_DEFAULTS, TIMESTEP_SCHEMA_DEFAULTS
@@ -47,13 +48,18 @@ BASE_JOB = {
 }
 
 
-def write_config(folder: Path, **changes) -> Path:
-    config = json.loads(json.dumps(CONFIG))
-    config.setdefault("work_dir", str(folder / "work"))
-    config.update(changes)
-    path = folder / "comparison.json"
+def _write_json_config(base: dict, path: Path, work_dir: Path, changes: dict) -> Path:
+    config = {**json.loads(json.dumps(base)), "work_dir": str(work_dir), **changes}
     path.write_text(json.dumps(config), encoding="utf-8")
     return path
+
+
+def write_config(folder: Path, **changes) -> Path:
+    return _write_json_config(CONFIG, folder / "comparison.json", folder / "work", changes)
+
+
+def write_matrix(folder: Path, **changes) -> Path:
+    return _write_json_config(MATRIX, folder / "matrix.json", folder / "matrix", changes)
 
 
 @pytest.fixture
@@ -101,11 +107,29 @@ class FakeClock:
 
 
 FAMILY = "moss_image"
+# A second registered family and one of its definitions, spelled as the registry spells them (a
+# test checks both against it).
+FAMILY_2 = "flux3"
+DEFINITION_2 = "flux3-image-klein-base"
 # A family-seeded arm, the same with the controller on, and a comparison of both against the
 # family default.
 SEEDED = {"noise_sampler": "band_table", "band_table_seed": "family"}
 SEEDED_CONTROLLER = {**SEEDED, "radc_controller_enabled": True}
 SEEDED_ARMS = {"family": {}, "seeded": SEEDED, "ctrl": SEEDED_CONTROLLER}
+# A family matrix of two families, each with its own reference job (``World.add_job`` adds job-2).
+MATRIX = {
+    "version": 1,
+    "name": "cmp",
+    "families": [{"family": FAMILY, "reference_job": "job-1", "dataset": "Cars"},
+                 {"family": FAMILY_2, "reference_job": "job-2", "dataset": "Cars"}],
+    "arms": SEEDED_ARMS,
+    "baseline": "family",
+    "seeds": [42, 43],
+    "steps": 2000,
+    "validation": CONFIG["validation"],
+    "port": 8001,
+    "limits": CONFIG["limits"],
+}
 
 
 def seed_recipe(context: dict | None, resolutions: list[int] | None = None) -> dict:
@@ -118,7 +142,8 @@ def seed_recipe(context: dict | None, resolutions: list[int] | None = None) -> d
 
 
 def fake_facts(definition_id: str, arms: dict, env: dict, context: dict | None = None,
-               table: list[float] | None = None, resolutions: list[int] | None = None) -> dict:
+               table: list[float] | None = None, resolutions: list[int] | None = None,
+               family: str = FAMILY) -> dict:
     """The facts for a definition that declares nothing: the arm's keys over the schema defaults
     (a noise sampler's over its own); a seeded arm's table is ``table`` (uniform when None), its
     recipe from ``context`` (``resolutions`` in its place when given)."""
@@ -135,7 +160,7 @@ def fake_facts(definition_id: str, arms: dict, env: dict, context: dict | None =
             effective["band_table"] = list(table) if table is not None else [1.0 / bands] * bands
             source["band_table"] = "seed"
             resolved[arm]["band_seed"] = seed_recipe(context, resolutions)
-    return {"api_port": int(env["PORT"]), "family": FAMILY, "arms": resolved, "hub_paths": []}
+    return {"api_port": int(env["PORT"]), "family": family, "arms": resolved, "hub_paths": []}
 
 
 class World:
@@ -152,6 +177,8 @@ class World:
         self.settings = root / "settings.json"
         self.settings.write_text(json.dumps({"application": {"backend_port": 8000}}), encoding="utf-8")
         self.base = json.loads(json.dumps(BASE_JOB))
+        self.families = {DEFINITION: FAMILY}  # each definition's family, as the facts answer it
+        self.jobs: dict[str, tuple[dict, str]] = {}  # job id -> (config, definition id), beside job-1
         self.write_db()
         self.port = free_port()
         self.card = Card(1000, 40.0, 100.0, 500.0)
@@ -166,7 +193,31 @@ class World:
 
     def world_facts(self, definition_id, arms, env, context=None):
         return fake_facts(definition_id, arms, env, context, table=self.seed_table,
-                          resolutions=self.seed_resolutions)
+                          resolutions=self.seed_resolutions, family=self.families[definition_id])
+
+    def add_job(self, job_id: str, definition_id: str, family: str, **base_changes) -> None:
+        """A finished job of ``definition_id`` (of ``family``): the reference job's config with
+        ``base_changes``."""
+        self.families[definition_id] = family
+        self.jobs[job_id] = ({**json.loads(json.dumps(self.base)), **base_changes}, definition_id)
+        self.write_db()
+
+    def remove_job(self, job_id: str) -> None:
+        del self.jobs[job_id]
+        self.write_db()
+
+    def matrix(self, **changes) -> Path:
+        """A matrix config file of job-1's and job-2's families on the world's port."""
+        changes.setdefault("port", self.port)
+        return write_matrix(self.root, **changes)
+
+    def place_matrix(self, path: Path):
+        """The matrix of the config at ``path``, every run of each family's comparison placed finished."""
+        m = matrix.load_matrix(path)
+        for family in m.families:
+            if family.comparison is not None:
+                self.place_all(family.comparison)
+        return m
 
     def write_db(self, extra_jobs: dict | None = None) -> None:
         self._prepared: list[tuple[plan.Comparison, runner.Prepared]] = []  # the reference job may change
@@ -185,6 +236,9 @@ class World:
         db.execute("insert into job_history values ('job-0', 'running', '{}', ?)", (DEFINITION,))
         for job_id, config in (extra_jobs or {}).items():
             db.execute("insert into job_history values (?, 'completed', ?, ?)", (job_id, json.dumps(config), DEFINITION))
+        for job_id, (config, definition_id) in self.jobs.items():
+            db.execute("insert into job_history values (?, 'completed', ?, ?)",
+                       (job_id, json.dumps(config), definition_id))
         db.commit()
         db.close()
 
@@ -261,19 +315,26 @@ class World:
         requested = prepared.requested[name]
         config = {**requested["config"], **plan.run_names(c, arm, seed)}
         folder = c.work_dir / isolation.DATASET_FOLDER
-        fake_trainer.write_run(config, DEFINITION, mode, folder, prepared.dataset)
+        fake_trainer.write_run(config, prepared.definition_id, mode, folder, prepared.dataset)
         logs = c.work_dir / "logs"
         logs.mkdir(parents=True, exist_ok=True)
         (logs / f"{name}.log").write_text(fake_trainer.applied_seed_line(config, mode) + "\n", encoding="utf-8")
         if identity:
             isolation.write_json(logs / f"{name}.identity.json", requested)
         runner.write_verdict(c, name, accepted, stopped_for)
-        return runner.run_dir(c, name, DEFINITION)
+        return runner.run_dir(c, name, prepared.definition_id)
 
 
 @pytest.fixture
 def world(tmp_path):
     return World(tmp_path)
+
+
+@pytest.fixture
+def two(world):
+    """A world with a second family's finished job, job-2."""
+    world.add_job("job-2", DEFINITION_2, FAMILY_2)
+    return world
 
 
 @pytest.fixture(scope="module")
@@ -282,6 +343,56 @@ def ran_queue(tmp_path_factory):
     world = World(tmp_path_factory.mktemp("ran"))
     c = world.comparison()
     return world, c, runner.run_queue(c, world.seams())
+
+
+_HOLD = ("import sys; sys.path.insert(0, sys.argv[1])\n"
+         "from pathlib import Path\n"
+         "from app.core.sampler_compare import runner\n"
+         "with runner.folder_lock(Path(sys.argv[2]), 'x'):\n"
+         "    print('locked', flush=True); sys.stdin.readline()\n")
+
+
+def hold_lock(folder: Path, cwd: Path) -> subprocess.Popen:
+    """A child process holding ``folder``'s lock until ``end``: the lock is reentrant in its own
+    process, so a busy folder is only ever another process's."""
+    child = subprocess.Popen([sys.executable, "-c", _HOLD, str(plan.BACKEND), str(folder)], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, text=True, cwd=cwd)
+    assert child.stdout.readline().strip() == "locked"
+    return child
+
+
+def end(child: subprocess.Popen) -> None:
+    """The child leaves its lock block (an unlock, not a kill: the system frees a killed process's
+    lock only some time later) and exits."""
+    child.stdin.close()
+    try:
+        child.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait(timeout=30)
+        raise
+
+
+def tree(folder: Path, keep=None) -> dict:
+    """Path -> (bytes, mtime), None for a folder; the held lock file (unreadable on Windows) by its
+    size. ``keep(path)``, when given, picks the paths read."""
+    def content(p):
+        if p.name == runner.LOCK_FILE:
+            return p.stat().st_size, p.stat().st_mtime_ns
+        return (p.read_bytes(), p.stat().st_mtime_ns) if p.is_file() else None
+
+    if not folder.exists():
+        return {}
+    return {p.relative_to(folder).as_posix(): content(p) for p in sorted(folder.rglob("*"))
+            if keep is None or keep(p)}
+
+
+def no_children(world: World) -> runner.Seams:
+    """The world's seams with every child start refused."""
+    def refuse(*args, **kwargs):
+        raise AssertionError("a child was started")
+
+    return world.seams(backend_argv=refuse, trainer_argv=refuse)
 
 
 def started_pids(log: Path, event: str) -> list[int]:

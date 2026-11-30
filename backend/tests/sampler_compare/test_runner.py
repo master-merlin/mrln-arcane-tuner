@@ -20,14 +20,15 @@ import psutil
 import pytest
 
 from app.core.naming import model_part_from_definition_id
-from app.core.sampler_compare import isolation, plan, runner
+from app.core.sampler_compare import isolation, launch, plan, runner
 from app.core.sampler_compare.runner import port_taken
 from app.core.sampler_compare.telemetry import Card
 from app.engine.core import validation_compare as vc
 from app.engine.core.pipeline.validation_pass import is_due
 
 from . import fake_backend, fake_trainer
-from .conftest import DEFINITION, GIB, SEEDED, SEEDED_ARMS, FakeClock, fake_facts, listening_owner, started_pids
+from .conftest import (DEFINITION, FAMILY_2, GIB, SEEDED, SEEDED_ARMS, FakeClock, end, fake_facts, hold_lock,
+                       listening_owner, started_pids)
 from .test_isolation import hub_snapshot
 
 QUEUE = ["uniform_s42", "radc_s42", "uniform_s43", "radc_s43"]
@@ -449,6 +450,172 @@ def test_a_poll_pins_every_process_seen_under_a_child(tmp_path):
             assert p.cpu_affinity() == mask, p
     finally:
         children.stop()
+
+
+class _Unkillable:
+    pid = 4242
+
+    def wait(self, timeout=None):
+        raise subprocess.TimeoutExpired("child", timeout)
+
+
+def test_a_child_that_outlives_its_kill_raises_children_survived(monkeypatch):
+    monkeypatch.setattr(runner.facts_module, "tree", lambda pid, unlisted=None: [])
+    monkeypatch.setattr(runner.facts_module, "kill_all", lambda processes, wait_s: None)
+    children = runner._Children()
+    children.procs.append(_Unkillable())
+    with pytest.raises(runner.ChildrenSurvived, match=f"process 4242 survived a kill for {runner.KILL_WAIT_S} s"):
+        children.stop()
+
+
+class _Exited:
+    pid = 4241
+
+    def wait(self, timeout=None):
+        return 0
+
+
+class _Surviving:
+    """A process under a backend or trainer, still running after its kill."""
+
+    pid = 4343
+
+    def is_running(self):
+        return True
+
+    def status(self):
+        return "running"
+
+
+def test_a_descendant_that_outlives_its_kill_raises_children_survived_though_its_parent_ended(monkeypatch):
+    monkeypatch.setattr(runner.facts_module, "tree", lambda pid, unlisted=None: [])
+    monkeypatch.setattr(runner.facts_module, "kill_all", lambda processes, wait_s: [_Surviving()])
+    children = runner._Children()
+    children.procs.append(_Exited())
+    with pytest.raises(runner.ChildrenSurvived, match=f"^process 4343 survived a kill for {runner.KILL_WAIT_S} s$"):
+        children.stop()
+
+
+class _Inspected:
+    """A process under an ended backend or trainer, after its kill: ``status`` answers or raises."""
+
+    pid = 4344
+
+    def __init__(self, status):
+        self._status = status
+
+    def is_running(self):
+        return True
+
+    def status(self):
+        if isinstance(self._status, Exception):
+            raise self._status
+        return self._status
+
+
+@pytest.mark.parametrize(
+    ("status", "survives"),
+    [(psutil.AccessDenied(4344), True), (psutil.NoSuchProcess(4344), False), (psutil.STATUS_ZOMBIE, False)],
+    ids=["access-denied", "gone", "zombie"],
+)
+def test_a_descendant_that_cant_be_inspected_after_its_kill_counts_as_a_survivor(monkeypatch, status, survives):
+    monkeypatch.setattr(runner.facts_module, "tree", lambda pid, unlisted=None: [])
+    monkeypatch.setattr(runner.facts_module, "kill_all", lambda processes, wait_s: [_Inspected(status)])
+    children = runner._Children()
+    children.procs.append(_Exited())
+    if survives:
+        with pytest.raises(runner.ChildrenSurvived, match="^process 4344 survived a kill"):
+            children.stop()
+    else:
+        children.stop()
+
+
+_SPAWNS_THEN_ENDS = (
+    "import os, pathlib, subprocess, sys, time\n"
+    "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], stdin=subprocess.DEVNULL,\n"
+    "                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+    "pathlib.Path(sys.argv[1]).write_text(f'{os.getpid()} {g.pid}')\n"
+    "while not pathlib.Path(sys.argv[2]).exists():\n"
+    "    time.sleep(0.05)\n")
+
+
+def _children_denied(self, recursive=False):
+    raise psutil.AccessDenied(self.pid)
+
+
+def _wait_for(path, deadline_s=30):
+    deadline = time.monotonic() + deadline_s
+    while not (path.exists() and len(path.read_text().split()) == 2):
+        assert time.monotonic() < deadline, f"no {path}"
+        time.sleep(0.05)
+
+
+@pytest.mark.parametrize("listed", [False, True], ids=["children-unlisted", "children-listed"])
+def test_a_run_child_whose_children_couldnt_be_listed_is_a_survivor_after_it_ended(tmp_path, monkeypatch, listed):
+    """A backend or trainer that started a process (holding none of its pipes) and then ended: when
+    its children could not be listed, their end can't be shown and the stop raises; when they were
+    listed, the stop kills them and returns."""
+    pids, go = tmp_path / "pids.txt", tmp_path / "go"
+    children = runner._Children()
+    with open(tmp_path / "child.log", "w", encoding="utf-8") as log:
+        proc = children.start([sys.executable, "-c", _SPAWNS_THEN_ENDS, str(pids), str(go)], dict(os.environ), log)
+        try:
+            _wait_for(pids)
+            with monkeypatch.context() as patched:
+                if not listed:
+                    patched.setattr(psutil.Process, "children", _children_denied)
+                children.note(proc)
+            go.write_text("", encoding="utf-8")
+            proc.wait(timeout=30)  # the backend or trainer itself ended
+            if listed:
+                children.stop()
+                started = [int(pid) for pid in pids.read_text().split()]
+                assert runner.facts_module.still_running(
+                    [p for p in children.seen.values() if p.pid in started]) == []
+            else:
+                with pytest.raises(runner.ChildrenSurvived,
+                                   match=f"^the processes under process {proc.pid} could not be listed: their end "
+                                         "after the kill is unverified$"):
+                    children.stop()
+        finally:
+            leftover = []
+            for pid in (pids.read_text().split() if pids.exists() else ()):
+                try:
+                    leftover.append(psutil.Process(int(pid)))
+                except psutil.Error:
+                    pass
+            runner.facts_module.kill_all(leftover, 10)
+
+
+def test_a_queue_whose_child_outlives_its_kill_records_the_run_and_raises(world, monkeypatch):
+    real_stop = runner._Children.stop
+
+    def stop_then_survive(self):
+        real_stop(self)
+        raise runner.ChildrenSurvived("process 7 survived a kill for 30 s")
+
+    monkeypatch.setattr(runner._Children, "stop", stop_then_survive)
+    c = world.comparison()
+    with pytest.raises(runner.ChildrenSurvived) as survived:
+        runner.run_queue(c, world.seams())
+    assert survived.value.stop == "uniform_s42: the runner failed: ChildrenSurvived: process 7 survived a kill for 30 s"
+    assert [r["arm"] for r in _records(c)] == ["uniform"] and world.trainer_starts == 1
+    assert json.loads((c.work_dir / "status.json").read_text(encoding="utf-8"))["queue_stop"] == survived.value.stop
+
+
+def test_a_launch_whose_child_outlives_its_kill_writes_its_report_and_says_so(world, monkeypatch):
+    real_stop = runner._Children.stop
+
+    def stop_then_survive(self):
+        real_stop(self)
+        raise runner.ChildrenSurvived("process 7 survived a kill for 30 s")
+
+    monkeypatch.setattr(runner._Children, "stop", stop_then_survive)
+    c = world.comparison()
+    outcome = launch.run(c, world.seams(), report_only=False)
+    assert outcome.survived == "process 7 survived a kill for 30 s"
+    assert outcome.code == 1 and outcome.stop.startswith("uniform_s42: the runner failed")
+    assert outcome.report["queue_stop"] == outcome.stop
 
 
 def test_a_card_that_cant_be_told_apart_refuses_the_run(world):
@@ -1369,3 +1536,68 @@ def test_the_facts_seam_gets_the_reference_jobs_resolutions_bands_steps_and_draw
     runner.prepare(c, world.seams(facts=facts), copy=False)
     assert contexts[-1] == {"resolutions": [512, 768], "bands": 16, "steps": 2000, "noise_draws": 4,
                             "num_frames": 49}
+
+
+# ── A comparison that names its family ──────────────────────────────────────
+
+
+def test_a_family_key_leaves_every_run_identity_as_it_was(world):
+    plain = runner.prepare(world.comparison(arms=SEEDED_ARMS), world.seams(), copy=False)
+    named = runner.prepare(world.comparison(arms=SEEDED_ARMS, family="moss_image"), world.seams(), copy=False)
+    assert named.requested == plain.requested
+
+
+def test_folder_lock_is_the_work_lock(world):
+    c = world.comparison()
+    child = hold_lock(c.work_dir, world.root)
+    try:
+        assert runner.lock_problem(c) is not None
+        assert runner.folder_lock_problem(c.work_dir, "x") == "x"
+    finally:
+        end(child)
+    assert runner.lock_problem(c) is None
+    assert runner.folder_lock_problem(c.work_dir, "x") is None
+
+
+def test_the_folder_lock_is_reentrant_in_its_own_process(world):
+    c = world.comparison()
+    world.place_all(c)
+    with runner.folder_lock(c.work_dir, "x"):
+        with runner.folder_lock(c.work_dir, "x"), runner.work_lock(c):
+            assert runner.lock_problem(c) is None
+            assert launch.run(c, world.seams(), report_only=True).code == 0
+    child = hold_lock(c.work_dir, world.root)
+    end(child)
+
+
+@pytest.mark.parametrize("copy", [False, True])
+def test_a_reference_job_of_another_family_is_refused_before_the_facts_child(world, copy):
+    world.add_job("job-x", "sdxl_base_1.0", "sdxl")
+    c = world.comparison(reference_job="job-x", family=FAMILY_2)
+
+    def facts(*args, **kwargs):
+        raise AssertionError("the facts child was asked")
+
+    with pytest.raises(plan.ConfigError) as refused:
+        runner.prepare(c, world.seams(facts=facts), copy=copy)
+    assert str(refused.value) == f"the reference job job-x trains the family 'sdxl', not '{FAMILY_2}'"
+    assert not c.work_dir.exists()
+
+
+def test_every_definition_names_the_family_the_registry_gives_it():
+    from app.engine.models.registry import ModelRegistry, registry
+
+    registry.load_definitions(ModelRegistry._central_definitions_dir())
+    assert ModelRegistry._definitions
+    for definition_id, definition in ModelRegistry._definitions.items():
+        assert runner.definition_family(definition_id) == definition.family, definition_id
+    assert runner.definition_family("no-such-definition") is None
+
+
+@pytest.mark.parametrize("copy", [False, True])
+def test_a_reference_job_of_another_family_is_refused_on_every_path(world, copy):
+    c = world.comparison(family=FAMILY_2)
+    with pytest.raises(plan.ConfigError) as refused:
+        runner.prepare(c, world.seams(), copy=copy)
+    assert str(refused.value) == f"the reference job job-1 trains the family 'moss_image', not '{FAMILY_2}'"
+    assert not (c.work_dir / isolation.DATASET_FOLDER).exists()

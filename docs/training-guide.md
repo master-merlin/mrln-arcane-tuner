@@ -560,6 +560,29 @@ sets its result is unchanged: change the reference job, the steps, the validatio
 or an arm, and the next start trains nothing and names each run with the key that
 differs.
 
+**The same test for every family.** `backend\scripts\compare_sampler_families.py`
+runs that comparison for each family you list, one family after the other. Copy
+`backend\scripts\compare_sampler_families.example.json` and give `families` a
+list of `{"family": ..., "reference_job": ...}` entries (the family's id as the
+model's definition names it, and a finished job of that family, or `null` while
+you have none); the arms, the `baseline` arm (the family default, required), the
+seeds, steps, validation, port and limits are shared. Each family gets one
+verdict: `candidate` when an arm beats the family default by more than the noise
+floor, `default kept`, `no verdict` with its reason (a run that stopped, a refused
+run, a reference job of another family), or `unsupported` when it has no reference
+job. A family that stops does not stop the others, unless a process of its runs
+outlives its kill: then the families after it start nothing and get `no verdict`
+with that reason. `family_matrix.txt` in the work folder
+(`backend\outputs\sampler_compare_matrix\<name>`) lists the candidates, every
+negative result (`default kept`) with each arm's reason and gap, every `no verdict`
+with its reason and the arm lines its report holds, and the unsupported families;
+`family_matrix.json` holds the same rows. Started again, the matrix trains only the
+runs not yet finished. Each family's own folder, `families\<family>`, is an
+ordinary comparison folder: a comparison file with the same settings, the name
+`<name>-<family>`, `family` set and that folder as its `work_dir` works on it with
+`compare_samplers.py` too.
+`--dry-run` runs every family's own checks and starts nothing.
+
 **What it doesn't take.** Validation works on standard image datasets. Video,
 audio and paired-edit datasets, adaptive targeting's rebuild action, and the
 SDXL, HiDream-O1, WAN 2.2 and Bernini-R families stop the job at the start, with

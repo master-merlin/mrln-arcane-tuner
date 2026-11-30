@@ -1259,36 +1259,256 @@ def test_the_random_states_are_the_same_after_running(
 # ── The writer, now written from two threads ────────────────────────────
 
 
-def _hammer(writer: JobLogWriter, threads: int, lines: int) -> None:
+def _hammer(writer: JobLogWriter, threads: int, lines: int) -> list[tuple[int, int, bool]]:
+    """Each thread emits its lines; gives ``(thread, line, what emit returned)`` for each."""
     start = threading.Barrier(threads)
+    returned: list[tuple[int, int, bool]] = []
 
     def emit_all(thread: int) -> None:
-        start.wait(MUST_HAPPEN_S)
+        start.wait()  # no timeout: a slow host can't break it
         for line in range(lines):
             # Lengths on both sides of the buffer's size, so flushes land anywhere.
-            writer.emit("step", {"id": [thread, line], "pad": "x" * (line * 37 % 9000)})
+            ok = writer.emit("step", {"id": [thread, line], "pad": "x" * (line * 37 % 9000)})
+            returned.append((thread, line, ok))
 
     workers = [threading.Thread(target=emit_all, args=(i,)) for i in range(threads)]
     for worker in workers:
         worker.start()
     for worker in workers:
         worker.join()
+    return returned
 
 
-def test_emit_from_8_threads_gives_only_whole_parseable_lines(tmp_path: Path) -> None:
+class _VirtualWaits:
+    """Stands in for the writer module's ``threading``, so that its waits run on no clock.
+
+    A timed wait (``Thread.join(t)``, ``RLock.acquire(timeout=t)``) ends when the thing
+    waited for happens. When the thread it waits on is stalled, as a fake marks it, or
+    waits itself, through this stand-in, on the waiting thread (a deadlock), the wait
+    records its bound in ``waited`` and gives up at once: what a real wait does once its
+    bound has run out. A wait on a thread that is itself in a timed wait waits for that
+    one to end, as it will at once. A wait with no bound on a stalled thread is recorded
+    in ``unbounded`` and fails the test. Every other name comes from ``threading``.
+    """
+
+    def __init__(self) -> None:
+        self.waited: list[float] = []
+        self.unbounded: list[str] = []
+        self._cond = threading.Condition(threading.Lock())
+        self._stalled: dict[threading.Thread, threading.Event | None] = {}
+        self._waiting_on: dict[threading.Thread, tuple[Any, bool]] = {}
+        waits = self
+
+        class Thread(threading.Thread):
+            _ended = False
+
+            def run(self) -> None:
+                try:
+                    super().run()
+                finally:
+                    with waits._cond:
+                        self._ended = True
+                        waits._cond.notify_all()
+
+            def join(self, timeout: float | None = None) -> None:
+                if waits._wait(lambda: self, timeout, lambda: self._ended):
+                    super().join()  # it has ended: this returns at once
+
+        self.Thread = Thread
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(threading, name)
+
+    def RLock(self) -> _VirtualRLock:  # noqa: N802 - the name it stands in for
+        return _VirtualRLock(self)
+
+    def stalls(self, until: threading.Event | None = None) -> None:
+        """The calling thread is stalled, until it resumes or ``until`` is set."""
+        with self._cond:
+            self._stalled[threading.current_thread()] = until
+            self._cond.notify_all()
+
+    def resumes(self) -> None:
+        with self._cond:
+            self._stalled.pop(threading.current_thread(), None)
+            self._cond.notify_all()
+
+    def _is_stalled(self, thread: threading.Thread) -> bool:
+        if thread not in self._stalled:
+            return False
+        until = self._stalled[thread]
+        return until is None or not until.is_set()
+
+    def _why_it_cannot_end(self, target: Any, me: threading.Thread) -> str | None:
+        """A deadlock or a stall the wait on ``target`` can't outlast; None: it will end."""
+        direct = True  # no timed wait between me and the thread looked at
+        seen: set[threading.Thread] = set()
+        thread = target
+        while thread is not None:
+            if thread is me:
+                return "a deadlock"
+            if thread in seen:
+                return None  # a deadlock among others: each of them gives up on its own
+            seen.add(thread)
+            if self._is_stalled(thread):
+                return "a stalled thread" if direct else None
+            entry = self._waiting_on.get(thread)
+            if entry is None:
+                return None  # running: it will end, stall or wait
+            next_target, timed = entry
+            direct = direct and not timed
+            thread = next_target()
+        return None
+
+    def _wait(self, target: Any, timeout: float | None, ready: Any) -> bool:
+        """Wait until ``ready()``; False when the wait gave up at its bound."""
+        me = threading.current_thread()
+        timed = timeout is not None
+        with self._cond:
+            if ready():
+                return True
+            if timed and timeout <= 0:
+                return False
+            self._waiting_on[me] = (target, timed)
+            self._cond.notify_all()
+            try:
+                while not ready():
+                    why = self._why_it_cannot_end(target(), me)
+                    if why is not None:
+                        if not timed:
+                            self.unbounded.append(f"{me.name} waited with no bound on {why}")
+                            raise AssertionError(self.unbounded[-1])
+                        self.waited.append(timeout)
+                        return False
+                    if not self._cond.wait(MUST_HAPPEN_S):
+                        self.unbounded.append(f"{me.name} waited and nothing moved")
+                        raise AssertionError(self.unbounded[-1])
+                return True
+            finally:
+                del self._waiting_on[me]
+                self._cond.notify_all()
+
+
+class _VirtualRLock:
+    """A real ``RLock`` underneath, which knows its owner, waited on through the stand-in."""
+
+    def __init__(self, waits: _VirtualWaits) -> None:
+        self._waits = waits
+        self._lock = threading.RLock()
+        self._owner: threading.Thread | None = None
+        self._count = 0
+
+    def _take(self) -> bool:
+        if not self._lock.acquire(blocking=False):
+            return False
+        me = threading.current_thread()
+        if self._owner is me:
+            self._count += 1
+        else:
+            self._owner, self._count = me, 1
+        return True
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        bound = None if blocking and timeout == -1 else (timeout if blocking else 0.0)
+        return self._waits._wait(lambda: self._owner, bound, self._take)
+
+    def release(self) -> None:
+        with self._waits._cond:
+            self._count -= 1
+            if self._count == 0:
+                self._owner = None
+            self._lock.release()
+            self._waits._cond.notify_all()
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, *_: object) -> None:
+        self.release()
+
+
+def _virtual_waits(monkeypatch: pytest.MonkeyPatch) -> _VirtualWaits:
+    """Installs the stand-in as the writer module's ``threading``; before the writer is built."""
+    waits = _VirtualWaits()
+    monkeypatch.setattr(job_log_writer, "threading", waits)
+    return waits
+
+
+def _ids_in_file_order(lines: list[str]) -> list[tuple[int, int]]:
+    return [tuple(json.loads(line)["data"]["id"]) for line in lines]
+
+
+def _each_threads_own_order(ids: list[tuple[int, int]], threads: int) -> list[list[int]]:
+    return [[n for t, n in ids if t == thread] for thread in range(threads)]
+
+
+def test_emit_from_8_threads_gives_only_whole_parseable_lines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The bound is not what this test is about: no line may run out of it here, however
+    # long the host leaves the thread that holds the lock unscheduled.
+    monkeypatch.setattr(job_log_writer, "LOCK_WAIT_S", threading.TIMEOUT_MAX)
     switch_interval = sys.getswitchinterval()
     sys.setswitchinterval(1e-6)
     try:
         writer = JobLogWriter(str(tmp_path))
-        _hammer(writer, threads=8, lines=500)
+        returned = _hammer(writer, threads=8, lines=500)
         writer.close()
     finally:
         sys.setswitchinterval(switch_interval)
 
     text = (tmp_path / "job_log.jsonl").read_text(encoding="utf-8")
     assert text.endswith("\n")
-    ids = [tuple(json.loads(line)["data"]["id"]) for line in text.splitlines()]
-    assert sorted(ids) == [(t, n) for t in range(8) for n in range(500)]
+    ids = _ids_in_file_order(text.splitlines())
+    assert len(ids) == 4000
+    assert set(ids) == {(t, n) for t in range(8) for n in range(500)}
+    assert all(ok for _, _, ok in returned)
+    assert _each_threads_own_order(ids, 8) == [list(range(500))] * 8
+
+
+def test_a_line_given_up_at_the_bound_is_missing_whole_and_emit_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    waits = _virtual_waits(monkeypatch)
+    monkeypatch.setattr(job_log_writer, "LOCK_WAIT_S", 0.3)
+    fake = _FileThatStallsOnAReading(waits)
+    writer = _writer_on(tmp_path, fake)
+    stuck = threading.Thread(
+        target=writer.emit, args=("gpu_health", {"readable": True}), daemon=True,
+    )
+    stuck.start()
+    assert fake.in_write.wait(MUST_HAPPEN_S)
+    try:
+        # One after another: two waiters at once would each spend a bound.
+        written = [writer.step({"step": n}) for n in range(6)]
+        assert written == [False] * 6
+        assert fake.parts == []
+        assert waits.waited == [0.3]
+        assert waits.unbounded == []
+    finally:
+        fake.release.set()
+    stuck.join(MUST_HAPPEN_S)
+
+    lines = "".join(fake.parts).splitlines(keepends=True)
+    assert len(lines) == 1
+    assert lines[0].endswith("\n")
+    assert json.loads(lines[0])["type"] == "gpu_health"
+
+
+def test_each_threads_lines_keep_their_order_when_every_write_is_interleaved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(job_log_writer, "LOCK_WAIT_S", threading.TIMEOUT_MAX)
+    fake = _FileThatWritesInTwoParts()
+    writer = _writer_on(tmp_path, fake)
+
+    returned = _hammer(writer, threads=8, lines=3)
+
+    assert [ok for _, _, ok in returned] == [True] * 24
+    lines = "".join(fake.parts).splitlines()
+    assert len(lines) == 24
+    ids = _ids_in_file_order(lines)
+    assert _each_threads_own_order(ids, 8) == [[0, 1, 2]] * 8
 
 
 class _FileThatWritesInTwoParts:
@@ -1397,18 +1617,40 @@ def test_nothing_can_be_written_between_the_exit_line_and_the_close(
     assert [json.loads(line)["type"] for line in lines] == ["exit"]
 
 
-class _FileThatStallsOnAReading(_FileThatWritesInTwoParts):
-    """A disk that stalls on the recorder's line, until released."""
+class _Stalls:
+    """A write that stalls until ``release`` is set, and tells the stand-in, if any, so.
 
-    def __init__(self) -> None:
-        super().__init__()
+    Once released, a write stalls nothing and spends no bound.
+    """
+
+    def __init__(self, waits: _VirtualWaits | None = None) -> None:
+        self.waits = waits
         self.in_write = threading.Event()
         self.release = threading.Event()
+        self.stalled_thread: threading.Thread | None = None
+
+    def _stall(self) -> None:
+        if self.release.is_set():
+            return
+        self.stalled_thread = threading.current_thread()
+        if self.waits is not None:
+            self.waits.stalls(until=self.release)
+        self.in_write.set()
+        self.release.wait(MUST_HAPPEN_S * 4)
+        if self.waits is not None:
+            self.waits.resumes()
+
+
+class _FileThatStallsOnAReading(_FileThatWritesInTwoParts, _Stalls):
+    """A disk that stalls on the recorder's line, until released."""
+
+    def __init__(self, waits: _VirtualWaits | None = None) -> None:
+        _FileThatWritesInTwoParts.__init__(self)
+        _Stalls.__init__(self, waits)
 
     def write(self, text: str) -> None:
         if '"gpu_health"' in text:
-            self.in_write.set()
-            self.release.wait(MUST_HAPPEN_S * 4)
+            self._stall()
         self.parts.append(text)
 
 
@@ -1475,14 +1717,13 @@ def test_a_stuck_write_bounds_the_exit_line_and_the_close(
 class _FileThatStallsOn(_FileThatStallsOnAReading):
     """A disk that stalls on the line holding ``marker``, with no other write going on."""
 
-    def __init__(self, marker: str) -> None:
-        super().__init__()
+    def __init__(self, marker: str, waits: _VirtualWaits | None = None) -> None:
+        super().__init__(waits)
         self.marker = marker
 
     def write(self, text: str) -> None:
         if self.marker in text:
-            self.in_write.set()
-            self.release.wait(MUST_HAPPEN_S * 4)
+            self._stall()
         self.parts.append(text)
 
 
@@ -1534,17 +1775,15 @@ def test_on_the_way_out_a_log_from_inside_a_write_does_not_deadlock(tmp_path: Pa
     assert writer.stuck is False
 
 
-class _StallingStream:
+class _StallingStream(_Stalls):
     """A stderr whose writes stall until released, as a stalled trainer_stdout.log does."""
 
-    def __init__(self) -> None:
+    def __init__(self, waits: _VirtualWaits | None = None) -> None:
+        super().__init__(waits)
         self.text: list[str] = []
-        self.in_write = threading.Event()
-        self.release = threading.Event()
 
     def write(self, text: str) -> int:
-        self.in_write.set()
-        self.release.wait(MUST_HAPPEN_S * 4)
+        self._stall()
         self.text.append(text)
         return len(text)
 

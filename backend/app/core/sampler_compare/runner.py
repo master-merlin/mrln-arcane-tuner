@@ -292,7 +292,7 @@ def _mask_rebuild(c: Comparison, seams: Seams, base: dict) -> Callable[[Path], N
 
 def prepare(c: Comparison, seams: Seams, copy: bool) -> Prepared:
     """Read the reference job and the user's settings, ask the product for its facts (which refuse
-    a definition no comparison can train), then copy (or, without ``copy``, only hash) the dataset
+    a definition no comparison can train, and a family other than the comparison's), then copy (or, without ``copy``, only hash) the dataset
     and resolve every run's requested identity. The settings copy is written later
     (``run_queue``), once no finished run is refused."""
     base, definition_id = read_reference(seams.user_db, c.reference_job)
@@ -309,6 +309,9 @@ def prepare(c: Comparison, seams: Seams, copy: bool) -> Prepared:
                 c, root / isolation.ISOLATED_PATHS["MRLN_DB_PATH"] / "facts.db", root=root), context)
     if int(facts["api_port"]) != c.port:
         raise ConfigError(f"the trainer's loopback calls would go to port {facts['api_port']}, not {c.port}")
+    if c.family is not None and facts.get("family") != c.family:
+        raise ConfigError(f"the reference job {c.reference_job} trains the family {facts.get('family')!r}, "
+                          f"not {c.family!r}")
     manifest = isolation.copy_dataset(source, c.work_dir, copy=copy,
                                       rebuild=_mask_rebuild(c, seams, base) if copy else None,
                                       recipe=isolation.mask_recipe(_mask_opacity(base)))

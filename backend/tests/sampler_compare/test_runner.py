@@ -27,7 +27,7 @@ from app.engine.core import validation_compare as vc
 from app.engine.core.pipeline.validation_pass import is_due
 
 from . import fake_backend, fake_trainer
-from .conftest import DEFINITION, GIB, SEEDED, SEEDED_ARMS, FakeClock, fake_facts, listening_owner, started_pids
+from .conftest import DEFINITION, FAMILY_2, GIB, SEEDED, SEEDED_ARMS, FakeClock, fake_facts, listening_owner, started_pids
 from .test_isolation import hub_snapshot
 
 QUEUE = ["uniform_s42", "radc_s42", "uniform_s43", "radc_s43"]
@@ -1369,3 +1369,21 @@ def test_the_facts_seam_gets_the_reference_jobs_resolutions_bands_steps_and_draw
     runner.prepare(c, world.seams(facts=facts), copy=False)
     assert contexts[-1] == {"resolutions": [512, 768], "bands": 16, "steps": 2000, "noise_draws": 4,
                             "num_frames": 49}
+
+
+# ── A comparison that names its family ──────────────────────────────────────
+
+
+def test_a_family_key_leaves_every_run_identity_as_it_was(world):
+    plain = runner.prepare(world.comparison(arms=SEEDED_ARMS), world.seams(), copy=False)
+    named = runner.prepare(world.comparison(arms=SEEDED_ARMS, family="moss_image"), world.seams(), copy=False)
+    assert named.requested == plain.requested
+
+
+@pytest.mark.parametrize("copy", [False, True])
+def test_a_reference_job_of_another_family_is_refused_on_every_path(world, copy):
+    c = world.comparison(family=FAMILY_2)
+    with pytest.raises(plan.ConfigError) as refused:
+        runner.prepare(c, world.seams(), copy=copy)
+    assert str(refused.value) == f"the reference job job-1 trains the family 'moss_image', not '{FAMILY_2}'"
+    assert not (c.work_dir / isolation.DATASET_FOLDER).exists()

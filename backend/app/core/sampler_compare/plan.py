@@ -36,7 +36,7 @@ NAME_AND_PATH_KEYS = frozenset({
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _ARM = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
 _REQUIRED = ("version", "name", "reference_job", "arms", "seeds", "steps", "validation", "port", "limits")
-_OPTIONAL = ("dataset", "global_triggerword", "cpu_affinity", "allow_downloads", "work_dir", "baseline")
+_OPTIONAL = ("dataset", "global_triggerword", "cpu_affinity", "allow_downloads", "work_dir", "baseline", "family")
 _VALIDATION = ("every", "noise_draws", "holdout_fraction", "split_seed")
 _LIMITS = ("temperature_c", "vram_mib", "free_ram_gib", "stall_minutes", "run_minutes",
            "idle_vram_mib", "idle_wait_minutes", "power_limit_w")
@@ -83,6 +83,8 @@ class Comparison:
     work_dir: Path
     # The arm that sets no key (the family default) the promotion verdict compares every arm to.
     baseline: str | None = None
+    # The family the reference job must train (``runner.prepare`` refuses another), or None.
+    family: str | None = None
 
 
 def _integer(value: Any) -> bool:
@@ -180,7 +182,13 @@ def load_comparison(path: Path) -> Comparison:
         given = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ConfigError(f"{path}: {exc}") from None
-    _keys(str(path), given, _REQUIRED, _OPTIONAL)
+    return comparison_from(given, str(path), path.resolve().parent)
+
+
+def comparison_from(given: Any, where: str, base_dir: Path) -> Comparison:
+    """Check a comparison's config given as an object (``where`` names it in a refusal); a relative
+    ``work_dir`` lies under ``base_dir``."""
+    _keys(where, given, _REQUIRED, _OPTIONAL)
     if given["version"] != CONFIG_VERSION:
         raise ConfigError(f"version {given['version']!r} is not {CONFIG_VERSION}")
     name = given["name"]
@@ -188,7 +196,7 @@ def load_comparison(path: Path) -> Comparison:
         raise ConfigError(f"name {name!r} must be letters, digits, '.', '_' or '-'")
     if not isinstance(given["reference_job"], str) or not given["reference_job"]:
         raise ConfigError("reference_job must be a job id")
-    for key in ("dataset", "global_triggerword"):
+    for key in ("dataset", "global_triggerword", "family"):
         if given.get(key) is not None and not isinstance(given[key], str):
             raise ConfigError(f"{key} must be text")
     seeds = given["seeds"]
@@ -217,7 +225,7 @@ def load_comparison(path: Path) -> Comparison:
     if work is None:
         work_dir = BACKEND / "outputs" / "sampler_compare" / name
     elif isinstance(work, str) and work:
-        work_dir = Path(work) if Path(work).is_absolute() else path.resolve().parent / work
+        work_dir = Path(work) if Path(work).is_absolute() else Path(base_dir) / work
     else:
         raise ConfigError("work_dir must be a folder path")
     arms = _arms(given["arms"])
@@ -236,6 +244,7 @@ def load_comparison(path: Path) -> Comparison:
         cpu_affinity=tuple(affinity) if affinity is not None else None,
         allow_downloads=downloads,
         work_dir=work_dir,
+        family=given.get("family"),
     )
 
 

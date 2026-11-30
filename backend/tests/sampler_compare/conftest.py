@@ -101,6 +101,8 @@ class FakeClock:
 
 
 FAMILY = "moss_image"
+# A second registered family, spelled as its definition's ``family`` spells it (a test checks it).
+FAMILY_2 = "flux3"
 # A family-seeded arm, the same with the controller on, and a comparison of both against the
 # family default.
 SEEDED = {"noise_sampler": "band_table", "band_table_seed": "family"}

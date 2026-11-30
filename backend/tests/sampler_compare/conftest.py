@@ -4,6 +4,7 @@ child processes)."""
 import json
 import socket
 import sqlite3
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -284,6 +285,52 @@ def ran_queue(tmp_path_factory):
     world = World(tmp_path_factory.mktemp("ran"))
     c = world.comparison()
     return world, c, runner.run_queue(c, world.seams())
+
+
+_HOLD = ("import sys; sys.path.insert(0, sys.argv[1])\n"
+         "from pathlib import Path\n"
+         "from app.core.sampler_compare import runner\n"
+         "with runner.folder_lock(Path(sys.argv[2]), 'x'):\n"
+         "    print('locked', flush=True); sys.stdin.readline()\n")
+
+
+def hold_lock(folder: Path, cwd: Path) -> subprocess.Popen:
+    """A child process holding ``folder``'s lock until ``end``: the lock is reentrant in its own
+    process, so a busy folder is only ever another process's."""
+    child = subprocess.Popen([sys.executable, "-c", _HOLD, str(plan.BACKEND), str(folder)], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, text=True, cwd=cwd)
+    assert child.stdout.readline().strip() == "locked"
+    return child
+
+
+def end(child: subprocess.Popen) -> None:
+    """The child leaves its lock block (an unlock, not a kill: the system frees a killed process's
+    lock only some time later) and exits."""
+    child.stdin.close()
+    try:
+        child.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait(timeout=30)
+        raise
+
+
+def tree(folder: Path) -> dict:
+    """Path -> (bytes, mtime), None for a folder; the held lock file (unreadable on Windows) by its size."""
+    def content(p):
+        if p.name == runner.LOCK_FILE:
+            return p.stat().st_size, p.stat().st_mtime_ns
+        return (p.read_bytes(), p.stat().st_mtime_ns) if p.is_file() else None
+
+    return {p.relative_to(folder).as_posix(): content(p) for p in sorted(folder.rglob("*"))} if folder.exists() else {}
+
+
+def no_children(world: World) -> runner.Seams:
+    """The world's seams with every child start refused."""
+    def refuse(*args, **kwargs):
+        raise AssertionError("a child was started")
+
+    return world.seams(backend_argv=refuse, trainer_argv=refuse)
 
 
 def started_pids(log: Path, event: str) -> list[int]:

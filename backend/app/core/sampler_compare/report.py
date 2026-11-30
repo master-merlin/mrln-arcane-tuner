@@ -182,3 +182,8 @@ def write_report(c: Comparison, queue_stop: str | None, prepared: runner.Prepare
     isolation.write_json(c.work_dir / "report.json", out)
     isolation.write_bytes(c.work_dir / "report.txt", _text(out).encode("utf-8"))
     return 0 if result else 1
+
+
+def read_report(c: Comparison) -> dict:
+    """``report.json`` as ``write_report`` wrote it."""
+    return json.loads((c.work_dir / "report.json").read_text(encoding="utf-8"))

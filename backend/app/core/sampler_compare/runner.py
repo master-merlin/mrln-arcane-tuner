@@ -139,11 +139,7 @@ class Seams:
 # ── One comparison per work folder ──────────────────────────────────────────
 
 LOCK_FILE = "run.lock"
-_HELD: set[str] = set()  # the work folders this process holds: the lock is taken once per process
-
-
-def _lock_path(c: Comparison) -> Path:
-    return c.work_dir / LOCK_FILE
+_HELD: set[str] = set()  # the folders this process holds: the lock is taken once per process
 
 
 def _try_lock(fd: int) -> bool:
@@ -172,7 +168,7 @@ def _unlock(fd: int) -> None:
 
 
 def _busy(c: Comparison) -> str:
-    return (f"another comparison is running in {c.work_dir} (it holds {_lock_path(c)}); "
+    return (f"another comparison is running in {c.work_dir} (it holds {c.work_dir / LOCK_FILE}); "
             "wait for it to end, or give this one another name")
 
 
@@ -181,18 +177,19 @@ class WorkFolderBusy(RuntimeError):
 
 
 @contextlib.contextmanager
-def work_lock(c: Comparison):
-    """The work folder for this process alone while the block runs: a second launch is refused
-    before it reads, moves or writes anything there. Taken again in the same process, it is kept."""
-    key = os.path.realpath(c.work_dir)
+def folder_lock(folder: Path, busy: str):
+    """``folder`` for this process alone while the block runs: a second start is refused
+    (``WorkFolderBusy(busy)``) before it reads, moves or writes anything there. Taken again in the
+    same process, it is kept."""
+    key = os.path.realpath(folder)
     if key in _HELD:
         yield
         return
-    c.work_dir.mkdir(parents=True, exist_ok=True)
-    fd = os.open(_lock_path(c), os.O_RDWR | os.O_CREAT)
+    folder.mkdir(parents=True, exist_ok=True)
+    fd = os.open(folder / LOCK_FILE, os.O_RDWR | os.O_CREAT)
     try:
         if not _try_lock(fd):
-            raise WorkFolderBusy(_busy(c))
+            raise WorkFolderBusy(busy)
         _HELD.add(key)
         try:
             yield
@@ -203,18 +200,29 @@ def work_lock(c: Comparison):
         os.close(fd)
 
 
-def lock_problem(c: Comparison) -> str | None:
-    """Why the work folder is busy now, or None; creates nothing (the dry run's check)."""
-    if os.path.realpath(c.work_dir) in _HELD or not _lock_path(c).exists():
+def folder_lock_problem(folder: Path, busy: str) -> str | None:
+    """``busy`` when another process holds ``folder`` now, else None; creates nothing."""
+    lock = folder / LOCK_FILE
+    if os.path.realpath(folder) in _HELD or not lock.exists():
         return None
-    fd = os.open(_lock_path(c), os.O_RDONLY)
+    fd = os.open(lock, os.O_RDONLY)
     try:
         if not _try_lock(fd):
-            return _busy(c)
+            return busy
         _unlock(fd)
         return None
     finally:
         os.close(fd)
+
+
+def work_lock(c: Comparison):
+    """The comparison's work folder for this process alone (``folder_lock``)."""
+    return folder_lock(c.work_dir, _busy(c))
+
+
+def lock_problem(c: Comparison) -> str | None:
+    """Why the work folder is busy now, or None; creates nothing (the dry run's check)."""
+    return folder_lock_problem(c.work_dir, _busy(c))
 
 
 # ── The reference job and what it asks for ──────────────────────────────────

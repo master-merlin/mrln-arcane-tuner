@@ -20,14 +20,15 @@ import psutil
 import pytest
 
 from app.core.naming import model_part_from_definition_id
-from app.core.sampler_compare import isolation, plan, runner
+from app.core.sampler_compare import isolation, launch, plan, runner
 from app.core.sampler_compare.runner import port_taken
 from app.core.sampler_compare.telemetry import Card
 from app.engine.core import validation_compare as vc
 from app.engine.core.pipeline.validation_pass import is_due
 
 from . import fake_backend, fake_trainer
-from .conftest import DEFINITION, FAMILY_2, GIB, SEEDED, SEEDED_ARMS, FakeClock, fake_facts, listening_owner, started_pids
+from .conftest import (DEFINITION, FAMILY_2, GIB, SEEDED, SEEDED_ARMS, FakeClock, end, fake_facts, hold_lock,
+                       listening_owner, started_pids)
 from .test_isolation import hub_snapshot
 
 QUEUE = ["uniform_s42", "radc_s42", "uniform_s43", "radc_s43"]
@@ -1378,6 +1379,29 @@ def test_a_family_key_leaves_every_run_identity_as_it_was(world):
     plain = runner.prepare(world.comparison(arms=SEEDED_ARMS), world.seams(), copy=False)
     named = runner.prepare(world.comparison(arms=SEEDED_ARMS, family="moss_image"), world.seams(), copy=False)
     assert named.requested == plain.requested
+
+
+def test_folder_lock_is_the_work_lock(world):
+    c = world.comparison()
+    child = hold_lock(c.work_dir, world.root)
+    try:
+        assert runner.lock_problem(c) is not None
+        assert runner.folder_lock_problem(c.work_dir, "x") == "x"
+    finally:
+        end(child)
+    assert runner.lock_problem(c) is None
+    assert runner.folder_lock_problem(c.work_dir, "x") is None
+
+
+def test_the_folder_lock_is_reentrant_in_its_own_process(world):
+    c = world.comparison()
+    world.place_all(c)
+    with runner.folder_lock(c.work_dir, "x"):
+        with runner.folder_lock(c.work_dir, "x"), runner.work_lock(c):
+            assert runner.lock_problem(c) is None
+            assert launch.run(c, world.seams(), report_only=True).code == 0
+    child = hold_lock(c.work_dir, world.root)
+    end(child)
 
 
 @pytest.mark.parametrize("copy", [False, True])

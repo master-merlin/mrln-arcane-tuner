@@ -126,7 +126,7 @@ def summarise_decisions(output_dir: str) -> DecisionSummary:
         events=sum(1 for line in lines if line.get("event") is not None),
         skipped=skipped,
         last_version=int(versions[-1]) if versions else None,
-        decided=any("action" in line for line in lines),
+        decided=any(line.get("action") is not None for line in lines),
         lines=len(lines),
     )
 

@@ -88,6 +88,17 @@ def test_a_dry_run_refuses_a_reference_job_of_two_datasets(world, capsys):
     assert "2 dataset entries, not one" in capsys.readouterr().out
 
 
+def test_a_reference_job_of_two_datasets_is_refused_before_the_facts_even_with_a_dataset_given(world, capsys):
+    two = {**world.base, "datasets": [{"dataset_name": "Cars"}, {"dataset_name": "Other"}]}
+    world.write_db(extra_jobs={"job-2": two})
+    seams = _no_children(world)
+    asked = []
+    seams.facts = lambda *args: asked.append(args)
+    assert cli.main([_config(world, reference_job="job-2", dataset="Cars"), "--dry-run"], seams=seams) == 1
+    assert "2 dataset entries, not one" in capsys.readouterr().out
+    assert asked == []
+
+
 def test_a_dry_run_says_whether_downloads_are_allowed(world, capsys):
     cli.main([_config(world), "--dry-run"], seams=_no_children(world))
     assert "downloads off" in capsys.readouterr().out

@@ -62,7 +62,8 @@ def _own_draws_shares(definition) -> list[float]:
 def _difference(definition, own_shares: list[float]) -> str | None:
     """Why the factory's table differs from ``own_shares`` (:func:`_own_draws_shares`) lifted to the
     floor, or None."""
-    table = family_band_table(definition, resolutions=[RESOLUTION], bands=BANDS, steps=STEPS, sampler_floor=FLOOR)["table"]
+    table = family_band_table(definition, resolutions=[RESOLUTION], bands=BANDS, steps=STEPS,
+                              sampler_floor=FLOOR, controller=True)["table"]
     expected = feasible_base(own_shares, Limits(sampler_floor=FLOOR))
     if len(table) != len(expected) or any(abs(a - b) > 1e-12 for a, b in zip(table, expected, strict=True)):
         return f"{definition.id}: {table} != {list(expected)}"
@@ -78,7 +79,7 @@ def test_setup_parity_every_definition_gets_the_shares_of_its_own_draws(definiti
     definition = registry.get_definition(definition_id)
     try:
         table = family_band_table(definition, resolutions=[RESOLUTION], bands=BANDS, steps=STEPS,
-                                  sampler_floor=FLOOR)["table"]
+                                  sampler_floor=FLOOR, controller=True)["table"]
     except BandSeedUnavailable as exc:
         # Refused only with the map's own reason for a row it can't draw.
         assert _UNMAPPED.search(str(exc)), str(exc)
@@ -129,7 +130,8 @@ def test_positive_control_the_name_scanner_finds_a_family_and_a_definition_id():
 
 def test_the_seeded_table_is_the_controllers_version_0_and_the_samplers_table():
     definition = registry.get_definition(SEEDED)
-    table = family_band_table(definition, resolutions=[RESOLUTION], bands=BANDS, steps=STEPS, sampler_floor=FLOOR)["table"]
+    table = family_band_table(definition, resolutions=[RESOLUTION], bands=BANDS, steps=STEPS,
+                              sampler_floor=FLOOR, controller=True)["table"]
     assert RadcController(table, 100, 0, Limits(sampler_floor=FLOOR)).policy == BandPolicy(0, tuple(table))
     make_noise_sampler({"noise_sampler": "band_table", "band_table": table}, band_count=BANDS, seed=0)
     assert min(table) >= FLOOR
@@ -140,16 +142,34 @@ def test_a_resolution_training_makes_no_bucket_of_is_refused_with_the_maps_reaso
     definition = registry.get_definition(SEEDED)
     with pytest.raises(BandSeedUnavailable,
                        match="has no family band table at 1000: resolution 1000 is no square bucket training makes"):
-        family_band_table(definition, resolutions=[1000], bands=BANDS, steps=STEPS, sampler_floor=FLOOR)
+        family_band_table(definition, resolutions=[1000], bands=BANDS, steps=STEPS, sampler_floor=FLOOR,
+                          controller=True)
+
+
+def test_a_table_without_the_controller_is_lifted_to_the_samplers_floor_only():
+    shares = [0.997, 0.001, 0.001, 0.001]
+    grid = {"resolutions": [RESOLUTION], "bands": 4, "steps": STEPS, "sampler_floor": FLOOR}
+    alone = band_seed.lifted_table(shares, **grid, controller=False)
+    with_controller = band_seed.lifted_table(shares, **grid, controller=True)
+    assert FLOOR <= min(alone["table"]) < FLOOR + 1e-9
+    assert Limits().exploration_mass / 4 <= min(with_controller["table"]) < Limits().exploration_mass / 4 + 1e-9
+    assert (alone["recipe"]["lift_floor"], with_controller["recipe"]["lift_floor"]) == (FLOOR, 0.02)
+    # Where both floors agree (8 bands at 0.01), the table is the same either way.
+    eight = [0.993] + [0.001] * 7
+    agree = {**grid, "bands": BANDS}
+    assert band_seed.lifted_table(eight, **agree, controller=False)["table"] == \
+        band_seed.lifted_table(eight, **agree, controller=True)["table"] == \
+        list(feasible_base(eight, Limits(sampler_floor=FLOOR)))
 
 
 def test_the_recipe_names_every_input():
     definition = registry.get_definition(SEEDED)
     recipe = family_band_table(definition, resolutions=[1024, 512, 1024], bands=BANDS, steps=STEPS,
-                               sampler_floor=FLOOR)["recipe"]
+                               sampler_floor=FLOOR, controller=True)["recipe"]
     assert recipe["resolutions"] == [512, 1024]
     assert (recipe["bands"], recipe["steps"], recipe["sampler_floor"], recipe["source"]) == (8, 64, 0.01, "family")
     assert recipe["sampler"] == "default"
+    assert recipe["lift_floor"] == 0.01
     opts = MapOptions()
     assert (recipe["draws_per_step"], recipe["seed"], recipe["latent_frames"]) == (
         opts.draws_per_step, opts.seed, opts.latent_frames)

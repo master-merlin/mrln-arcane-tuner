@@ -129,40 +129,47 @@ def normalised_context(context: dict | None) -> dict:
 
 def _seeds(definition: Any, arms: dict[str, dict], context: dict) -> tuple[str | None, dict[str, dict]]:
     """(why an arm's family-seeded table can't be made, or None; each seeded arm's table and recipe).
-    The definition's band shares are mapped once, and lifted once per distinct floor."""
+    The definition's band shares are mapped once, and lifted once per distinct floor and controller
+    setting (an arm with the controller is lifted to the controller's floor too)."""
     from app.engine.core.band_seed import BandSeedUnavailable, lifted_table, mean_shares
 
     grid = {"resolutions": context["resolutions"], "bands": context["bands"], "steps": context["steps"]}
     shares: list[float] | None = None
-    by_floor: dict[float, dict] = {}
+    lifted: dict[tuple[float, bool], dict] = {}
     out = {}
     for arm, settings in arms.items():
         if SEED_KEY not in settings:
             continue
-        floor = float(noise_sampler_setting(settings, "band_table_floor"))
-        if floor not in by_floor:
+        key = (float(noise_sampler_setting(settings, "band_table_floor")),
+               canonical_sampler(settings).get("radc_controller_enabled", False))
+        if key not in lifted:
             if shares is None:
                 try:
                     shares = mean_shares(definition, **grid)
                 except BandSeedUnavailable as exc:
                     return f"arm {arm}: {exc}", out
-            by_floor[floor] = lifted_table(shares, **grid, sampler_floor=floor)
-        out[arm] = by_floor[floor]
+            lifted[key] = lifted_table(shares, **grid, sampler_floor=key[0], controller=key[1])
+        out[arm] = lifted[key]
     return None, out
 
 
-def _arm_refusal(definition: Any, arms: dict[str, dict], context: dict, seeds: dict[str, dict]) -> str | None:
-    """The controller's start conditions, then the product's own setup and first draws of each arm
-    with a noise sampler on (the seeded table in place of the directive), on the square bucket
-    training makes at the job's first resolution."""
+def _controller_refusal(arms: dict[str, dict], context: dict) -> str | None:
+    """The controller's start conditions, as training checks them, for the first arm that misses one."""
     from app.engine.components.radc_controller.requirements import config_refusal
-    from app.engine.core import noise_map
 
     for arm, settings in arms.items():
         reason = config_refusal({**settings, "validation_enabled": True,
                                  "validation_noise_draws": context["noise_draws"]})
         if reason:
             return f"arm {arm}: {reason}"
+    return None
+
+
+def _arm_refusal(definition: Any, arms: dict[str, dict], context: dict, seeds: dict[str, dict]) -> str | None:
+    """The product's own setup and first draws of each arm with a noise sampler on (the seeded table
+    in place of the directive), on the square bucket training makes at the job's first resolution."""
+    from app.engine.core import noise_map
+
     for arm, settings in arms.items():
         if settings.get("noise_sampler", "off") in (None, "off"):
             continue
@@ -193,7 +200,7 @@ def refusal(definition: Any, arms: dict[str, dict], own_draw: bool | None,
     conditions (training's own sentence), the family-seeded table, and the setup and first draws of
     a noise sampler. ``own_draw``: :func:`_own_draw`, or None to ask it; ``context``:
     :func:`normalised_context`'s output."""
-    reason = _definition_refusal(definition, arms, own_draw)
+    reason = _definition_refusal(definition, arms, own_draw) or _controller_refusal(arms, context)
     if reason:
         return reason, {}
     reason, seeds = _seeds(definition, arms, context)

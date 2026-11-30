@@ -114,7 +114,7 @@ def seed_recipe(context: dict | None, resolutions: list[int] | None = None) -> d
     return {"source": "family", "sampler": "default",
             "resolutions": resolutions or context.get("resolutions") or [1024],
             "bands": context.get("bands") or 8, "steps": context.get("steps") or 2000, "draws_per_step": 4,
-            "seed": 0, "latent_frames": 1, "sampler_floor": 0.01}
+            "seed": 0, "latent_frames": 1, "sampler_floor": 0.01, "lift_floor": 0.01}
 
 
 def fake_facts(definition_id: str, arms: dict, env: dict, context: dict | None = None,

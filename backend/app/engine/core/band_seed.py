@@ -49,13 +49,24 @@ def mean_shares(definition, *, resolutions: Sequence[int] | None, bands: int, st
     return [sum(column) / len(rows) for column in zip(*rows, strict=True)]
 
 
+def seed_limits(sampler_floor: float, *, controller: bool) -> constraints.Limits:
+    """The floor a seeded table is lifted to: with the controller, the controller's own (the larger
+    of its exploration mass per band and ``sampler_floor``), so the table is its version 0; without
+    it, the band-table sampler's ``sampler_floor`` alone."""
+    if controller:
+        return constraints.Limits(sampler_floor=sampler_floor)
+    return constraints.Limits(exploration_mass=0.0, sampler_floor=sampler_floor)
+
+
 def lifted_table(shares: Sequence[float], *, resolutions: Sequence[int] | None, bands: int, steps: int,
-                 sampler_floor: float) -> dict:
-    """``{"table": [...], "recipe": {...}}``: :func:`mean_shares`' ``shares`` lifted to
-    ``sampler_floor`` as the controller lifts its base. The recipe names every input."""
+                 sampler_floor: float, controller: bool) -> dict:
+    """``{"table": [...], "recipe": {...}}``: :func:`mean_shares`' ``shares`` lifted by
+    ``feasible_base`` to :func:`seed_limits`' floor, which the recipe records as ``lift_floor``.
+    The recipe names every input."""
     opts = noise_map.MapOptions()
+    limits = seed_limits(sampler_floor, controller=controller)
     return {
-        "table": list(constraints.feasible_base(shares, constraints.Limits(sampler_floor=sampler_floor))),
+        "table": list(constraints.feasible_base(shares, limits)),
         "recipe": {
             "source": SOURCE,
             "sampler": SAMPLER,
@@ -66,13 +77,15 @@ def lifted_table(shares: Sequence[float], *, resolutions: Sequence[int] | None, 
             "seed": opts.seed,
             "latent_frames": opts.latent_frames,
             "sampler_floor": sampler_floor,
+            "lift_floor": limits.floor(len(shares)),
         },
     }
 
 
 def family_band_table(definition, *, resolutions: Sequence[int] | None, bands: int, steps: int,
-                      sampler_floor: float) -> dict:
+                      sampler_floor: float, controller: bool) -> dict:
     """:func:`lifted_table` of :func:`mean_shares`: the definition's own band shares, lifted to
-    ``sampler_floor``."""
+    ``sampler_floor`` (and, for a run with the controller, to the controller's floor)."""
     shares = mean_shares(definition, resolutions=resolutions, bands=bands, steps=steps)
-    return lifted_table(shares, resolutions=resolutions, bands=bands, steps=steps, sampler_floor=sampler_floor)
+    return lifted_table(shares, resolutions=resolutions, bands=bands, steps=steps, sampler_floor=sampler_floor,
+                        controller=controller)

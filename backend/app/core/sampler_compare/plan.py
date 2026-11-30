@@ -143,10 +143,12 @@ def _arms(given: Any) -> dict[str, dict[str, Any]]:
         if not _ARM.match(arm):
             raise ConfigError(f"the arm name {arm!r} must be letters, digits, '_' or '-'")
         if not isinstance(settings, dict):
-            raise ConfigError(f"arm {arm} must be an object of timestep or noise sampler keys")
+            raise ConfigError(f"arm {arm} must be an object of timestep, noise sampler or controller keys "
+                              f"({', '.join(CONTROLLER_KEYS)}) and {SEED_KEY}")
         for key in settings:
             if key not in ARM_KEYS and key != SEED_KEY:
-                raise ConfigError(f"arm {arm}: {key!r} is no timestep or noise sampler key")
+                raise ConfigError(f"arm {arm}: {key!r} is no timestep, noise sampler or controller key "
+                                  f"({', '.join(CONTROLLER_KEYS)}), nor {SEED_KEY}")
         for key in CONTROLLER_KEYS:
             if key in settings and not isinstance(settings[key], bool):
                 raise ConfigError(f"arm {arm}: {key} must be true or false, not {settings[key]!r}")
@@ -270,8 +272,10 @@ def dataset_name(config: dict[str, Any]) -> str:
 
 
 def run_dataset(base: dict[str, Any], c: Comparison) -> str:
-    """The dataset every run trains on: the comparison's, else the reference job's."""
-    return c.dataset if c.dataset is not None else dataset_name(base)
+    """The dataset every run trains on: the comparison's, else the reference job's. A reference job
+    of another count than one dataset entry is refused either way (``dataset_entry``)."""
+    name = dataset_name(base)
+    return c.dataset if c.dataset is not None else name
 
 
 def recreates_masks(config: dict[str, Any]) -> bool:

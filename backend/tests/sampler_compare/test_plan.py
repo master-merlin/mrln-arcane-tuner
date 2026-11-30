@@ -296,6 +296,12 @@ def test_a_run_without_an_identity_differs(tmp_path):
         ({"baseline": "nope"}, "baseline 'nope' names no arm"),
         ({"arms": {"family": {"logit_normal_mu": 0.5}, "seeded": SEEDED}, "baseline": "family"},
          "the baseline arm 'family' sets logit_normal_mu: it must set no key, since it is the family default"),
+        ({"arms": {"own": {}, "odd": {"learning_rate": 0.1}}},
+         "arm odd: 'learning_rate' is no timestep, noise sampler or controller key (radc_controller_enabled), "
+         "nor band_table_seed"),
+        ({"arms": {"own": {}, "odd": [1]}},
+         "arm odd must be an object of timestep, noise sampler or controller keys (radc_controller_enabled) "
+         "and band_table_seed"),
     ],
 )
 def test_each_new_arm_key_mistake_is_refused_by_name(tmp_path, changes, expected):

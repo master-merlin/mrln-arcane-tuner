@@ -162,6 +162,12 @@ def test_an_event_alone_is_no_decision(tmp_path):
     assert not summary.decided and not summary.empty and summary.events == 1
 
 
+def test_a_line_with_a_null_action_is_no_decision(tmp_path):
+    (tmp_path / LOG_NAME).write_text(json.dumps({"schema": 1, "step": 500, "action": None}) + "\n", encoding="utf-8")
+    summary = summarise_decisions(str(tmp_path))
+    assert not summary.decided and summary.actions == {}
+
+
 def test_the_summary_lists_the_controllers_actions_in_order_then_any_other_by_name():
     counts = {"zeta": 1, HOLD: 2, "beta": 3, REVERT: 1, APPLY: 4}
     assert ordered_actions(counts) == [(APPLY, 4), (REVERT, 1), (HOLD, 2), ("beta", 3), ("zeta", 1)]

@@ -355,7 +355,7 @@ CONTEXT = {"resolutions": [1024], "bands": 8, "steps": 64, "noise_draws": 2}
 def _family_table(definition_id, **changes):
     from app.engine.core.band_seed import family_band_table
 
-    options = {"resolutions": [1024], "bands": 8, "steps": 64, "sampler_floor": 0.01, **changes}
+    options = {"resolutions": [1024], "bands": 8, "steps": 64, "sampler_floor": 0.01, "controller": False, **changes}
     return family_band_table(registry.get_definition(definition_id), **options)["table"]
 
 
@@ -411,6 +411,23 @@ def test_a_controller_arm_is_refused_with_trainings_own_sentence():
     got = facts.facts_here("moss-image-base", {"own": {}, "ctrl": ctrl}, CONTEXT)
     assert got["arms"]["ctrl"]["effective"]["radc_controller_enabled"] is True
     assert got["arms"]["ctrl"]["source"]["radc_controller_enabled"] == "arm"
+
+
+def test_the_controllers_start_conditions_come_before_the_seed():
+    ctrl = {**SEEDED, "radc_controller_enabled": True}
+    # 1000 is no square bucket, so no seed can be drawn; the controller's sentence comes first.
+    with pytest.raises(ValueError, match="arm ctrl: .*needs validation_noise_draws of 2 or more"):
+        facts.facts_here("moss-image-base", {"own": {}, "ctrl": ctrl},
+                         {**CONTEXT, "resolutions": [1000], "noise_draws": 1})
+
+
+def test_a_seeded_arm_is_lifted_to_its_own_floor_and_a_controller_arm_to_the_controllers():
+    ctrl = {**SEEDED, "radc_controller_enabled": True}
+    got = facts.facts_here("moss-image-base", {"own": {}, "seeded": SEEDED, "ctrl": ctrl}, {**CONTEXT, "bands": 4})
+    assert got["arms"]["seeded"]["band_seed"]["lift_floor"] == 0.01
+    assert got["arms"]["ctrl"]["band_seed"]["lift_floor"] == 0.02
+    assert got["arms"]["seeded"]["effective"]["band_table"] == _family_table("moss-image-base", bands=4)
+    assert got["arms"]["ctrl"]["effective"]["band_table"] == _family_table("moss-image-base", bands=4, controller=True)
 
 
 def test_a_family_that_cannot_take_the_band_table_is_refused_naming_why():

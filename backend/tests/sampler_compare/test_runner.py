@@ -1364,7 +1364,8 @@ def test_the_facts_seam_gets_the_reference_jobs_resolutions_bands_steps_and_draw
 
     c = world.comparison(arms=SEEDED_ARMS)
     runner.prepare(c, world.seams(facts=facts), copy=False)
-    assert contexts == [{"resolutions": None, "bands": 8, "steps": 2000, "noise_draws": 4}]
-    world.set_base(resolutions=[512, 768], validation_timestep_bands=16)
+    assert contexts == [{"resolutions": None, "bands": 8, "steps": 2000, "noise_draws": 4, "num_frames": None}]
+    world.set_base(resolutions=[512, 768], validation_timestep_bands=16, num_frames=49)
     runner.prepare(c, world.seams(facts=facts), copy=False)
-    assert contexts[-1] == {"resolutions": [512, 768], "bands": 16, "steps": 2000, "noise_draws": 4}
+    assert contexts[-1] == {"resolutions": [512, 768], "bands": 16, "steps": 2000, "noise_draws": 4,
+                            "num_frames": 49}

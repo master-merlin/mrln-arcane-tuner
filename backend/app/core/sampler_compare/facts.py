@@ -113,19 +113,21 @@ def _own_draw(definition: Any) -> bool:
 
 def normalised_context(context: dict | None) -> dict:
     """What a seeded table and the start conditions read (``plan.seed_context``), each key that is
-    missing or empty filled from its source: the run-config schema's resolutions and noise draws,
-    the noise map's band count and steps."""
+    missing or empty filled from its source: the run-config schema's resolutions, noise draws and
+    frame count (0 stays: the frame rule's default ceiling), the noise map's band count and steps."""
     from app.engine.core.band_seed import resolved_resolutions
     from app.engine.core.noise_map import DEFAULT_BANDS, MapOptions
 
     context = context or {}
     draws = context.get("noise_draws")
+    frames = context.get("num_frames")
     return {
         "resolutions": resolved_resolutions(context.get("resolutions")),
         "bands": int(context.get("bands") or DEFAULT_BANDS),
         "steps": int(context.get("steps") or MapOptions().steps),
         "noise_draws": int(draws if draws is not None
                            else BaseTrainingConfig.model_fields["validation_noise_draws"].default),
+        "num_frames": int(frames if frames is not None else BaseTrainingConfig.model_fields["num_frames"].default),
     }
 
 
@@ -133,9 +135,10 @@ def _seeds(definition: Any, arms: dict[str, dict], context: dict) -> tuple[str |
     """(why an arm's family-seeded table can't be made, or None; each seeded arm's table and recipe).
     The definition's band shares are mapped once, and lifted once per distinct floor and controller
     setting (an arm with the controller is lifted to the controller's floor too)."""
-    from app.engine.core.band_seed import BandSeedUnavailable, lifted_table, mean_shares
+    from app.engine.core.band_seed import BandSeedUnavailable, latent_frames, lifted_table, mean_shares
 
     grid = {"resolutions": context["resolutions"], "bands": context["bands"], "steps": context["steps"]}
+    frames = context["num_frames"]
     shares: list[float] | None = None
     lifted: dict[tuple[float, bool], dict] = {}
     out = {}
@@ -147,10 +150,11 @@ def _seeds(definition: Any, arms: dict[str, dict], context: dict) -> tuple[str |
         if key not in lifted:
             if shares is None:
                 try:
-                    shares = mean_shares(definition, **grid)
+                    shares = mean_shares(definition, **grid, num_frames=frames)
                 except BandSeedUnavailable as exc:
                     return f"arm {arm}: {exc}", out
-            lifted[key] = lifted_table(shares, **grid, sampler_floor=key[0], controller=key[1])
+            lifted[key] = lifted_table(shares, **grid, sampler_floor=key[0], controller=key[1],
+                                       latent_frames=latent_frames(definition, frames))
         out[arm] = lifted[key]
     return None, out
 

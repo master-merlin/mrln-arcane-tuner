@@ -293,12 +293,16 @@ def seeded_arms(c: Comparison) -> tuple[str, ...]:
 
 def seed_context(base: dict, c: Comparison) -> dict:
     """What a family-seeded table and the controller's start conditions read from the reference
-    job and the comparison."""
+    job and the comparison. ``num_frames`` is the frame cap its one dataset trains at: the
+    dataset's own override when it sets one (above 0), else the job's."""
+    entry = dataset_entry(base)
+    override = int(entry.get("num_frames") or 0) if isinstance(entry, dict) else 0
     return {
         "resolutions": base.get("resolutions"),
         "bands": base.get("validation_timestep_bands", DEFAULT_BANDS),
         "steps": c.steps,
         "noise_draws": c.validation.noise_draws,
+        "num_frames": override if override > 0 else base.get("num_frames"),
     }
 
 

@@ -334,9 +334,18 @@ def test_a_seeded_arm_trains_the_resolved_table_and_no_directive(tmp_path):
 
 def test_the_seed_context_is_the_reference_jobs(tmp_path):
     c = _comparison(tmp_path)
-    assert plan.seed_context({**BASE, "resolutions": [512, 1024], "validation_timestep_bands": 16}, c) == {
-        "resolutions": [512, 1024], "bands": 16, "steps": 2000, "noise_draws": 4}
-    assert plan.seed_context(BASE, c) == {"resolutions": None, "bands": 8, "steps": 2000, "noise_draws": 4}
+    assert plan.seed_context({**BASE, "resolutions": [512, 1024], "validation_timestep_bands": 16,
+                              "num_frames": 49}, c) == {
+        "resolutions": [512, 1024], "bands": 16, "steps": 2000, "noise_draws": 4, "num_frames": 49}
+    assert plan.seed_context(BASE, c) == {"resolutions": None, "bands": 8, "steps": 2000, "noise_draws": 4,
+                                          "num_frames": None}
+
+
+@pytest.mark.parametrize(("override", "expected"), [(121, 121), (0, 49), (None, 49)])
+def test_the_seed_contexts_frames_are_the_datasets_override_else_the_jobs(tmp_path, override, expected):
+    c = _comparison(tmp_path)
+    entry = {"dataset_name": "Original", "num_frames": override}
+    assert plan.seed_context({**BASE, "num_frames": 49, "datasets": [entry]}, c)["num_frames"] == expected
 
 
 def _seeded_identity(c, table=None, controller=True, resolutions=(1024,)):

@@ -399,6 +399,16 @@ def test_a_16_band_seeded_arm_is_probed_on_a_16_band_sampler():
         facts.facts_here("moss-image-base", {"own": {}, "explicit": explicit}, CONTEXT)
 
 
+def test_setup_parity_a_video_seed_gets_the_factorys_table_at_the_jobs_frames():
+    definition = registry.get_definition("ltx2-3-base")
+    context = facts.normalised_context({**CONTEXT, "resolutions": [768], "num_frames": 49})
+    reason, seeds = facts._seeds(definition, {"seeded": SEEDED}, context)
+    assert reason is None
+    assert seeds["seeded"]["table"] == _family_table("ltx2-3-base", resolutions=[768], num_frames=49)
+    assert seeds["seeded"]["table"] != _family_table("ltx2-3-base", resolutions=[768], num_frames=81)
+    assert seeds["seeded"]["recipe"]["latent_frames"] == 7  # 49 frames at the VAE's temporal downscale of 8
+
+
 @pytest.mark.parametrize("sampler", [LAB, {"noise_sampler": "two_phase"}])
 def test_an_unseeded_noise_sampler_arm_trains_at_a_resolution_that_is_no_square_bucket(sampler):
     got = facts.facts_here("moss-image-base", {"own": {}, "lab": sampler}, {**CONTEXT, "resolutions": [1000, 1024]})
@@ -415,7 +425,8 @@ def test_a_missing_context_or_resolution_falls_back_to_the_schemas():
     fields = BaseTrainingConfig.model_fields
     assert facts.normalised_context(None) == {
         "resolutions": fields["resolutions"].default, "bands": DEFAULT_BANDS, "steps": MapOptions().steps,
-        "noise_draws": fields["validation_noise_draws"].default}
+        "noise_draws": fields["validation_noise_draws"].default, "num_frames": fields["num_frames"].default}
+    assert facts.normalised_context({"num_frames": 0})["num_frames"] == 0  # the frame rule's ceiling
     for resolutions in (None, []):
         got = facts.facts_here("moss-image-base", {"own": {}, "seeded": SEEDED}, {**CONTEXT, "resolutions": resolutions})
         assert got["arms"]["seeded"]["band_seed"]["resolutions"] == fields["resolutions"].default

@@ -6,24 +6,13 @@ from __future__ import annotations
 import datetime
 from collections.abc import Callable
 
-from app.core.sampler_compare import isolation, matrix, promotion
+from app.core.sampler_compare import isolation, matrix, report
 from app.core.sampler_compare.matrix import Matrix
 from app.core.sampler_compare.plan import Comparison
 from app.core.sampler_compare.runner import Seams
 
 JSON_FILE = "family_matrix.json"
 TEXT_FILE = "family_matrix.txt"
-
-
-def _arm_lines(row: dict) -> list[str]:
-    lines = []
-    for arm, verdict in row["arms"].items():
-        if verdict["verdict"] == promotion.NO_VERDICT:
-            lines.append(f"    {arm}: {promotion.NO_VERDICT}: {verdict['reason']}")
-            continue
-        gap = "" if verdict["gap"] is None else f", gap {verdict['gap']:+.5f}"
-        lines.append(f"    {arm}: {verdict['verdict']} ({verdict['reason']}{gap})")
-    return lines
 
 
 def _family_line(row: dict) -> str:
@@ -35,20 +24,25 @@ def _section(title: str, lines: list[str]) -> list[str]:
     return [title, *(lines or ["  none"]), ""]
 
 
+def headline(out: dict) -> str:
+    """The first line of ``family_matrix.txt``: the matrix's name and each verdict's count."""
+    return f"Family matrix {out['name']}: " + ", ".join(f"{out['counts'][v]} {v}" for v in matrix.VERDICTS)
+
+
 def text(out: dict) -> str:
     """``family_matrix.txt`` from what ``family_matrix.json`` holds."""
-    rows, counts = out["families"], out["counts"]
+    rows = out["families"]
     candidates, negative, unsupported = [], [], []
     for row in rows:
         if row["verdict"] == matrix.CANDIDATE:
-            candidates += [_family_line(row), *_arm_lines(row)]
+            candidates += [_family_line(row), *report.arm_lines(row["arms"], "    ")]
         elif row["verdict"] == matrix.DEFAULT_KEPT:
-            negative += [_family_line(row), *_arm_lines(row)]
+            negative += [_family_line(row), *report.arm_lines(row["arms"], "    ")]
         elif row["verdict"] == matrix.NO_VERDICT:
             negative.append(_family_line(row))
         else:
             unsupported.append(f"  {row['family']}: {row['reason']}")
-    lines = [f"Family matrix {out['name']}: " + ", ".join(f"{counts[v]} {v}" for v in matrix.VERDICTS), ""]
+    lines = [headline(out), ""]
     lines += _section("Candidates:", candidates)
     lines += _section("Negative results:", negative)
     lines += _section("Unsupported:", unsupported)
@@ -56,8 +50,9 @@ def text(out: dict) -> str:
     return "\n".join(lines)
 
 
-def write_matrix(m: Matrix, rows: list[dict]) -> int:
-    """Write both files through fresh files; -> 0 when no family is ``no verdict``, else 1."""
+def write_matrix(m: Matrix, rows: list[dict]) -> tuple[int, str]:
+    """Write both files through fresh files; -> (0 when no family is ``no verdict``, else 1;
+    the ``headline``)."""
     out = {
         "version": matrix.MATRIX_VERSION,
         "written": f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S}",
@@ -68,12 +63,13 @@ def write_matrix(m: Matrix, rows: list[dict]) -> int:
     }
     isolation.write_json(m.work_dir / JSON_FILE, out)
     isolation.write_bytes(m.work_dir / TEXT_FILE, text(out).encode("utf-8"))
-    return 1 if out["counts"][matrix.NO_VERDICT] else 0
+    return (1 if out["counts"][matrix.NO_VERDICT] else 0), headline(out)
 
 
-def run_and_write(m: Matrix, seams_for: Callable[[Comparison], Seams], report_only: bool) -> int:
+def run_and_write(m: Matrix, seams_for: Callable[[Comparison], Seams], report_only: bool) -> tuple[int, str]:
     """Walk the families and write the matrix files, under one hold of the matrix's folder from
     the first family to the second file's move into place: no other start publishes in between,
-    and no older walk writes over a newer one. The only caller of ``write_matrix`` outside tests."""
+    and no older walk writes over a newer one. The only caller of ``write_matrix`` outside tests.
+    -> ``write_matrix``'s (code, headline)."""
     with matrix.matrix_lock(m):
-        return write_matrix(m, matrix.run_matrix(m, seams_for, report_only))
+        return write_matrix(m, matrix.walk(m, seams_for, report_only))

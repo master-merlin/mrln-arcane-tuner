@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from app.core.sampler_compare import facts as facts_module
-from app.core.sampler_compare import isolation, plan, runner
+from app.core.sampler_compare import isolation, matrix, plan, runner
 from app.core.sampler_compare.runner import port_taken
 from app.core.sampler_compare.telemetry import Card
 from app.engine.strategies.timestep_keys import NOISE_SAMPLER_SCHEMA_DEFAULTS, TIMESTEP_SCHEMA_DEFAULTS
@@ -48,22 +48,18 @@ BASE_JOB = {
 }
 
 
-def write_config(folder: Path, **changes) -> Path:
-    config = json.loads(json.dumps(CONFIG))
-    config.setdefault("work_dir", str(folder / "work"))
-    config.update(changes)
-    path = folder / "comparison.json"
+def _write_json_config(base: dict, path: Path, work_dir: Path, changes: dict) -> Path:
+    config = {**json.loads(json.dumps(base)), "work_dir": str(work_dir), **changes}
     path.write_text(json.dumps(config), encoding="utf-8")
     return path
+
+
+def write_config(folder: Path, **changes) -> Path:
+    return _write_json_config(CONFIG, folder / "comparison.json", folder / "work", changes)
 
 
 def write_matrix(folder: Path, **changes) -> Path:
-    config = json.loads(json.dumps(MATRIX))
-    config.setdefault("work_dir", str(folder / "matrix"))
-    config.update(changes)
-    path = folder / "matrix.json"
-    path.write_text(json.dumps(config), encoding="utf-8")
-    return path
+    return _write_json_config(MATRIX, folder / "matrix.json", folder / "matrix", changes)
 
 
 @pytest.fixture
@@ -215,6 +211,14 @@ class World:
         changes.setdefault("port", self.port)
         return write_matrix(self.root, **changes)
 
+    def place_matrix(self, path: Path):
+        """The matrix of the config at ``path``, every run of each family's comparison placed finished."""
+        m = matrix.load_matrix(path)
+        for family in m.families:
+            if family.comparison is not None:
+                self.place_all(family.comparison)
+        return m
+
     def write_db(self, extra_jobs: dict | None = None) -> None:
         self._prepared: list[tuple[plan.Comparison, runner.Prepared]] = []  # the reference job may change
         if self.db.exists():
@@ -326,6 +330,13 @@ def world(tmp_path):
     return World(tmp_path)
 
 
+@pytest.fixture
+def two(world):
+    """A world with a second family's finished job, job-2."""
+    world.add_job("job-2", DEFINITION_2, FAMILY_2)
+    return world
+
+
 @pytest.fixture(scope="module")
 def ran_queue(tmp_path_factory):
     """One whole queue, trained by the fake trainer, for the tests that only read what it left."""
@@ -362,14 +373,18 @@ def end(child: subprocess.Popen) -> None:
         raise
 
 
-def tree(folder: Path) -> dict:
-    """Path -> (bytes, mtime), None for a folder; the held lock file (unreadable on Windows) by its size."""
+def tree(folder: Path, keep=None) -> dict:
+    """Path -> (bytes, mtime), None for a folder; the held lock file (unreadable on Windows) by its
+    size. ``keep(path)``, when given, picks the paths read."""
     def content(p):
         if p.name == runner.LOCK_FILE:
             return p.stat().st_size, p.stat().st_mtime_ns
         return (p.read_bytes(), p.stat().st_mtime_ns) if p.is_file() else None
 
-    return {p.relative_to(folder).as_posix(): content(p) for p in sorted(folder.rglob("*"))} if folder.exists() else {}
+    if not folder.exists():
+        return {}
+    return {p.relative_to(folder).as_posix(): content(p) for p in sorted(folder.rglob("*"))
+            if keep is None or keep(p)}
 
 
 def no_children(world: World) -> runner.Seams:

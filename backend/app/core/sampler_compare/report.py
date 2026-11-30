@@ -103,18 +103,28 @@ def _controller_line(summary: dict | None) -> str:
     return f"    controller: {counts or 'no decision'}; table v{'-' if version is None else version}"
 
 
+def sampler_line(sampler: dict[str, str]) -> str:
+    """An arm's effective sampler (``sampler_text``) on one line."""
+    return ", ".join(f"{key} {value}" for key, value in sampler.items())
+
+
+def arm_lines(arms: dict[str, dict], indent: str) -> list[str]:
+    """One line per arm's promotion verdict, its gap when it has one."""
+    lines = []
+    for arm, verdict in arms.items():
+        if verdict["verdict"] == promotion.NO_VERDICT:
+            lines.append(f"{indent}{arm}: {promotion.NO_VERDICT}: {verdict['reason']}")
+            continue
+        gap = "" if verdict["gap"] is None else f", gap {verdict['gap']:+.5f}"
+        lines.append(f"{indent}{arm}: {verdict['verdict']} ({verdict['reason']}{gap})")
+    return lines
+
+
 def _promotion_lines(out: dict) -> list[str]:
     found = out["promotion"]
     if found is None:
         return []
-    lines = [f"Promotion against {found['baseline']} ({out['settings']['family']}):"]
-    for arm, verdict in found["arms"].items():
-        if verdict["verdict"] == promotion.NO_VERDICT:
-            lines.append(f"  {arm}: {promotion.NO_VERDICT}: {verdict['reason']}")
-            continue
-        gap = "" if verdict["gap"] is None else f", gap {verdict['gap']:+.5f}"
-        lines.append(f"  {arm}: {verdict['verdict']} ({verdict['reason']}{gap})")
-    return lines
+    return [f"Promotion against {found['baseline']} ({out['settings']['family']}):", *arm_lines(found["arms"], "  ")]
 
 
 def _text(out: dict) -> str:
@@ -141,7 +151,7 @@ def _text(out: dict) -> str:
         lines.append(f"{row['label']:<28}{'yes' if row['finished'] else 'no':<6}{used:<6}{_cell(row['minutes'], 7)}"
                      f"{_cell(row['peak_temperature_c'], 8)}{_cell(row['peak_vram_mib'], 10)}"
                      f"{_cell(row['peak_power_w'], 7)}{_cell(row['min_available_ram_gib'], 13)}  {stop}")
-        lines.append("    sampler: " + ", ".join(f"{k} {v}" for k, v in row["sampler"].items()))
+        lines.append("    sampler: " + sampler_line(row["sampler"]))
         if row["controller_on"]:
             lines.append(_controller_line(row["controller"]))
     lines.append("")
@@ -149,8 +159,9 @@ def _text(out: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def write_report(c: Comparison, queue_stop: str | None, prepared: runner.Prepared) -> int:
-    """Write ``report.json`` and ``report.txt``; -> 0 with a comparison, 1 without."""
+def write_report(c: Comparison, queue_stop: str | None, prepared: runner.Prepared) -> tuple[int, dict]:
+    """Write ``report.json`` and ``report.txt``; -> (0 with a comparison, 1 without; what
+    ``report.json`` holds)."""
     rows, accepted, refusals = _rows(c, prepared)
     result, compare_error = None, None
     arms = {arm for arm, _ in accepted}
@@ -181,9 +192,4 @@ def write_report(c: Comparison, queue_stop: str | None, prepared: runner.Prepare
     }
     isolation.write_json(c.work_dir / "report.json", out)
     isolation.write_bytes(c.work_dir / "report.txt", _text(out).encode("utf-8"))
-    return 0 if result else 1
-
-
-def read_report(c: Comparison) -> dict:
-    """``report.json`` as ``write_report`` wrote it."""
-    return json.loads((c.work_dir / "report.json").read_text(encoding="utf-8"))
+    return (0 if result else 1), out

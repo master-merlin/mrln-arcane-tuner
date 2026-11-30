@@ -8,14 +8,7 @@ import pytest
 from app.core.sampler_compare import launch, matrix, plan, promotion, runner
 
 from .conftest import (DEFINITION, DEFINITION_2, FAMILY, FAMILY_2, MATRIX, SEEDED_ARMS, end, hold_lock,
-                       started_pids)
-
-
-@pytest.fixture
-def two(world):
-    """A world with a second family's finished job, job-2."""
-    world.add_job("job-2", DEFINITION_2, FAMILY_2)
-    return world
+                       no_children, started_pids)
 
 
 def _families(**second):
@@ -243,10 +236,10 @@ def test_families_run_in_turn_never_two_at_once(two):
 def test_a_family_without_a_reference_job_starts_nothing_and_the_rest_runs(two):
     families = [{"family": "sdxl", "reference_job": None}, {"family": FAMILY, "reference_job": "job-1",
                                                              "dataset": "Cars"}]
-    m = matrix.load_matrix(two.matrix(families=families))
-    rows = matrix.run_matrix(m, _seams_for(two), report_only=False)
+    m = two.place_matrix(two.matrix(families=families))
+    rows = matrix.run_matrix(m, lambda c: no_children(two), report_only=False)
     assert _verdicts(rows) == ["unsupported", "default kept"]
-    assert two.trainer_starts == 6
+    assert two.trainer_starts == 0 and two.backend_starts == 0
     assert not (m.work_dir / matrix.FAMILIES_FOLDER / "sdxl").exists()
 
 
@@ -268,15 +261,8 @@ def test_a_matrix_stopped_midway_resumes_and_trains_only_what_is_left(two):
     assert _verdicts(rows) == ["default kept", "default kept"]
 
 
-def _placed(world, path):
-    m = matrix.load_matrix(path)
-    for family in m.families:
-        world.place_all(family.comparison)
-    return m
-
-
 def test_a_changed_shared_setting_refuses_the_finished_runs_by_the_comparisons_rule(two):
-    _placed(two, two.matrix())
+    two.place_matrix(two.matrix())
     m = matrix.load_matrix(two.matrix(steps=1000))
     rows = matrix.run_matrix(m, _seams_for(two), report_only=False)
     assert two.trainer_starts == 0 and two.backend_starts == 0
@@ -285,7 +271,7 @@ def test_a_changed_shared_setting_refuses_the_finished_runs_by_the_comparisons_r
 
 
 def test_dropping_or_reordering_a_family_leaves_the_others_runs_reused(two):
-    _placed(two, two.matrix())
+    two.place_matrix(two.matrix())
     second, first = _families()[1], _families()[0]
     for families in ([second], [second, first]):
         m = matrix.load_matrix(two.matrix(families=families))
@@ -295,7 +281,7 @@ def test_dropping_or_reordering_a_family_leaves_the_others_runs_reused(two):
 
 
 def test_the_matrix_is_built_from_this_passes_reports_never_an_older_file(two):
-    m = _placed(two, two.matrix())
+    m = two.place_matrix(two.matrix())
     assert _verdicts(matrix.run_matrix(m, _seams_for(two), report_only=False)) == ["default kept", "default kept"]
     two.remove_job("job-2")
     rows = matrix.run_matrix(m, _seams_for(two), report_only=False)

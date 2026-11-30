@@ -20,22 +20,8 @@ MOSS = {"family": FAMILY, "reference_job": "job-1", "dataset": "Cars"}
 FLUX = {"family": FAMILY_2, "reference_job": "job-2", "dataset": "Cars"}
 
 
-@pytest.fixture
-def two(world):
-    world.add_job("job-2", DEFINITION_2, FAMILY_2)
-    return world
-
-
 def _lines(capsys):
     return capsys.readouterr().out.splitlines()
-
-
-def _placed(world, path):
-    m = matrix.load_matrix(path)
-    for family in m.families:
-        if family.comparison is not None:
-            world.place_all(family.comparison)
-    return m
 
 
 # ── The dry run ─────────────────────────────────────────────────────────────
@@ -87,7 +73,7 @@ def test_a_dry_run_with_every_family_unsupported_is_ok(two, capsys):
 def test_the_exit_codes(two, capsys):
     families = [MOSS, FLUX, {"family": "sdxl", "reference_job": None}]
     path = two.matrix(families=families)
-    _placed(two, path)
+    two.place_matrix(path)
     assert cli.main([str(path)], seams=no_children(two)) == 0
     assert two.trainer_starts == 0
     two.card = Card(1000, 40.0, 100.0, 450.0)
@@ -106,7 +92,7 @@ def test_the_exit_codes(two, capsys):
 
 def test_report_only_trains_nothing_and_writes_the_matrix(two, capsys):
     path = two.matrix()
-    m = _placed(two, path)
+    m = two.place_matrix(path)
     assert cli.main([str(path), "--report-only"], seams=no_children(two)) == 0
     out = json.loads((m.work_dir / "family_matrix.json").read_text(encoding="utf-8"))
     assert [row["verdict"] for row in out["families"]] == ["default kept", "default kept"]
@@ -119,8 +105,7 @@ def test_a_matrix_writes_only_under_its_work_folder(world):
     m = matrix.load_matrix(path)
 
     def outside():
-        return {name: content for name, content in tree(world.root).items()
-                if not (world.root / name).resolve().is_relative_to(m.work_dir)}
+        return tree(world.root, keep=lambda p: not p.resolve().is_relative_to(m.work_dir))
 
     before = outside()
     assert cli.main([str(path)], seams=world.seams()) == 0
@@ -128,11 +113,11 @@ def test_a_matrix_writes_only_under_its_work_folder(world):
     assert outside() == before
 
 
-@pytest.mark.parametrize("flags", [["--dry-run"], ["--report-only"], []])
-def test_the_script_runs_from_any_working_directory(tmp_path, flags):
+def test_the_script_runs_from_any_working_directory(tmp_path):
+    # Every mode loads the config first (``load_matrix``): one start covers them all.
     bad = tmp_path / "bad.json"
     bad.write_text("{}", encoding="utf-8")
-    done = subprocess.run([sys.executable, str(SCRIPT), str(bad), *flags], cwd=tmp_path,
+    done = subprocess.run([sys.executable, str(SCRIPT), str(bad), "--dry-run"], cwd=tmp_path,
                           capture_output=True, text=True, timeout=120)
     assert done.returncode == 2, done.stderr
     assert "Traceback" not in done.stderr
@@ -142,7 +127,7 @@ def test_the_script_runs_from_any_working_directory(tmp_path, flags):
 @pytest.mark.parametrize("flags", [[], ["--report-only"]])
 def test_a_matrix_start_beside_a_running_one_exits_one_and_writes_nothing(two, capsys, flags):
     path = two.matrix()
-    m = _placed(two, path)
+    m = two.place_matrix(path)
     child = hold_lock(m.work_dir, two.root)
     try:
         before = tree(m.work_dir)

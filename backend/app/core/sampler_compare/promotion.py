@@ -14,6 +14,7 @@ from app.engine.core import validation_compare as vc
 CANDIDATE = "candidate"
 NOT_CANDIDATE = "not a candidate"
 NO_VERDICT = "no verdict"
+DEFAULT_KEPT = "default kept"  # ``overall``: no arm is a candidate and every arm has its verdict
 WORSE = "worse than the family default by more than the noise floor"
 
 
@@ -68,3 +69,18 @@ def promotion(baseline: str | None, arms: Sequence[str], rows: list[dict], resul
     else:
         verdicts = {arm: _arm_verdict(result, baseline, arm) for arm in others}
     return {"baseline": baseline, "floor": floor, "arms": verdicts}
+
+
+def overall(found: dict | None) -> tuple[str, str, list[str]]:
+    """(verdict, reason, candidate arms) of a whole ``promotion`` result: a candidate arm, else an
+    arm without a verdict, else the default kept. No arm's verdict is never the default kept."""
+    arms = (found or {}).get("arms") or {}
+    if not arms:
+        return NO_VERDICT, "the report holds no arm's promotion verdict", []
+    candidates = [arm for arm, verdict in arms.items() if verdict["verdict"] == CANDIDATE]
+    if candidates:
+        return CANDIDATE, f"{', '.join(candidates)} beat the family default by more than the noise floor", candidates
+    for arm, verdict in arms.items():
+        if verdict["verdict"] != NOT_CANDIDATE:
+            return NO_VERDICT, f"{arm}: {verdict['reason']}", []
+    return DEFAULT_KEPT, "no arm beats the family default by more than the noise floor", []

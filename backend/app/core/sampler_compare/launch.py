@@ -16,13 +16,18 @@ from app.core.sampler_compare.runner import Seams
 FAILURES = (plan.ConfigError, RuntimeError, OSError, sqlite3.Error, ValueError, KeyError)
 
 
-def dry_run(c: Comparison, seams: Seams, say: Callable[[str], None]) -> int:
-    """Every check a run makes before it starts, and what it would copy; starts no backend or trainer."""
+def dry_run(c: Comparison, seams: Seams, say: Callable[[str], None],
+            say_problem: Callable[[str], None] | None = None) -> int:
+    """Every check a run makes before it starts, and what it would copy; starts no backend or trainer.
+    Each problem goes to ``say_problem``, else to ``say`` as ``PROBLEM: <text>``."""
     problems: list[str] = []
 
     def problem(text: str) -> None:
         problems.append(text)
-        say(f"PROBLEM: {text}")
+        if say_problem is None:
+            say(f"PROBLEM: {text}")
+        else:
+            say_problem(text)
 
     say(f"comparison {c.name}: work folder {c.work_dir}")
     busy = runner.lock_problem(c)
@@ -40,8 +45,7 @@ def dry_run(c: Comparison, seams: Seams, say: Callable[[str], None]) -> int:
     if prepared is not None:
         say(f"reference job {c.reference_job}: {prepared.definition_id}, read from {seams.user_db} (read-only)")
         for arm in c.arms:
-            sampler = report.sampler_text(prepared.facts, arm)
-            say(f"arm {arm}: " + ", ".join(f"{key} {value}" for key, value in sampler.items()))
+            say(f"arm {arm}: " + report.sampler_line(report.sampler_text(prepared.facts, arm)))
         work = c.work_dir
         say(f"copy plan: dataset {prepared.dataset!r} from {prepared.source} ({len(prepared.manifest)} files, "
             f"without .cache and .thumbnails) -> {work / isolation.DATASET_FOLDER}; database {seams.user_db} "
@@ -83,6 +87,11 @@ class Outcome:
     report: dict | None
     code: int
 
+    @classmethod
+    def stopped(cls, why: str) -> Outcome:
+        """A launch that wrote no report: ``stopped: <why>``, exit code 1."""
+        return cls(f"stopped: {why}", why, None, 1)
+
 
 def run(c: Comparison, seams: Seams, report_only: bool) -> Outcome:
     """The queue (or, with ``report_only``, none) and the report, holding the work folder through
@@ -91,20 +100,18 @@ def run(c: Comparison, seams: Seams, report_only: bool) -> Outcome:
         with runner.work_lock(c):
             return _launch(c, seams, report_only)
     except runner.WorkFolderBusy as exc:
-        return Outcome(f"stopped: {exc}", str(exc), None, 1)
+        return Outcome.stopped(str(exc))
 
 
 def _launch(c: Comparison, seams: Seams, report_only: bool) -> Outcome:
     try:
         prepared = runner.prepare(c, seams, copy=not report_only)
     except FAILURES as exc:
-        return Outcome(f"stopped: {exc}", str(exc), None, 1)
+        return Outcome.stopped(str(exc))
     try:
         stop = None if report_only else runner.run_queue(c, seams, prepared)
-        code = report.write_report(c, stop, prepared)
-        written = report.read_report(c)
+        code, written = report.write_report(c, stop, prepared)
     except Exception as exc:  # noqa: BLE001 - the reason, never a traceback
-        why = f"{type(exc).__name__}: {exc}"
-        return Outcome(f"stopped: {why}", why, None, 1)
+        return Outcome.stopped(f"{type(exc).__name__}: {exc}")
     return Outcome(f"queue {'stopped: ' + stop if stop else 'done'}; report: {c.work_dir / 'report.txt'}",
                    stop, written, 1 if stop else code)

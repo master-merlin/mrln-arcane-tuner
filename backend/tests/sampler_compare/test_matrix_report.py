@@ -8,27 +8,15 @@ import pytest
 
 from app.core.sampler_compare import isolation, matrix, matrix_report, plan, runner
 
-from .conftest import DEFINITION, DEFINITION_2, FAMILY, FAMILY_2, end, hold_lock, tree
+from .conftest import DEFINITION, DEFINITION_2, FAMILY, FAMILY_2, tree
 
 SCRIPT = plan.BACKEND / "scripts" / "compare_sampler_families.py"
-TRY_LOCK = ("import sys; sys.path.insert(0, sys.argv[1])\n"
-            "from pathlib import Path\n"
-            "from app.core.sampler_compare import runner\n"
-            "try:\n"
-            "    with runner.folder_lock(Path(sys.argv[2]), 'busy'):\n"
-            "        print('took it')\n"
-            "except runner.WorkFolderBusy as exc:\n"
-            "    print(exc)\n")
 
 
 @pytest.fixture
-def placed(world):
+def placed(two):
     """A matrix of two families whose runs are all on disk, finished."""
-    world.add_job("job-2", DEFINITION_2, FAMILY_2)
-    m = matrix.load_matrix(world.matrix())
-    for family in m.families:
-        world.place_all(family.comparison)
-    return world, m
+    return two, two.place_matrix(two.matrix())
 
 
 def _seams_for(world):
@@ -40,10 +28,10 @@ def _read(m):
             (m.work_dir / "family_matrix.txt").read_text(encoding="utf-8"))
 
 
-def _try_lock(folder, cwd):
-    done = subprocess.run([sys.executable, "-c", TRY_LOCK, str(plan.BACKEND), str(folder)], cwd=cwd,
-                          capture_output=True, text=True, timeout=120)
-    return done.stdout.strip()
+def _lock_is_free(folder):
+    """No process holds ``folder``'s lock, this one included (its hold is released, not kept)."""
+    assert os.path.realpath(folder) not in runner._HELD
+    assert runner.folder_lock_problem(folder, "busy") is None
 
 
 # ── One owner of the matrix files ───────────────────────────────────────────
@@ -56,7 +44,6 @@ def test_a_second_matrix_started_while_the_report_is_written_is_refused(placed, 
 
     def wrapped(path, content):
         if path.name == "family_matrix.json":
-            tried.append(_try_lock(m.work_dir, world.root))
             before = tree(m.work_dir)
             done = subprocess.run([sys.executable, str(SCRIPT), str(world.root / "matrix.json"), "--report-only"],
                                   cwd=world.root, capture_output=True, text=True, timeout=120)
@@ -65,8 +52,8 @@ def test_a_second_matrix_started_while_the_report_is_written_is_refused(placed, 
         write_json(path, content)
 
     monkeypatch.setattr(isolation, "write_json", wrapped)
-    assert matrix_report.run_and_write(m, _seams_for(world), report_only=True) == 0
-    assert tried == ["busy", (1, True, True)]
+    assert matrix_report.run_and_write(m, _seams_for(world), report_only=True)[0] == 0
+    assert tried == [(1, True, True)]
     out, text = _read(m)
     assert [row["family"] for row in out["families"]] == [FAMILY, FAMILY_2]
     assert text.startswith("Family matrix cmp: 0 candidate, 2 default kept, 0 no verdict, 0 unsupported")
@@ -75,7 +62,7 @@ def test_a_second_matrix_started_while_the_report_is_written_is_refused(placed, 
 def test_the_lock_is_free_once_both_files_are_written(placed, monkeypatch):
     world, m = placed
     matrix_report.run_and_write(m, _seams_for(world), report_only=True)
-    end(hold_lock(m.work_dir, world.root))
+    _lock_is_free(m.work_dir)
 
     def fail(path, data):
         raise OSError("disk full")
@@ -84,7 +71,7 @@ def test_the_lock_is_free_once_both_files_are_written(placed, monkeypatch):
     with pytest.raises(OSError, match="disk full"):
         matrix_report.run_and_write(m, _seams_for(world), report_only=True)
     monkeypatch.undo()
-    end(hold_lock(m.work_dir, world.root))
+    _lock_is_free(m.work_dir)
 
 
 # ── The text ────────────────────────────────────────────────────────────────
@@ -114,8 +101,10 @@ def test_the_matrix_report_lists_candidates_negative_results_and_unsupported(tmp
         _row("sdxl", "unsupported", "no reference job", job=None),
     ]
     m = _matrix(tmp_path)
-    assert matrix_report.write_matrix(m, rows) == 1
+    code, headline = matrix_report.write_matrix(m, rows)
+    assert code == 1
     out, text = _read(m)
+    assert headline == text.splitlines()[0]
     assert out["counts"] == {"candidate": 1, "default kept": 1, "no verdict": 1, "unsupported": 1}
     lines = text.splitlines()
     assert lines[0] == "Family matrix cmp: 1 candidate, 1 default kept, 1 no verdict, 1 unsupported"
@@ -134,7 +123,7 @@ def test_an_empty_section_says_none(tmp_path):
     rows = [_row("moss_image", "default kept", "no arm beats the family default",
                  {"seeded": {"verdict": "not a candidate", "reason": _WITHIN, "gap": 0.0001}})]
     m = _matrix(tmp_path)
-    assert matrix_report.write_matrix(m, rows) == 0
+    assert matrix_report.write_matrix(m, rows)[0] == 0
     lines = _read(m)[1].splitlines()
     assert lines[lines.index("Candidates:") + 1] == "  none"
     assert lines[lines.index("Unsupported:") + 1] == "  none"
@@ -142,7 +131,7 @@ def test_an_empty_section_says_none(tmp_path):
 
 def test_the_matrix_json_keeps_config_order_and_the_reports_verdicts(placed):
     world, m = placed
-    assert matrix_report.run_and_write(m, _seams_for(world), report_only=True) == 0
+    assert matrix_report.run_and_write(m, _seams_for(world), report_only=True)[0] == 0
     out, _ = _read(m)
     assert out["version"] == 1 and out["name"] == "cmp" and out["settings"] == m.settings
     rows = out["families"]

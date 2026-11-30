@@ -55,12 +55,11 @@ def _say(text: str) -> None:
 
 def _seams_for(seams: runner.Seams | None):
     """Each family's seams: the given ones, else the real ones, made once, when a family first asks."""
-    made: list[runner.Seams] = [seams] if seams is not None else []
-
     def seams_for(c: plan.Comparison) -> runner.Seams:
-        if not made:
-            made.append(runner.Seams.real(c))
-        return made[0]
+        nonlocal seams
+        if seams is None:
+            seams = runner.Seams.real(c)
+        return seams
 
     return seams_for
 
@@ -79,12 +78,11 @@ def main(argv: list[str] | None = None, seams: runner.Seams | None = None) -> in
     if args.dry_run:
         return matrix.dry_run(m, seams_for, _say)
     try:
-        code = matrix_report.run_and_write(m, seams_for, args.report_only)
+        code, headline = matrix_report.run_and_write(m, seams_for, args.report_only)
     except runner.WorkFolderBusy as exc:
         _say(f"stopped: {exc}")
         return 1
-    text = (m.work_dir / matrix_report.TEXT_FILE).read_text(encoding="utf-8")
-    _say(text.splitlines()[0])
+    _say(headline)
     _say(f"report: {m.work_dir / matrix_report.TEXT_FILE}")
     return code
 

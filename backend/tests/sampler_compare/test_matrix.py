@@ -286,8 +286,82 @@ def test_a_child_that_outlives_its_kill_ends_the_walk(two, monkeypatch):
     assert two.backend_starts == 1 and two.trainer_starts == 1
     assert _verdicts(rows) == ["no verdict", "no verdict"]
     assert "survived a kill" in rows[0]["reason"]
-    assert rows[1]["reason"].startswith("not started: process ") and "survived a kill" in rows[1]["reason"]
+    # The backend and the trainer both outlive their waits here: both are named.
+    assert rows[1]["reason"].startswith("not started: processes ") and "survived a kill" in rows[1]["reason"]
     assert not (m.work_dir / matrix.FAMILIES_FOLDER / FAMILY_2).exists()
+
+
+class _SurvivingDescendant:
+    """A process under a backend or trainer, still running after its kill; its parent ended."""
+
+    pid = 4343
+
+    def is_running(self):
+        return True
+
+    def status(self):
+        return "running"
+
+
+def test_a_descendant_that_outlives_its_kill_ends_the_walk_though_its_parent_ended(two, monkeypatch):
+    real_kill_all = facts_module.kill_all
+    kills = []
+
+    def kill_all(processes, wait_s):
+        alive = real_kill_all(processes, wait_s)  # the backend and trainer really end
+        kills.append(processes)
+        return alive + [_SurvivingDescendant()] if len(kills) == 1 else alive
+
+    monkeypatch.setattr(facts_module, "kill_all", kill_all)
+    m = matrix.load_matrix(two.matrix())
+    rows = matrix.run_matrix(m, _seams_for(two), report_only=False)
+    assert two.backend_starts == 1 and two.trainer_starts == 1  # no later arm, no later family
+    assert _verdicts(rows) == ["no verdict", "no verdict"]
+    assert "process 4343 survived a kill" in rows[0]["reason"]
+    assert rows[1]["reason"].startswith("not started: process 4343 survived a kill")
+    assert not (m.work_dir / matrix.FAMILIES_FOLDER / FAMILY_2).exists()
+
+
+def _dry_run_facts(world, survives):
+    """The first family's facts child passes its time and (with ``survives``) outlives its kill;
+    -> the families whose facts were asked."""
+    asked = []
+
+    def seams_for(c):
+        def facts(definition_id, arms, env, context):
+            asked.append(c.family)
+            if c.family != FAMILY:
+                return world.world_facts(definition_id, arms, env, context)
+            if survives:
+                raise facts_module.ChildrenSurvived("the product facts child passed its 600 s and process 7 "
+                                                    "survived a kill for 30 s")
+            raise RuntimeError("the product facts child did not answer within 600 s")
+
+        seams = no_children(world)
+        seams.facts = facts
+        return seams
+
+    return seams_for, asked
+
+
+def test_a_dry_run_whose_facts_child_survives_checks_no_later_family(two):
+    seams_for, asked = _dry_run_facts(two, survives=True)
+    said = []
+    assert matrix.dry_run(matrix.load_matrix(two.matrix()), seams_for, said.append) == 1
+    assert asked == [FAMILY]
+    assert f"PROBLEM: family {FAMILY}: the product facts child passed its 600 s and process 7 survived a kill " \
+           "for 30 s" in said
+    assert (f"PROBLEM: family {FAMILY_2}: not checked: the product facts child passed its 600 s and process 7 "
+            "survived a kill for 30 s in an earlier family") in said
+    assert said[-1] == "matrix dry run: PROBLEMS above"
+
+
+def test_a_dry_run_whose_facts_child_is_killed_still_checks_the_next_family(two):
+    seams_for, asked = _dry_run_facts(two, survives=False)
+    said = []
+    assert matrix.dry_run(matrix.load_matrix(two.matrix()), seams_for, said.append) == 1
+    assert asked == [FAMILY, FAMILY_2]
+    assert not any("not checked" in line for line in said)
 
 
 def _locked_status_write(real):

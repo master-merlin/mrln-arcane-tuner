@@ -204,6 +204,15 @@ def test_a_survivor_exits_one_naming_it(world, capsys, monkeypatch, where):
         assert "runs.jsonl is locked" in out
 
 
+def test_a_dry_run_whose_facts_child_survives_exits_one_naming_it(world, capsys):
+    seams = no_children(world)
+    seams.facts = _raises(runner.ChildrenSurvived(SURVIVOR))
+    assert cli.main([_config(world), "--dry-run"], seams=seams) == 1
+    out = capsys.readouterr().out
+    assert f"PROBLEM: {SURVIVOR}" in out
+    assert out.splitlines()[-1] == f"dry run: stopped: {SURVIVOR}"
+
+
 def test_a_bad_config_exits_two_with_the_reason(world, capsys):
     bad = world.root / "bad.json"
     bad.write_text(json.dumps({"version": 1}), encoding="utf-8")

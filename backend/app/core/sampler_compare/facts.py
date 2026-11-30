@@ -321,6 +321,24 @@ def kill_all(processes: list[psutil.Process], wait_s: float) -> list[psutil.Proc
     return psutil.wait_procs(processes, timeout=wait_s)[1]
 
 
+def still_running(processes: list[psutil.Process]) -> list[psutil.Process]:
+    """Those of ``processes`` that still run now (an ended or zombie process does not)."""
+    out = []
+    for p in processes:
+        try:
+            if p.is_running() and p.status() != psutil.STATUS_ZOMBIE:
+                out.append(p)
+        except psutil.Error:
+            pass  # ended
+    return out
+
+
+def survived_kill(processes: list, wait_s: float) -> str:
+    """The reason ``ChildrenSurvived`` gives for ``processes`` outliving a kill."""
+    pids = ", ".join(str(p.pid) for p in processes)
+    return f"process{'es' if len(processes) > 1 else ''} {pids} survived a kill for {wait_s:g} s"
+
+
 def tree(pid: int) -> list[psutil.Process]:
     """The process ``pid`` and everything under it, as far as it still runs."""
     try:
@@ -341,14 +359,15 @@ def run_child(argv: list[str], env: dict[str, str], timeout_s: float,
         out, err = proc.communicate(timeout=timeout_s)
     except subprocess.TimeoutExpired as expired:
         alive = kill_all(tree(proc.pid), KILL_WAIT_S)
+        held = False
         try:
             proc.communicate(timeout=KILL_WAIT_S)
         except subprocess.TimeoutExpired:
-            alive = alive or [proc]  # something under it still holds the pipes
+            held = True  # something under it still holds the pipes
+        alive = still_running(alive) or ([proc] if held else [])
         if alive:
-            pids = ("process " if len(alive) == 1 else "processes ") + ", ".join(str(p.pid) for p in alive)
-            raise ChildrenSurvived(f"{what} passed its {timeout_s:g} s and {pids} survived a kill "
-                                   f"for {KILL_WAIT_S:g} s") from None
+            raise ChildrenSurvived(f"{what} passed its {timeout_s:g} s and "
+                                   f"{survived_kill(alive, KILL_WAIT_S)}") from None
         raise expired from None
     return proc.returncode, out, err
 

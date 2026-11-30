@@ -732,14 +732,21 @@ class _Children:
         return total
 
     def stop(self) -> None:
+        """Kill every process seen; raise ``ChildrenSurvived`` when any of them, the backend and
+        trainer or a process under them, still runs after the kill."""
         for proc in self.procs:
             self.note(proc)
-        facts_module.kill_all(list(self.seen.values()), KILL_WAIT_S)
+        alive = facts_module.kill_all(list(self.seen.values()), KILL_WAIT_S) or []
+        unended = []
         for proc in self.procs:
             try:
                 proc.wait(timeout=KILL_WAIT_S)
             except subprocess.TimeoutExpired:
-                raise ChildrenSurvived(f"process {proc.pid} survived a kill for {KILL_WAIT_S} s") from None
+                unended.append(proc)
+        alive = facts_module.still_running(alive)  # those that ended while the backend and trainer were waited for
+        survivors = unended + [p for p in alive if p.pid not in {proc.pid for proc in unended}]
+        if survivors:
+            raise ChildrenSurvived(facts_module.survived_kill(survivors, KILL_WAIT_S))
 
 
 def _token_headers() -> dict[str, str]:

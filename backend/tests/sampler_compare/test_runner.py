@@ -468,6 +468,34 @@ def test_a_child_that_outlives_its_kill_raises_children_survived(monkeypatch):
         children.stop()
 
 
+class _Exited:
+    pid = 4241
+
+    def wait(self, timeout=None):
+        return 0
+
+
+class _Surviving:
+    """A process under a backend or trainer, still running after its kill."""
+
+    pid = 4343
+
+    def is_running(self):
+        return True
+
+    def status(self):
+        return "running"
+
+
+def test_a_descendant_that_outlives_its_kill_raises_children_survived_though_its_parent_ended(monkeypatch):
+    monkeypatch.setattr(runner.facts_module, "tree", lambda pid: [])
+    monkeypatch.setattr(runner.facts_module, "kill_all", lambda processes, wait_s: [_Surviving()])
+    children = runner._Children()
+    children.procs.append(_Exited())
+    with pytest.raises(runner.ChildrenSurvived, match=f"^process 4343 survived a kill for {runner.KILL_WAIT_S} s$"):
+        children.stop()
+
+
 def test_a_queue_whose_child_outlives_its_kill_records_the_run_and_raises(world, monkeypatch):
     real_stop = runner._Children.stop
 

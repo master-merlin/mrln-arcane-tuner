@@ -19,7 +19,8 @@ FAILURES = (plan.ConfigError, RuntimeError, OSError, sqlite3.Error, ValueError, 
 def dry_run(c: Comparison, seams: Seams, say: Callable[[str], None],
             say_problem: Callable[[str], None] | None = None) -> int:
     """Every check a run makes before it starts, and what it would copy; starts no backend or trainer.
-    Each problem goes to ``say_problem``, else to ``say`` as ``PROBLEM: <text>``."""
+    Each problem goes to ``say_problem``, else to ``say`` as ``PROBLEM: <text>``. A preparation
+    child that outlives its kill is said as a problem and then raised (``runner.ChildrenSurvived``)."""
     problems: list[str] = []
 
     def problem(text: str) -> None:
@@ -39,6 +40,10 @@ def dry_run(c: Comparison, seams: Seams, say: Callable[[str], None],
         say(f"baseline: {c.baseline}")
     try:
         prepared = runner.prepare(c, seams, copy=False)
+    except runner.ChildrenSurvived as exc:  # nothing more may start beside it: no later check runs
+        problem(str(exc))
+        say(f"dry run: stopped: {exc}")
+        raise
     except FAILURES as exc:
         problem(str(exc))
         prepared = None

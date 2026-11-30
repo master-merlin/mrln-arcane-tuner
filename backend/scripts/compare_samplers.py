@@ -69,7 +69,10 @@ def main(argv: list[str] | None = None, seams: runner.Seams | None = None) -> in
         return 2
     seams = seams or runner.Seams.real(c)
     if args.dry_run:
-        return launch.dry_run(c, seams, _say)
+        try:
+            return launch.dry_run(c, seams, _say)
+        except runner.ChildrenSurvived:  # said already, with the reason
+            return 1
     outcome = launch.run(c, seams, args.report_only)  # the work folder held through the report
     _say(outcome.line)
     return outcome.code

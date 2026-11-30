@@ -177,7 +177,8 @@ def lock_problem(m: Matrix) -> str | None:
 
 def dry_run(m: Matrix, seams_for: Callable[[Comparison], Seams], say: Callable[[str], None]) -> int:
     """Every family's own dry run (``launch.dry_run``), each problem named with its family; starts
-    no backend or trainer and creates nothing."""
+    no backend or trainer and creates nothing. After a preparation child that outlived its kill,
+    every later family is a problem, not checked, and starts nothing."""
     problems = 0
 
     def problem(text: str) -> None:
@@ -189,7 +190,7 @@ def dry_run(m: Matrix, seams_for: Callable[[Comparison], Seams], say: Callable[[
     busy = lock_problem(m)
     if busy:
         problem(busy)
-    runs, minutes = 0, 0.0
+    runs, minutes, survived = 0, 0.0, None
     for family in m.families:
         c = family.comparison
         if c is None:
@@ -199,8 +200,13 @@ def dry_run(m: Matrix, seams_for: Callable[[Comparison], Seams], say: Callable[[
         queued = len(plan.queue(c))
         runs += queued
         minutes += queued * c.limits.run_minutes
+        if survived is not None:
+            problem(f"family {family.name}: not checked: {survived} in an earlier family")
+            continue
         try:
             launch.dry_run(c, seams_for(c), say, lambda text, name=family.name: problem(f"family {name}: {text}"))
+        except runner.ChildrenSurvived as exc:  # said by its dry run; nothing more may start beside it
+            survived = str(exc)
         except Exception as exc:  # noqa: BLE001 - this family's reason; the next family is still checked
             problem(f"family {family.name}: {type(exc).__name__}: {exc}")
     say(f"matrix: {runs} runs, up to {minutes:g} minutes by limits.run_minutes")

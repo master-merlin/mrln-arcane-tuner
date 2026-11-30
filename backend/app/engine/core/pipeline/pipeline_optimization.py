@@ -635,7 +635,6 @@ class PipelineOptimizationMixin:
         if not resume_dir:
             return
         from app.engine.components.radc_controller.controller import RadcController
-        from app.engine.components.radc_controller.log import append_event
         from app.engine.components.radc_controller.observer import BandObserver
 
         sampler = self.noise_sampler
@@ -690,9 +689,9 @@ class PipelineOptimizationMixin:
         if observer is not None:
             self.radc_observer = observer
         step = int(getattr(self, "global_step", 0))
-        reason = append_event(self.checkpoint_manager.output_dir, {"event": "resume", "step": step})
-        if reason:
-            self._radc_job_log(f"RADC controller: the resume at step {step} was not stored: {reason}", warning=True)
+        # Written by the start, after it trims the log to this branch: written now, the trim
+        # would judge it, and a start refused before training would leave it behind.
+        self._radc_resume_event = step
         self.logger.info("radc_controller_restored", step=step, version=controller.policy.version)
 
     def _adaptive_step_extras(self) -> dict[str, int]:

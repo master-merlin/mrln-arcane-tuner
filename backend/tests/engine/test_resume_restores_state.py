@@ -289,13 +289,16 @@ def test_a_resumed_controller_decides_as_the_run_that_never_stopped(tmp_path):
     assert resumed.radc_controller.get_state() == first.radc_controller.get_state()
     _run_with_stop(resumed, None)
 
-    after = [d for d in _decision_lines(tmp_path / "unbroken") if d["step"] > 7]
-    tail = _decision_lines(tmp_path / "resumed")
+    def without_segment(lines):
+        return [{k: v for k, v in line.items() if k != "segment"} for line in lines]
+
+    after = without_segment([d for d in _decision_lines(tmp_path / "unbroken") if d["step"] > 7])
+    tail = without_segment(_decision_lines(tmp_path / "resumed"))
     assert len(tail) == len(after) == 5
     assert tail == after
     assert resumed.radc_controller.get_state() == unbroken.radc_controller.get_state()
     events = [line for line in read_decisions(str(tmp_path / "resumed"))[0] if "event" in line]
-    assert events == [{"schema": 1, "event": "resume", "step": 7}]
+    assert events == [{"schema": 1, "event": "resume", "step": 7, "segment": resumed._segment}]
 
 
 @pytest.mark.parametrize("stop_at, action", [(3, "apply"), (4, "revert")])

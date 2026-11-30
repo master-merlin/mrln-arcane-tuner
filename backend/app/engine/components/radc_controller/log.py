@@ -29,19 +29,25 @@ def _finite_or_null(value: Any) -> Any:
     return value
 
 
-def append_decision(output_dir: str, decision: Decision, policy: BandPolicy) -> str | None:
-    """Appends one line; ``None`` when it is stored, else ``"<path>: <ErrorName>: <text>"``."""
-    return _append(output_dir, {**decision.to_dict(), "probabilities": list(policy.probabilities)})
+def append_decision(
+    output_dir: str, decision: Decision, policy: BandPolicy, segment: str | None = None
+) -> str | None:
+    """Appends one line; ``None`` when it is stored, else ``"<path>: <ErrorName>: <text>"``.
+
+    ``segment`` names the start of the training that wrote it, when given."""
+    return _append(output_dir, {**decision.to_dict(), "probabilities": list(policy.probabilities)}, segment)
 
 
-def append_event(output_dir: str, event: dict[str, Any]) -> str | None:
+def append_event(output_dir: str, event: dict[str, Any], segment: str | None = None) -> str | None:
     """Appends one event line (``{"event": "resume", "step": n}``), as :func:`append_decision` does."""
-    return _append(output_dir, dict(event))
+    return _append(output_dir, dict(event), segment)
 
 
-def _append(output_dir: str, fields: dict[str, Any]) -> str | None:
+def _append(output_dir: str, fields: dict[str, Any], segment: str | None) -> str | None:
     path = os.path.join(output_dir, LOG_NAME)
     line = {"schema": LOG_SCHEMA, **fields}
+    if segment is not None:
+        line["segment"] = segment
     try:
         text = json.dumps(_finite_or_null(line), allow_nan=False)
         with open(path, "a", encoding="utf-8") as handle:

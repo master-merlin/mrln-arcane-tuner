@@ -658,6 +658,60 @@ class PipelineTrainMixin:
         self.checkpoint_manager.validation_split_content = content
         self.inventory = list(split.training_items)
 
+    def _begin_run_history(self) -> None:
+        """Name this start, and keep in the run's histories only the branch it continues.
+
+        Every start passes here once, after every designed refusal, so a refused start
+        trims nothing. The lineage inherited from the resumed checkpoint (none on a
+        start without one) decides which lines stay; the rest are set aside beside each
+        file. The controller's pending resume event is written after the trim."""
+        from app.engine.components import run_history
+
+        inherited: run_history.Lineage = []
+        resume_dir = self.config.get("resume_from_checkpoint")
+        if resume_dir:
+            inherited, problem = run_history.read_lineage(resume_dir)
+            if problem:
+                self._emit_warning(
+                    f"Run history: the checkpoint's lineage can't be read ({problem}); lines this "
+                    "training's starts wrote before it are set aside"
+                )
+        first = self.global_step + 1 if self.global_step > 0 else 0
+        self._segment = run_history.new_segment()
+        self._lineage = [*inherited, (self._segment, first)]
+        self.checkpoint_manager.lineage = self._lineage
+
+        output_dir = self.checkpoint_manager.output_dir
+        for name in run_history.HISTORY_FILES:
+            trim = run_history.trim_history(os.path.join(output_dir, name), first, inherited)
+            if trim.error:
+                self._emit_warning(f"Run history: not trimmed, kept as it was: {trim.error}")
+                continue
+            if trim.unchecked:
+                self._emit_warning(
+                    f"Run history: {trim.unchecked} lines of {trim.path} were written before histories "
+                    "named their start: their ancestry can't be checked"
+                )
+            if trim.dropped:
+                self.logger.info("run_history_trimmed", path=trim.path, kept=trim.kept,
+                                 dropped=trim.dropped, set_aside=trim.set_aside)
+                log_writer = getattr(self, "_log_writer", None)
+                if log_writer is not None:
+                    log_writer.log(
+                        f"Run history: kept {trim.kept} lines of {trim.path}; {trim.dropped} lines of "
+                        f"another branch or a later step set aside in {trim.set_aside}"
+                    )
+
+        step = getattr(self, "_radc_resume_event", None)
+        if step is not None:
+            from app.engine.components.radc_controller.log import append_event
+
+            self._radc_resume_event = None
+            reason = append_event(output_dir, {"event": "resume", "step": step}, segment=self._segment)
+            if reason:
+                self._radc_job_log(f"RADC controller: the resume at step {step} was not stored: {reason}",
+                                   warning=True)
+
     def _maybe_validate(self, step: int, max_steps: int) -> None:
         """Run the held-out pass when one is due; its time isn't step time."""
         split = getattr(self, "_validation_split", None)
@@ -696,7 +750,8 @@ class PipelineTrainMixin:
         policy = controller.policy
         if sampler.latest_policy != policy:
             sampler.set_policy(policy)
-        reason = append_decision(self.checkpoint_manager.output_dir, decision, policy)
+        reason = append_decision(self.checkpoint_manager.output_dir, decision, policy,
+                                 segment=getattr(self, "_segment", None))
         self._radc_job_log(line_for_job_log(decision))
         self.logger.info("radc_controller_decision", step=decision.step, action=decision.action,
                          version=decision.version, reasons=list(decision.reasons))
@@ -816,6 +871,7 @@ class PipelineTrainMixin:
         self.max_train_steps = max_steps
         batch_size = int(self.config.get("train_batch_size", 1))
         self._enter_validation_split()
+        self._begin_run_history()
 
         # Sigma distribution tracker — accumulates timestep histogram for diagnostics.
         try:

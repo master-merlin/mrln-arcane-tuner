@@ -128,11 +128,19 @@ def _finite_or_none(loss: float) -> float | None:
 
 
 def _record(
-    step: int, per_image: dict[str, list[list[float]]], bands: int, seconds: float, train_seed: int | None
+    step: int,
+    per_image: dict[str, list[list[float]]],
+    bands: int,
+    seconds: float,
+    train_seed: int | None,
+    segment: str | None = None,
+    lineage: list | None = None,
 ) -> dict[str, Any]:
     """The pass's record. ``per_image`` maps each image key to its ``[draw][band]`` losses.
 
     ``band_loss`` is the mean over images and draws, so with one draw it is today's number.
+    ``segment`` and ``lineage``, when set, name the start that measured it and the starts that
+    led to its weights, so a reader can tell the branch each record was written on.
     """
     keys = sorted(per_image)
     draws = len(per_image[keys[0]])
@@ -141,7 +149,7 @@ def _record(
         for b in range(bands)
     ]
     finite = all(math.isfinite(loss) for loss in band_loss)
-    return {
+    record = {
         "step": step,
         "images": len(keys),
         "band_centres": band_centres(bands).tolist(),
@@ -157,6 +165,11 @@ def _record(
             [[_finite_or_none(loss) for loss in draw] for draw in per_image[key]] for key in keys
         ],
     }
+    if segment is not None:
+        record["segment"] = segment
+    if lineage is not None:
+        record["lineage"] = [[name, first] for name, first in lineage]
+    return record
 
 
 def run_validation_pass(trainer, split, step: int) -> dict[str, Any]:
@@ -197,7 +210,10 @@ def run_validation_pass(trainer, split, step: int) -> dict[str, Any]:
             module.training = training
         _restore_random_state(random_state)
 
-    record = _record(step, per_image, bands, time.perf_counter() - started, _run_seed(trainer.config))
+    record = _record(
+        step, per_image, bands, time.perf_counter() - started, _run_seed(trainer.config),
+        getattr(trainer, "_segment", None), getattr(trainer, "_lineage", None),
+    )
     path = os.path.join(trainer.checkpoint_manager.output_dir, "validation_metrics.jsonl")
     with open(path, "a", encoding="utf-8") as metrics:
         metrics.write(json.dumps(record) + "\n")

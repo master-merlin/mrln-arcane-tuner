@@ -24,6 +24,7 @@ import sys
 import time
 from pathlib import Path
 
+import psutil
 import pytest
 
 BACKEND = Path(__file__).resolve().parents[1]
@@ -31,7 +32,7 @@ LAUNCHER = BACKEND / "restart_launcher.py"
 
 sys.path.insert(0, str(BACKEND))
 import restart_launcher  # noqa: E402
-from tests.test_restart_launcher_heartbeat import STILL_STARTING, _beats  # noqa: E402
+from tests.support.launcher_console import STILL_STARTING, beats  # noqa: E402
 
 # LANE-63: every test here hands the launcher a port it probed as free BEFORE
 # the child exists (the launcher polls for "free", then spawns), so the child
@@ -85,9 +86,43 @@ def _run_launcher(tmp_path: Path, child: list[str], *, env_extra: dict | None = 
         "--port-free-timeout", port_free_timeout,
         "--", *child,
     ]
-    proc = subprocess.run(cmd, cwd=str(BACKEND), env=env, capture_output=True,
-                          text=True, timeout=timeout)
+    since = time.time()
+    try:
+        proc = subprocess.run(cmd, cwd=str(BACKEND), env=env, capture_output=True,
+                              text=True, timeout=timeout)
+    finally:
+        _end_replacements(log, since)
     return proc, log
+
+
+def _end_replacements(log: Path, since: float) -> None:
+    """End every replacement this launcher run spawned, with its descendants.
+
+    The launcher leaves a served replacement running by design; in a test it
+    would keep its port bound into the next ``ports`` test. Its pid is in the
+    ``restart_child_spawned`` record. A pid is only ended when the process
+    holding it was created after the run began and carries the ``--port`` the
+    launcher hands every replacement, so a reused pid is never touched.
+    """
+    if not log.exists():
+        return
+    for entry in _records(log):
+        if entry.get("event") != "restart_child_spawned":
+            continue
+        try:
+            child = psutil.Process(entry["pid"])
+            if child.create_time() < since - 1.0 or "--port" not in child.cmdline():
+                continue
+            family = [*child.children(recursive=True), child]
+        except psutil.Error:
+            continue  # already gone
+        for member in family:
+            try:
+                member.kill()
+            except psutil.Error:
+                pass
+        _, alive = psutil.wait_procs(family, timeout=10)
+        assert alive == [], f"replacements still running after the kill: {alive}"
 
 
 def _base_env() -> dict:
@@ -148,15 +183,16 @@ def _child_that_serves(port: int, argv_dump: Path | None = None) -> list[str]:
             "--host", "127.0.0.1", "--port", str(port)]
 
 
-def _child_that_serves_after_beats(port: int, console: Path, *, beats: int = 2,
-                                   give_up_s: float = 20.0) -> list[str]:
-    """A replacement that binds only once the console holds *beats* heartbeats.
+def _child_that_serves_after_beats(port: int, console: Path, *, give_up_s: float,
+                                   told: int = 2) -> list[str]:
+    """A replacement that binds only once the console holds *told* heartbeats.
 
     The start is slow by construction rather than by a sleep: however long one
     pass of the launcher's watch loop takes on a loaded machine, the child is
     still not listening until the terminal has been told twice. A launcher
-    that stops beating never gets served; past *give_up_s* the child says so on
-    stderr (which lands in the restart log) and exits 7.
+    that stops beating never gets served; past *give_up_s* (the caller passes
+    the launcher's own ready timeout, so that is the only bound) the child says
+    so on stderr (which lands in the restart log) and exits 7.
     """
     code = (
         "import sys, socket, time\n"
@@ -170,7 +206,7 @@ def _child_that_serves_after_beats(port: int, console: Path, *, beats: int = 2,
         "    except OSError:\n"
         "        text = ''\n"
         f"    if sum({STILL_STARTING!r} in ln for ln in text.splitlines())"
-        f" >= {beats!r}:\n"
+        f" >= {told!r}:\n"
         "        break\n"
         "    if time.monotonic() > deadline:\n"
         "        sys.stderr.write('NEVER-TOLD-TWICE')\n"
@@ -505,9 +541,10 @@ class TestTheTerminalIsToldWhatIsHappening:
         one and the interval is the only knob."""
         port = _free_port()
         console = tmp_path / "console.txt"
+        ready_timeout = 60.0
         proc, log = _run_launcher(
-            tmp_path, _child_that_serves_after_beats(port, console),
-            console=console, heartbeat=0.2, ready_timeout="60", timeout=120.0,
+            tmp_path, _child_that_serves_after_beats(port, console, give_up_s=ready_timeout),
+            console=console, heartbeat=0.2, ready_timeout=str(ready_timeout), timeout=120.0,
             env_extra=_settings(tmp_path, '{"application": {"backend_port": %d}}' % port))
 
         assert proc.returncode == 0, log.read_text(encoding="utf-8", errors="replace")
@@ -516,8 +553,9 @@ class TestTheTerminalIsToldWhatIsHappening:
         beat_at = [i for i, ln in enumerate(lines) if STILL_STARTING in ln]
         assert len(beat_at) >= 2, text
         assert all("Do NOT end this task" in lines[i] for i in beat_at), text
-        serving = next(i for i, ln in enumerate(lines)
-                       if f"serving http://127.0.0.1:{port}" in ln)
+        serving = next((i for i, ln in enumerate(lines)
+                        if f"serving http://127.0.0.1:{port}" in ln), None)
+        assert serving is not None, text
         assert beat_at[1] < serving, text
 
     def test_a_start_that_serves_at_once_never_says_still_starting(self, tmp_path):
@@ -532,7 +570,7 @@ class TestTheTerminalIsToldWhatIsHappening:
 
         assert proc.returncode == 0, log.read_text(encoding="utf-8", errors="replace")
         text = console.read_text(encoding="utf-8")
-        assert _beats(text) == [], text
+        assert beats(text) == [], text
         assert "replacement started" in text, text
 
     def test_narration_never_travels_through_the_launchers_own_stdio(self, tmp_path):
@@ -737,6 +775,22 @@ def test_schedule_exit_leaves_with_the_code_it_was_given():
                           env=_base_env(), capture_output=True, text=True,
                           timeout=45)
     assert proc.returncode == RESTART_EXIT_CODE, (proc.returncode, proc.stderr)
+
+
+def test_no_replacement_outlives_its_launcher_run(tmp_path):
+    """A served replacement holds its port until it is ended. Left running, it
+    would still hold it while the next test in the ``ports`` group probes for a
+    free one, so every run of the launcher ends the replacement it spawned."""
+    port = _free_port()
+    proc, log = _run_launcher(
+        tmp_path, _child_that_serves(port),
+        env_extra=_settings(tmp_path, '{"application": {"backend_port": %d}}' % port))
+
+    assert proc.returncode == 0, log.read_text(encoding="utf-8")
+    spawned = [r["pid"] for r in _records(log) if r["event"] == "restart_child_spawned"]
+    assert spawned, _events(log)
+    assert [pid for pid in spawned if psutil.pid_exists(pid)] == []
+    assert restart_launcher.port_is_free("127.0.0.1", port)
 
 
 def test_last_child_output_never_returns_our_own_records(tmp_path):

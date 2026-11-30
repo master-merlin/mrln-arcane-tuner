@@ -19,13 +19,12 @@ import pytest
 BACKEND = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND))
 import restart_launcher  # noqa: E402
+from tests.support.launcher_console import STILL_STARTING, beats  # noqa: E402
 
-# The text every heartbeat line carries.
-STILL_STARTING = "still starting"
-
-
-def _beats(text: str) -> list[str]:
-    return [ln for ln in text.splitlines() if STILL_STARTING in ln]
+#: Where the virtual clock starts. Not zero: at zero, a time measured from the
+#: start and the clock's own reading are the same number, and a launcher that
+#: confused the two would pass.
+START = 1000.0
 
 
 class _VirtualClock:
@@ -39,7 +38,7 @@ class _VirtualClock:
     gmtime = staticmethod(time.gmtime)
 
     def __init__(self) -> None:
-        self.now = 0.0
+        self.now = START
         self.sleeps: list[float] = []
 
     def monotonic(self) -> float:
@@ -79,12 +78,13 @@ class _ConsoleThatTimesBeats(io.StringIO):
 def _watch_virtually(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                      serves_at: float | None, bound: float,
                      ) -> tuple[int, _ConsoleThatTimesBeats, _VirtualClock]:
-    """Run the real ``_watch`` on a :class:`_VirtualClock`, serving once the
-    clock reads *serves_at* (``None``: never) and giving up at *bound*."""
+    """Run the real ``_watch`` on a :class:`_VirtualClock`, serving *serves_at*
+    seconds after it starts (``None``: never) and giving up at *bound*."""
     clock = _VirtualClock()
     monkeypatch.setattr(restart_launcher, "time", clock)
     monkeypatch.setattr(restart_launcher, "is_listening",
-                        lambda host, port: serves_at is not None and clock.now >= serves_at)
+                        lambda host, port: (serves_at is not None
+                                            and clock.now >= START + serves_at))
     console = _ConsoleThatTimesBeats(clock)
     log = restart_launcher.open_log(str(tmp_path / "restart.log"))
     try:
@@ -106,13 +106,13 @@ def test_watch_says_still_starting_once_per_interval_until_it_serves(
 
     assert code == 0
     text = console.getvalue()
-    beats = _beats(text)
-    assert len(beats) == len(beat_times), text
-    for beat, at in zip(beats, beat_times):
+    lines = beats(text)
+    assert len(lines) == len(beat_times), text
+    for beat, at in zip(lines, beat_times):
         assert f"still starting... {at:.0f}s elapsed (pid 4242)" in beat, text
     assert f"serving http://127.0.0.1:8137 after {serves_at:.0f}s" in text.splitlines()[-1]
     assert clock.sleeps == [0.25] * int(serves_at / 0.25)
-    assert console.beat_times == beat_times
+    assert console.beat_times == [START + at for at in beat_times]
 
 
 def test_a_start_that_never_serves_speaks_until_the_bound(tmp_path, monkeypatch):
@@ -121,11 +121,16 @@ def test_a_start_that_never_serves_speaks_until_the_bound(tmp_path, monkeypatch)
     assert code == 1
     text = console.getvalue()
     assert "still not serving 127.0.0.1:8137 after 25s" in text.splitlines()[-1], text
-    assert console.beat_times == [10.0, 20.0]
+    assert console.beat_times == [START + 10.0, START + 20.0]
 
 
 def test_the_cadence_under_test_is_the_production_interval():
     assert restart_launcher.HEARTBEAT_INTERVAL == 10.0
+
+
+def test_the_poll_under_test_is_the_production_poll():
+    """The expected sleeps above are written as 0.25 s each."""
+    assert restart_launcher._POLL_INTERVAL == 0.25
 
 
 def test_the_virtual_clock_refuses_a_name_it_does_not_know():

@@ -669,6 +669,9 @@ class CheckpointManager:
         # manager, so no save path can publish a folder without it: a checkpoint
         # moves without its run folder, and the split must move with the weights.
         self.validation_split_content: str | None = None
+        # The ordered (segment, first step) pairs of the starts that led to the
+        # weights now training, set by the trainer; None writes no key.
+        self.lineage: list[tuple[str, int]] | None = None
 
     # ── Save ─────────────────────────────────────────────────────────
 
@@ -1194,6 +1197,9 @@ class CheckpointManager:
             # The controller, its accepted tables and the observer's open sums; an off
             # controller leaves no key.
             state["radc_controller"] = radc_controller_state
+        if self.lineage is not None:
+            # A resume from this folder inherits it, so its histories keep only this branch.
+            state["lineage"] = [[segment, first] for segment, first in self.lineage]
         state_path = os.path.join(path, "training_state.json")
         try:
             _atomic_write_json(state_path, state, indent=2, default=str)

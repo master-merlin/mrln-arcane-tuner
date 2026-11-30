@@ -310,3 +310,27 @@ def test_read_lineage_tells_an_old_checkpoint_from_an_unreadable_one(tmp_path):
     missing = str(tmp_path / "checkpoint-000099")
     lineage, problem = read_lineage(missing)
     assert lineage == [] and problem.startswith(os.path.join(missing, "training_state.json"))
+
+
+def _save_checkpoint(run, lineage):
+    import torch.nn as nn
+
+    from app.engine.components.checkpoints import CheckpointManager
+
+    manager = CheckpointManager(str(run))
+    if lineage is not None:
+        manager.lineage = lineage
+    manager.save_checkpoint(8, {"model": nn.Linear(4, 4)}, config={"lora_name": "t"})
+    return str(run / "checkpoint-000008")
+
+
+def test_a_checkpoint_records_its_lineage_and_read_lineage_returns_it(tmp_path):
+    folder = _save_checkpoint(tmp_path, [("r1", 0), ("r2", 8)])
+    assert read_lineage(folder) == ([("r1", 0), ("r2", 8)], None)
+
+
+def test_a_checkpoint_without_a_lineage_writes_no_key(tmp_path):
+    folder = _save_checkpoint(tmp_path, None)
+    with open(os.path.join(folder, "training_state.json"), encoding="utf-8") as f:
+        assert "lineage" not in json.load(f)
+    assert read_lineage(folder) == ([], None)

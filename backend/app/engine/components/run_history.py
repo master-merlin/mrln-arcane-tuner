@@ -44,7 +44,8 @@ def new_segment() -> str:
     return uuid.uuid4().hex
 
 
-def _is_step(value: Any) -> bool:
+def is_step(value: Any) -> bool:
+    """A step number: an int that is not a bool."""
     return isinstance(value, int) and not isinstance(value, bool)
 
 
@@ -68,7 +69,7 @@ def checked_lineage(value: Any) -> tuple[Lineage | None, str | None]:
         segment, first = entry
         if not is_segment(segment):
             return None, f"entry {i} has no segment"
-        if not _is_step(first) or first < 0:
+        if not is_step(first) or first < 0:
             return None, f"entry {i} has no first step of 0 or more"
         if lineage and first < lineage[-1][1]:
             return None, f"entry {i} starts before the entry before it"
@@ -98,7 +99,7 @@ def read_lineage(checkpoint_dir: str) -> tuple[Lineage, str | None]:
 def admits(lineage: Lineage, end: int | None, line: dict) -> bool:
     """Step 1 of the rule for one parsed line; ``end=None`` leaves the last span open."""
     step = line.get("step")
-    if not _is_step(step):
+    if not is_step(step):
         return False
     segment = line.get("segment")
     if segment is None:
@@ -132,7 +133,7 @@ def _parse(raw: bytes) -> dict | None:
         line = json.loads(raw.decode("utf-8"))
     except ValueError:  # UnicodeDecodeError is a ValueError
         return None
-    if not isinstance(line, dict) or not _is_step(line.get("step")):
+    if not isinstance(line, dict) or not is_step(line.get("step")):
         return None
     return line
 

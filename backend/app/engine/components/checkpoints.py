@@ -29,6 +29,7 @@ from pydantic import BaseModel, Field
 from safetensors.torch import load_file as st_load
 from typing import Any
 
+from app.engine.components.run_history import is_step
 from app.engine.core import training_adapter
 from app.engine.strategies.timestep_keys import noise_sampler_labels, without_off_noise_sampler
 from app.engine.utils.safe_save import is_file_lock_error, retry_file_lock, safe_save_file
@@ -46,7 +47,7 @@ class CheckpointState(BaseModel):
 
     global_step: int = 0
     # The loop index a resume from this checkpoint trains first (``next_step_of``).
-    next_step: int | None = None
+    next_step: int = 0
     elapsed_time: float = 0.0
     config: dict[str, Any] = Field(default_factory=dict)
     timestamp: float = 0.0
@@ -61,21 +62,19 @@ def next_step_of(meta: dict[str, Any], folder_name: str) -> int:
 
     A stored ``next_step`` wins. A checkpoint saved without one gets the step a resume
     from it has always started at: the one after its ``global_step``, which a periodic
-    save writes after that index trained. Three cases name no trained index: a saved 0
+    save writes after that index trained. Two cases name no trained index: a saved 0
     (a soft stop with only step 0 done, which repeats it), and a final save, whose
     ``global_step`` is the run's step count, the index after the last one trained.
     """
     step = meta.get("global_step", 0)
     config = meta.get("config")
     max_steps = config.get("max_train_steps") if isinstance(config, dict) else None
-    finished = folder_name == "final" or (
-        isinstance(max_steps, int) and not isinstance(max_steps, bool) and step >= max_steps
-    )
+    finished = folder_name == "final" or (is_step(max_steps) and step >= max_steps)
     derived = step if step == 0 or finished else step + 1
     if "next_step" not in meta:
         return derived
     stored = meta["next_step"]
-    if isinstance(stored, int) and not isinstance(stored, bool) and stored >= 0:
+    if is_step(stored) and stored >= 0:
         return stored
     logger.warning(
         "checkpoint_next_step_unreadable",

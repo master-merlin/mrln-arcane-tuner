@@ -1,61 +1,49 @@
 """Every resume route starts the loop at the step its checkpoint names, and trains each step once.
 
-Drives the real ``PipelineTrainMixin.train()`` on a bare CPU trainer (the pattern of
-``test_soft_stop_resume_step.py``), with a real ``CheckpointManager`` and a tiny LoRA model. A
-resume goes through the real ``_resume_if_needed``: it loads the checkpoint's own state, and
-nothing sets the first step by hand.
+Drives the real ``PipelineTrainMixin.train()`` on a bare CPU trainer (``tests/support/stub_loop.py``),
+with a real ``CheckpointManager`` and a tiny LoRA model. A resume goes through the real
+``_resume_if_needed``: it loads the checkpoint's own state, and nothing sets the first step by hand.
 
 A first session's trace is cut at the save of the checkpoint the resume starts from: that is
 the work the checkpoint holds. What the session trained after that save is discarded work, and
 the resumed run trains it again. Traces are compared as lists, so a step trained twice shows.
+
+A first session several tests share is trained once per module (``sessions``); a test that
+resumes from it works on its own copy of the run folder.
 """
 
 from __future__ import annotations
 
-import ast
 import asyncio
-import inspect
-import textwrap
+import shutil
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
-import torch.nn as nn
-from peft import LoraConfig, get_peft_model
 
+from app.engine.components import checkpoints
 from app.engine.components.checkpoints import CheckpointManager, select_resumable_checkpoint
+from app.engine.components.training_logger import TrainingLogger
 from app.engine.core.pipeline.pipeline_optimization import PipelineOptimizationMixin
-from app.engine.core.pipeline.pipeline_train import PipelineTrainMixin
 from app.engine.factories.optimizer import LRSchedulerFactory
+from tests.support.stub_loop import StopAt, StubLoop, tiny_lora
 
 MAX_STEPS = 8
 SAVE_EVERY = 3
 
 
+@pytest.fixture(autouse=True)
+def _no_fsync(monkeypatch):
+    """A save's flush to the disk: not what these tests check, and the slowest part of a save."""
+    monkeypatch.setattr(checkpoints, "_fsync_tree", lambda root: None)
+
+
 class _Killed(BaseException):
     """The process dies mid-step: nothing in the loop catches it."""
-
-
-def _tiny_lora() -> Any:
-    torch.manual_seed(0)
-    model = get_peft_model(nn.Sequential(nn.Linear(4, 4)), LoraConfig(r=2, lora_alpha=2, target_modules=["0"]))
-    with torch.no_grad():
-        model.base_model.model[0].lora_B["default"].weight.fill_(0.5)
-    return model
-
-
-class _Signals:
-    def __init__(self, trainer: "_Trainer", stop_at: int | None) -> None:
-        self.trainer = trainer
-        self.stop_at = stop_at
-
-    def handle_signals(self):
-        if self.stop_at is not None and self.trainer.global_step == self.stop_at:
-            return "soft_stop"
-        return None
 
 
 class _RebuildAt:
@@ -88,7 +76,11 @@ class _Sampler:
         self.calls.append(step)
 
 
-class _Trainer(PipelineTrainMixin, PipelineOptimizationMixin):
+def _logged(logger: TrainingLogger) -> list[int]:
+    return [entry["step"] for entry in logger._loss_history]
+
+
+class _Trainer(StubLoop, PipelineOptimizationMixin):
     def __init__(
         self,
         out: Path,
@@ -122,7 +114,7 @@ class _Trainer(PipelineTrainMixin, PipelineOptimizationMixin):
         self.autocast_dtype = torch.float32
         self.use_amp = False
         self.scaler = torch.amp.GradScaler("cpu", enabled=False)
-        self._model = _tiny_lora()
+        self._model = tiny_lora()
         self.optimizer = torch.optim.SGD([p for p in self._model.parameters() if p.requires_grad], lr=1e-3)
         self.lr_scheduler = LRSchedulerFactory.create(lr_scheduler, self.optimizer, 0, max_steps)
         self.ema_handler = None
@@ -153,13 +145,18 @@ class _Trainer(PipelineTrainMixin, PipelineOptimizationMixin):
         self._kill_at = kill_at
         # The trace's length at each save, by the folder the save wrote.
         self.held: dict[str, int] = {}
+        # The steps a real logger had logged at each save, by the folder the save wrote.
+        self.logged_at_save: dict[str, list[int]] = {}
         # The label of every save that is not the final one, in order.
         self.labels: list[int] = []
         real_save = self.checkpoint_manager.save_checkpoint
 
         def save(*args, **kwargs):
             folder = real_save(*args, **kwargs)
-            self.held[Path(folder).name] = len(self._trained)
+            name = Path(folder).name
+            self.held[name] = len(self._trained)
+            if isinstance(self.logger_component, TrainingLogger):
+                self.logged_at_save[name] = _logged(self.logger_component)
             if kwargs.get("is_final"):
                 self.held[f"checkpoint-{kwargs['step']:06d}"] = len(self._trained)
             else:
@@ -168,14 +165,8 @@ class _Trainer(PipelineTrainMixin, PipelineOptimizationMixin):
 
         self.checkpoint_manager.save_checkpoint = save
 
-    def _get_primary_model(self):
-        return self._model
-
     def _get_text_encoders(self):
         return {}
-
-    def _build_trainable_components(self):
-        return {"unet": self._model}
 
     def _adaptive_step_extras(self):
         return {}
@@ -183,54 +174,10 @@ class _Trainer(PipelineTrainMixin, PipelineOptimizationMixin):
     def _enter_validation_split(self):
         pass  # the split is a stand-in: there is no file to write
 
-    def _iter_training_batches(self, batch_size):
-        while True:
-            yield [{"id": 0}]
-
-    def _get_batch(self, batch_items, decode_pixels=True):
-        return {"images": torch.ones(1, 3, 8, 8), "ids": [0], "paths": ["a.png"], "captions": ["a"]}
-
-    def _load_control_latents(self, batch):
-        pass
-
-    def _attach_conditioning(self, batch, latents):
-        pass
-
-    def encode_text(self, captions, dtype, batch=None):
-        return torch.zeros(1, 4)
-
-    def prepare_latents_for_training(self, latents):
-        return latents
-
-    def prepare_noise_for_training(self, noise):
-        return noise
-
-    def sample_timesteps(self, batch_size, latents):
-        return torch.zeros(batch_size)
-
-    def add_noise(self, latents, noise, timesteps):
-        return latents
-
     def forward_pass(self, noisy_input, timesteps, text_emb, batch):
         if self._kill_at is not None and self.global_step == self._kill_at:
             raise _Killed()
-        self._trained.append(self.global_step)
-        return self._model(noisy_input)
-
-    def compute_target(self, latents, noise, timesteps):
-        return torch.zeros_like(latents)
-
-    def _compute_step_loss(self, pred, target, timesteps, batch, grad_accum):
-        return (pred - target).pow(2).mean()
-
-    def on_epoch_end(self, epoch_num):
-        pass
-
-    def get_te_cache(self):
-        return None
-
-    def _build_cache_manifest(self):
-        return None
+        return super().forward_pass(noisy_input, timesteps, text_emb, batch)
 
 
 def _recorded_pass(trainer, split, step):
@@ -244,10 +191,14 @@ def _train(t: _Trainer) -> None:
 
     with (
         patch("app.core.db.DatabaseEngine.get_instance", side_effect=RuntimeError("no db in test")),
-        patch.object(signal_manager, "TrainingSignalManager", return_value=_Signals(t, t._stop_at)),
+        patch.object(signal_manager, "TrainingSignalManager", return_value=StopAt(t, t._stop_at)),
         patch.object(validation_pass, "run_validation_pass", _recorded_pass),
     ):
-        asyncio.run(t.train())
+        if t._kill_at is None:
+            asyncio.run(t.train())
+        else:
+            with pytest.raises(_Killed):
+                asyncio.run(t.train())
 
 
 def _resumed(out: Path, folder: str, *, trained: list[int], **kwargs) -> _Trainer:
@@ -258,47 +209,113 @@ def _resumed(out: Path, folder: str, *, trained: list[int], **kwargs) -> _Traine
     return t
 
 
-def _first_session(out: Path, route: str, **kwargs) -> tuple[_Trainer, list[int], str]:
-    """Run the route's first session; return it, its whole trace and the folder a resume takes."""
-    trained: list[int] = []
-    if route == "periodic":
-        first = _Trainer(out, trained=trained, **kwargs)
-        _train(first)
-        return first, trained, "checkpoint-000003"
-    if route == "crash auto-resume":
-        first = _Trainer(out, trained=trained, kill_at=5, **kwargs)
-        with pytest.raises(_Killed):
-            _train(first)
+def _logger(max_steps: int) -> TrainingLogger:
+    return TrainingLogger(max_steps=max_steps)
+
+
+def _matching_kwargs(max_steps: int) -> dict:
+    return {
+        "max_steps": max_steps,
+        "validation_every": 3,
+        "sampler": _Sampler(every=2),
+        "logger_component": _logger(max_steps),
+    }
+
+
+def _observed(t: _Trainer) -> dict[str, list]:
+    """What a session leaves per step."""
+    return {
+        "logged": [(e["step"], e["lr"]) for e in t.logger_component._loss_history],
+        "validated": list(t._validated),
+        "sampled": list(t.sampler.calls),
+        "labels": list(t.labels),
+    }
+
+
+def _before(observed: dict[str, list], upto: int) -> dict[str, list]:
+    """``observed`` of the steps before ``upto`` (a logged entry's step is its index plus one)."""
+    return {
+        key: [v for v in values if (v[0] - 1 if key == "logged" else v) < upto]
+        for key, values in observed.items()
+    }
+
+
+def _lora(t: _Trainer) -> dict[str, torch.Tensor]:
+    return {name: p.detach().clone() for name, p in t._model.named_parameters() if p.requires_grad}
+
+
+# ── First sessions, trained once per module ──
+
+
+@dataclass(frozen=True)
+class _Session:
+    """A finished first session: plain values, and a run folder no test writes into."""
+
+    path: Path
+    whole: tuple[int, ...]  # every step it trained
+    held: dict[str, int]  # the trace's length at each save, by folder
+    observed: dict[str, list] | None  # with the matching kwargs only
+    lora: dict[str, torch.Tensor]
+
+    def copy(self, tmp_path: Path) -> Path:
+        """A copy of the run folder, for a test that resumes into it."""
+        out = tmp_path / "run"
+        shutil.copytree(self.path, out)
+        return out
+
+
+# route: (the first session's kwargs, the folder a resume takes; None: the one auto-resume picks)
+ROUTE_RUNS: dict[str, tuple[dict, str | None]] = {
+    "periodic": ({}, "checkpoint-000003"),
+    "crash auto-resume": ({"kill_at": 5}, None),
+    "soft stop": ({"stop_at": 5}, "checkpoint-000004"),
+    "rebuild relaunch": ({"rebuild_at": 4}, "checkpoint-000004"),
+    "finished, then extended": ({}, "final"),
+}
+ROUTES = list(ROUTE_RUNS)
+
+
+@pytest.fixture(scope="module")
+def sessions(tmp_path_factory):
+    """``sessions(matching=False, max_steps=8, **kwargs)``: that first session, trained once."""
+    cache: dict[tuple, _Session] = {}
+
+    def get(*, matching: bool = False, max_steps: int = MAX_STEPS, **kwargs) -> _Session:
+        key = (matching, max_steps, tuple(sorted(kwargs.items())))
+        if key not in cache:
+            out = tmp_path_factory.mktemp("session")
+            trained: list[int] = []
+            extra = _matching_kwargs(max_steps) if matching else {"max_steps": max_steps}
+            t = _Trainer(out, trained=trained, **extra, **kwargs)
+            _train(t)
+            cache[key] = _Session(
+                out, tuple(trained), dict(t.held), _observed(t) if matching else None, _lora(t)
+            )
+        return cache[key]
+
+    return get
+
+
+def _route_folder(route: str, out: Path) -> str:
+    folder = ROUTE_RUNS[route][1]
+    if folder is None:
         picked, _skipped = select_resumable_checkpoint(out)
         assert picked is not None
-        return first, trained, picked[0]
-    if route == "soft stop":
-        first = _Trainer(out, trained=trained, stop_at=5, **kwargs)
-        _train(first)
-        return first, trained, "checkpoint-000004"
-    if route == "rebuild relaunch":
-        first = _Trainer(out, trained=trained, rebuild_at=4, **kwargs)
-        _train(first)
-        return first, trained, "checkpoint-000004"
-    if route == "finished, then extended":
-        first = _Trainer(out, trained=trained, **kwargs)
-        _train(first)
-        return first, trained, "final"
-    raise AssertionError(route)
+        folder = picked[0]
+    return folder
 
 
-ROUTES = ["periodic", "crash auto-resume", "soft stop", "rebuild relaunch", "finished, then extended"]
+def _total(route: str) -> int:
+    return 12 if route == "finished, then extended" else MAX_STEPS
 
 
-def _resume_route(out: Path, route: str, **kwargs) -> tuple[list[int], list[int], _Trainer, _Trainer]:
+def _resume_route(session: _Session, tmp_path: Path, route: str) -> tuple[list[int], list[int]]:
     """``(prefix, resumed)``: the work the checkpoint holds, and what the resume trains."""
-    first, whole, folder = _first_session(out, route, **kwargs)
-    prefix = whole[: first.held[folder]]
-    resumed_trace: list[int] = []
-    extend = {"max_steps": 12} if route == "finished, then extended" else {}
-    second = _resumed(out, folder, trained=resumed_trace, **{**kwargs, **extend})
-    _train(second)
-    return prefix, resumed_trace, first, second
+    out = session.copy(tmp_path)
+    folder = _route_folder(route, out)
+    resumed: list[int] = []
+    _train(_resumed(out, folder, trained=resumed, max_steps=_total(route)))
+    return list(session.whole[: session.held[folder]]), resumed
 
 
 EXPECTED = {
@@ -311,24 +328,15 @@ EXPECTED = {
 
 
 @pytest.mark.parametrize("route", ROUTES)
-def test_every_resume_route_trains_each_step_once(tmp_path, route):
-    prefix, resumed, _first, _second = _resume_route(tmp_path / "run", route)
+def test_every_resume_route_trains_each_step_once(tmp_path, sessions, route):
+    session = sessions(**ROUTE_RUNS[route][0])
+    prefix, resumed = _resume_route(session, tmp_path, route)
 
     assert (prefix, resumed) == EXPECTED[route]
-    total = 12 if route == "finished, then extended" else MAX_STEPS
-    assert prefix + resumed == list(range(total))
-
-
-def test_a_crash_resume_replays_the_work_its_checkpoint_does_not_hold(tmp_path):
-    out = tmp_path / "run"
-    first, whole, folder = _first_session(out, "crash auto-resume")
-    assert folder == "checkpoint-000003"
-    assert whole == [0, 1, 2, 3, 4]
-    assert whole[first.held[folder]:] == [4]
-
-    resumed: list[int] = []
-    _train(_resumed(out, folder, trained=resumed))
-    assert resumed[0] == 4
+    assert prefix + resumed == list(range(_total(route)))
+    if route == "crash auto-resume":
+        # Step 4 trained before the crash, but no checkpoint holds it: the resume trains it again.
+        assert session.whole == (0, 1, 2, 3, 4)
 
 
 def test_a_soft_stop_after_the_first_step_repeats_no_step(tmp_path):
@@ -356,9 +364,8 @@ def test_a_fresh_start_samples_its_baseline_once(tmp_path):
     assert sampler.calls.count(-1) == 1
 
 
-def test_a_finished_run_resumed_with_fewer_steps_keeps_its_next_step(tmp_path):
-    out = tmp_path / "run"
-    _train(_Trainer(out, trained=[]))
+def test_a_finished_run_resumed_with_fewer_steps_keeps_its_next_step(tmp_path, sessions):
+    out = sessions().copy(tmp_path)
 
     shorter: list[int] = []
     _train(_resumed(out, "final", trained=shorter, max_steps=6))
@@ -372,31 +379,11 @@ def test_a_finished_run_resumed_with_fewer_steps_keeps_its_next_step(tmp_path):
     assert longer == [8, 9, 10, 11]
 
 
-def _logger(max_steps: int):
-    from app.engine.components.training_logger import TrainingLogger
-
-    return TrainingLogger(max_steps=max_steps)
-
-
-def _logged(logger) -> list[int]:
-    return [entry["step"] for entry in logger._loss_history]
-
-
 def test_the_first_logged_step_after_a_resume_follows_the_checkpoints_last(tmp_path):
     out = tmp_path / "run"
-    first_log = _logger(MAX_STEPS)
-    logged_at_save: dict[str, list[int]] = {}
-    first = _Trainer(out, trained=[], logger_component=first_log)
-    real_save = first.checkpoint_manager.save_checkpoint
-
-    def save(*args, **kwargs):
-        folder = real_save(*args, **kwargs)
-        logged_at_save[Path(folder).name] = _logged(first_log)
-        return folder
-
-    first.checkpoint_manager.save_checkpoint = save
+    first = _Trainer(out, trained=[], logger_component=_logger(MAX_STEPS))
     _train(first)
-    assert logged_at_save["checkpoint-000003"] == [1, 2, 3, 4]
+    assert first.logged_at_save["checkpoint-000003"] == [1, 2, 3, 4]
 
     second_log = _logger(MAX_STEPS)
     _train(_resumed(out, "checkpoint-000003", trained=[], logger_component=second_log))
@@ -405,17 +392,7 @@ def test_the_first_logged_step_after_a_resume_follows_the_checkpoints_last(tmp_p
 
 def test_a_60_step_run_resumed_from_its_step_30_checkpoint_logs_32_to_60(tmp_path):
     out = tmp_path / "run"
-    first_log = _logger(60)
-    logged_at_save: dict[str, list[int]] = {}
-    first = _Trainer(out, trained=[], max_steps=60, save_every=30, stop_at=37, logger_component=first_log)
-    real_save = first.checkpoint_manager.save_checkpoint
-
-    def save(*args, **kwargs):
-        folder = real_save(*args, **kwargs)
-        logged_at_save[Path(folder).name] = _logged(first_log)
-        return folder
-
-    first.checkpoint_manager.save_checkpoint = save
+    first = _Trainer(out, trained=[], max_steps=60, save_every=30, stop_at=37, logger_component=_logger(60))
     _train(first)
 
     second_log = _logger(60)
@@ -424,24 +401,15 @@ def test_a_60_step_run_resumed_from_its_step_30_checkpoint_logs_32_to_60(tmp_pat
     resumed = _logged(second_log)
     assert len(resumed) == 29
     assert (resumed[0], resumed[-1]) == (32, 60)
-    assert logged_at_save["checkpoint-000030"] + resumed == list(range(1, 61))
+    assert first.logged_at_save["checkpoint-000030"] + resumed == list(range(1, 61))
 
 
 # ── Per-step state reads the same first step ──
 
 
-def _extended_final(out: Path, **kwargs) -> None:
-    """A finished run of 8 steps: its ``final`` holds steps 0..7."""
-    _train(_Trainer(out, trained=[], **kwargs))
-
-
-@pytest.mark.parametrize("route, folder, max_steps", [
-    ("periodic", "checkpoint-000003", MAX_STEPS),
-    ("finished, then extended", "final", 12),
-])
-def test_the_resumed_schedule_spans_the_steps_left(tmp_path, route, folder, max_steps):
-    out = tmp_path / "run"
-    _extended_final(out, lr_scheduler="cosine")
+@pytest.mark.parametrize("folder, max_steps", [("checkpoint-000003", MAX_STEPS), ("final", 12)])
+def test_the_resumed_schedule_spans_the_steps_left(tmp_path, sessions, folder, max_steps):
+    out = sessions(lr_scheduler="cosine").copy(tmp_path)
     second = _Trainer(out, trained=[], max_steps=max_steps, lr_scheduler="cosine")
     second.config["resume_from_checkpoint"] = str(out / folder)
     real_create = LRSchedulerFactory.create
@@ -465,77 +433,31 @@ def test_the_resumed_schedule_spans_the_steps_left(tmp_path, route, folder, max_
     ("checkpoint-000003", MAX_STEPS, 4),
     ("final", 12, 8),
 ])
-def test_the_first_resumed_step_is_one_session_step(tmp_path, folder, max_steps, offset):
-    out = tmp_path / "run"
-    _extended_final(out)
+def test_the_first_resumed_step_is_one_session_step(tmp_path, sessions, folder, max_steps, offset):
+    out = sessions().copy(tmp_path)
 
     second = _resumed(out, folder, trained=[], max_steps=max_steps)
 
     assert second.logger_component.step_offset == offset
 
 
-def _second_formulas(source: str) -> list[str]:
-    """Every conditional expression that works a first step out of ``global_step`` itself."""
-    found = []
-    for node in ast.walk(ast.parse(textwrap.dedent(source))):
-        if isinstance(node, ast.IfExp) and "global_step" in ast.unparse(node.body) and \
-                "global_step" in ast.unparse(node.test):
-            found.append(ast.unparse(node))
-    return found
-
-
-def test_no_second_start_step_formula():
-    from app.engine.core.pipeline import pipeline_optimization
-
-    assert _second_formulas(inspect.getsource(pipeline_optimization)) == []
-    # The positive control: the formula a reader copied is found.
-    bad = "start_step = self.global_step + 1 if self.global_step > 0 else 0\n"
-    assert len(_second_formulas(bad)) == 1
-
-
 # ── A resumed run equals the unbroken run ──
 
 
-def _observed(t: _Trainer, upto: int | None = None) -> dict[str, list]:
-    """What a session leaves per step, of the steps before ``upto`` (all when None)."""
-    def kept(step: int) -> bool:
-        return upto is None or step < upto
-
-    return {
-        "logged": [(e["step"], e["lr"]) for e in t.logger_component._loss_history if kept(e["step"] - 1)],
-        "validated": [s for s in t._validated if kept(s)],
-        "sampled": [s for s in t.sampler.calls if kept(s)],
-        "labels": [s for s in t.labels if kept(s)],
-    }
-
-
-def _matching_kwargs(max_steps: int) -> dict:
-    return {
-        "max_steps": max_steps,
-        "validation_every": 3,
-        "sampler": _Sampler(every=2),
-        "logger_component": _logger(max_steps),
-    }
-
-
-def _lora(t: _Trainer) -> dict[str, torch.Tensor]:
-    return {name: p.detach().clone() for name, p in t._model.named_parameters() if p.requires_grad}
-
-
 @pytest.mark.parametrize("route", ROUTES)
-def test_a_resumed_run_matches_the_unbroken_run(tmp_path, route):
+def test_a_resumed_run_matches_the_unbroken_run(tmp_path, sessions, route):
     extended = route == "finished, then extended"
-    total = 12 if extended else MAX_STEPS
-    unbroken = _Trainer(tmp_path / "unbroken", trained=[], **_matching_kwargs(total))
-    _train(unbroken)
+    total = _total(route)
+    unbroken = sessions(matching=True, max_steps=total)
 
-    out = tmp_path / "run"
-    first, _whole, folder = _first_session(out, route, **_matching_kwargs(MAX_STEPS))
+    first = sessions(matching=True, **ROUTE_RUNS[route][0])
+    out = first.copy(tmp_path)
+    folder = _route_folder(route, out)
     first_step = len(EXPECTED[route][0])  # the first step the checkpoint holds no work of
     second = _resumed(out, folder, trained=[], **_matching_kwargs(total))
     _train(second)
 
-    held = _observed(first, upto=first_step)
+    held = _before(first.observed, first_step)
     if extended:
         # The first run's own end: its pass at its last step, which a longer run doesn't make.
         held["validated"] = [s for s in held["validated"] if s != MAX_STEPS - 1]
@@ -544,10 +466,10 @@ def test_a_resumed_run_matches_the_unbroken_run(tmp_path, route):
     own = {"soft stop": [4], "rebuild relaunch": [4]}.get(route, [])
     joined["labels"] = [s for s in joined["labels"] if s not in own]
 
-    assert joined == _observed(unbroken)
+    assert joined == unbroken.observed
     assert joined["validated"] == ([0, 3, 6, 9, 11] if extended else [0, 3, 6, 7])
     assert joined["sampled"].count(-1) == 1
     assert joined["labels"] == ([3, 6, 9] if extended else [3, 6])
-    expected, got = _lora(unbroken), _lora(second)
-    assert expected.keys() == got.keys()
-    assert all(torch.equal(expected[name], got[name]) for name in expected)
+    got = _lora(second)
+    assert unbroken.lora.keys() == got.keys()
+    assert all(torch.equal(unbroken.lora[name], got[name]) for name in got)

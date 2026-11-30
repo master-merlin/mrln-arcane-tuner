@@ -29,8 +29,8 @@ CONTROLLER = "radc_controller.jsonl"
 class _Run(lifecycle._RadcLoop):
     """One start in ``out``: keeps a checkpoint after each step in ``keep``, as a periodic save does."""
 
-    def __init__(self, out, *, steps=20, keep=(), resume_from=None, global_step=0):
-        super().__init__(out, dict(CONFIG), steps=steps, resume_from=resume_from, global_step=global_step)
+    def __init__(self, out, *, steps=20, keep=(), resume_from=None):
+        super().__init__(out, dict(CONFIG), steps=steps, resume_from=resume_from)
         _controlled(self)
         self.checkpoint_manager = CheckpointManager(str(out))
         self._validation_split = SimpleNamespace(representatives=[{"key": f"img{i}"} for i in range(6)])
@@ -60,18 +60,14 @@ def _start(trainer, stop_at=None):
     return trainer
 
 
-def _resume(out, step, **kwargs):
-    return _Run(out, resume_from=out / f"checkpoint-{step:06d}", global_step=step, **kwargs)
-
-
-def _resume_loaded(out, folder, **kwargs):
+def _resume_from(out, folder, **kwargs):
     """A resume as ``_resume_if_needed`` leaves it: the checkpoint's step, and the first step its
-    own saved state names, both read through the real ``load_checkpoint``."""
-    path = out / folder
-    state = CheckpointManager(str(out)).load_checkpoint(str(path))
-    run = _Run(out, resume_from=path, global_step=state.global_step, **kwargs)
-    run._resume_next_step = state.next_step
-    return run
+    own saved state names."""
+    return _Run(out, resume_from=out / folder, **kwargs)
+
+
+def _resume(out, step, **kwargs):
+    return _resume_from(out, f"checkpoint-{step:06d}", **kwargs)
 
 
 def _lines(path):
@@ -276,7 +272,7 @@ def test_every_start_passes_the_trim_before_its_first_pass(tmp_path, monkeypatch
 
 def test_a_resume_from_a_final_checkpoint_records_the_old_end_as_its_first_step(tmp_path):
     first = _start(_Run(tmp_path, steps=10))
-    second = _start(_resume_loaded(tmp_path, "final", steps=16))
+    second = _start(_resume_from(tmp_path, "final", steps=16))
 
     records = _lines(tmp_path / VALIDATION)
     assert [r["step"] for r in records] == [0, 3, 6, 9, 12, 15]
@@ -288,7 +284,7 @@ def test_a_resume_from_a_final_checkpoint_records_the_old_end_as_its_first_step(
 def test_a_soft_stop_after_the_first_step_keeps_the_pass_of_step_0(tmp_path):
     first = _start(_Run(tmp_path, steps=10), stop_at=1)
     assert (tmp_path / "checkpoint-000000").is_dir()
-    second = _start(_resume_loaded(tmp_path, "checkpoint-000000", steps=10))
+    second = _start(_resume_from(tmp_path, "checkpoint-000000", steps=10))
 
     records = _lines(tmp_path / VALIDATION)
     assert [r["step"] for r in records] == [0, 3, 6, 9]
@@ -299,8 +295,8 @@ def test_a_soft_stop_after_the_first_step_keeps_the_pass_of_step_0(tmp_path):
 
 def test_a_resume_event_of_a_final_checkpoint_survives_the_next_trim(tmp_path):
     _start(_Run(tmp_path, steps=10))
-    second = _start(_resume_loaded(tmp_path, "final", steps=16, keep=(13,)))
-    _start(_resume_loaded(tmp_path, "checkpoint-000013", steps=16))
+    second = _start(_resume_from(tmp_path, "final", steps=16, keep=(13,)))
+    _start(_resume_from(tmp_path, "checkpoint-000013", steps=16))
 
     events = [line for line in _lines(tmp_path / CONTROLLER) if "event" in line]
     assert {"schema": 1, "event": "resume", "step": 10, "segment": second._segment} in events

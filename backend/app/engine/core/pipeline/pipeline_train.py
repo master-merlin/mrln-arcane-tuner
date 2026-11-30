@@ -93,6 +93,9 @@ class _RegionTimer:
 class PipelineTrainMixin:
     """Main training loop with gradient accumulation, checkpointing, and sampling."""
 
+    # The first step this start trains: set by a resume from its checkpoint's ``next_step``.
+    _resume_next_step: int = 0
+
     # ── Optional lightweight step profiler (diagnostic; inert unless armed) ──
     #
     # Gated by ``profile_steps`` in the run config. When unset/0 every hook is a
@@ -666,14 +669,8 @@ class PipelineTrainMixin:
         return lineage[-1][0] if lineage else None
 
     def _start_step(self) -> int:
-        """The first step this start trains: the one the resumed checkpoint names.
-
-        A start whose state named none (a fresh start, or a trainer given only a
-        ``global_step``) takes the one after that step, else 0."""
-        next_step = getattr(self, "_resume_next_step", None)
-        if next_step is not None:
-            return next_step
-        return self.global_step + 1 if self.global_step > 0 else 0
+        """The first step this start trains: the one the resumed checkpoint names, else 0."""
+        return self._resume_next_step
 
     def _begin_run_history(self) -> None:
         """Name this start, and keep in the run's histories only the branch it continues.
@@ -960,12 +957,14 @@ class PipelineTrainMixin:
             config=self.config,
         )
 
+        start_step = self._start_step()
+
         # Step-0 baseline sample: generate a sample BEFORE any training
         # to show the model's starting point.  Controlled by config.
         if (
             self.sampler
             and self.config.get("sample_before_training", True)
-            and self._start_step() == 0
+            and start_step == 0
         ):
             self.logger.info("generating_step0_baseline_sample")
             self._emit_status("Sampling")
@@ -982,7 +981,6 @@ class PipelineTrainMixin:
         if save_every_cfg > 0:
             self.logger_component._save_every = save_every_cfg
 
-        start_step = self._start_step()
         sps_window: list[float] = []  # Sliding window for Samples/s smoothing
         # Set only by the adaptive rebuild exit below; read after the loop and
         # by run_trainer, which must not write a final LoRA for a run the

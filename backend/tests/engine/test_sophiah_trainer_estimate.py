@@ -252,7 +252,9 @@ def test_a_resumed_run_estimates_on_its_next_due_step(tmp_path, monkeypatch):
     resumed = _Trainer(tmp_path, steps=8, period=3)
     resumed._model.load_state_dict(first._model.state_dict())
     resumed.optimizer.load_state_dict(first.optimizer.state_dict())
+    # As a resume from a periodic checkpoint of step 4 leaves it.
     resumed.global_step = 4
+    resumed._resume_next_step = 5
     calls = _spy_on_estimates(monkeypatch, resumed)
 
     _run(resumed)

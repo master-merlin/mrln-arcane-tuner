@@ -1,9 +1,10 @@
 """A soft stop and the resume after it train every step exactly once.
 
-Drives the real ``PipelineTrainMixin.train()`` on a bare CPU trainer (the pattern of
-``test_nan_window_skip.py``). The stop signal arrives at the top of a chosen step; the
-checkpoint manager records each save. The resume is what ``_resume_if_needed`` leaves
-behind: ``global_step`` set to the saved step. Every step the two runs train is recorded.
+Drives the real ``PipelineTrainMixin.train()`` on a bare CPU trainer (``tests/support/stub_loop.py``).
+The stop signal arrives at the top of a chosen step; the checkpoint manager records each save.
+The resume is what ``_resume_if_needed`` leaves behind: ``global_step`` set to the saved step,
+and the first step to train set to the one the save names. Every step the two runs train is
+recorded.
 """
 from __future__ import annotations
 
@@ -15,26 +16,16 @@ import pytest
 import torch
 
 from app.engine.core.pipeline.pipeline_train import PipelineTrainMixin
+from tests.support.stub_loop import StopAt, StubLoop
 
 MAX_STEPS = 8
 SAVE_EVERY = 3
 
 
-class _Signals:
-    """``handle_signals`` answers "soft_stop" at the top of ``stop_at``, and nothing else."""
-
-    def __init__(self, trainer: "_Trainer", stop_at: int | None) -> None:
-        self.trainer = trainer
-        self.stop_at = stop_at
-
-    def handle_signals(self):
-        if self.stop_at is not None and self.trainer.global_step == self.stop_at:
-            return "soft_stop"
-        return None
-
-
-class _Trainer(PipelineTrainMixin):
-    def __init__(self, tmp_path, *, global_step: int, stop_at: int | None, trained: list[int]):
+class _Trainer(StubLoop):
+    def __init__(
+        self, tmp_path, *, stop_at: int | None, trained: list[int], global_step: int = 0, next_step: int = 0
+    ):
         self.logger = MagicMock()
         self.config = {
             "max_train_steps": MAX_STEPS,
@@ -55,7 +46,9 @@ class _Trainer(PipelineTrainMixin):
         self.optimizer = torch.optim.SGD(self._model.parameters(), lr=1e-3)
         self.lr_scheduler = MagicMock()
         self.ema_handler = None
+        # What a resume leaves: the checkpoint's label, and the step it names to train first.
         self.global_step = global_step
+        self._resume_next_step = next_step
         self.sampler = None
         self._log_writer = None
         self._aug_h_flip = False
@@ -69,64 +62,11 @@ class _Trainer(PipelineTrainMixin):
         self._trained = trained
         self._stop_at = stop_at
 
-    def _get_primary_model(self):
-        return self._model
-
-    def _iter_training_batches(self, batch_size):
-        while True:
-            yield [{"id": 0}]
-
-    def _get_batch(self, batch_items, decode_pixels=True):
-        return {"images": torch.randn(1, 3, 8, 8), "ids": [0], "paths": ["a.png"], "captions": ["a"]}
-
-    def _load_control_latents(self, batch):
-        pass
-
-    def _attach_conditioning(self, batch, latents):
-        pass
-
-    def encode_text(self, captions, dtype, batch=None):
-        return torch.zeros(1, 4)
-
-    def prepare_latents_for_training(self, latents):
-        return latents
-
-    def prepare_noise_for_training(self, noise):
-        return noise
-
-    def sample_timesteps(self, batch_size, latents):
-        return torch.zeros(batch_size)
-
-    def add_noise(self, latents, noise, timesteps):
-        return latents
-
-    def forward_pass(self, noisy_input, timesteps, text_emb, batch):
-        self._trained.append(self.global_step)
-        return self._model(noisy_input)
-
-    def compute_target(self, latents, noise, timesteps):
-        return torch.zeros_like(latents)
-
-    def _compute_step_loss(self, pred, target, timesteps, batch, grad_accum):
-        return (pred - target).pow(2).mean()
-
-    def on_epoch_end(self, epoch_num):
-        pass
-
-    def _build_trainable_components(self):
-        return {}
-
-    def get_te_cache(self):
-        return None
-
-    def _build_cache_manifest(self):
-        return None
-
 
 def _train(t: _Trainer) -> None:
     from app.engine.components import signal_manager
 
-    signals = _Signals(t, t._stop_at)
+    signals = StopAt(t, t._stop_at)
     with (
         patch("app.core.db.DatabaseEngine.get_instance", side_effect=RuntimeError("no db in test")),
         patch.object(signal_manager, "TrainingSignalManager", return_value=signals),
@@ -134,22 +74,24 @@ def _train(t: _Trainer) -> None:
         asyncio.run(t.train())
 
 
-def _resumable_saves(t: _Trainer) -> list[int]:
-    """The step of every checkpoint a resume could start from, in the order saved."""
+def _resumable_saves(t: _Trainer) -> list[tuple[int, int]]:
+    """``(step, next_step)`` of every checkpoint a resume could start from, in the order saved."""
     return [
-        c.kwargs["step"]
+        (c.kwargs["step"], c.kwargs["next_step"])
         for c in t.checkpoint_manager.save_checkpoint.call_args_list
         if not c.kwargs.get("is_final", False)
     ]
 
 
-def _stop_then_resume(tmp_path, stop_at: int, *, start: int = 0) -> tuple[list[int], _Trainer]:
+def _stop_then_resume(tmp_path, stop_at: int, *, resumed_from: tuple[int, int] = (0, 0)) -> tuple[list[int], _Trainer]:
+    """A first session (itself a resume from ``(step, next_step)`` when given), and its resume."""
     trained: list[int] = []
-    first = _Trainer(tmp_path / "a", global_step=start, stop_at=stop_at, trained=trained)
+    step, next_step = resumed_from
+    first = _Trainer(tmp_path / "a", global_step=step, next_step=next_step, stop_at=stop_at, trained=trained)
     _train(first)
-    saved = _resumable_saves(first)[-1]
+    step, next_step = _resumable_saves(first)[-1]
 
-    resumed = _Trainer(tmp_path / "b", global_step=saved, stop_at=None, trained=trained)
+    resumed = _Trainer(tmp_path / "b", global_step=step, next_step=next_step, stop_at=None, trained=trained)
     _train(resumed)
     return trained, first
 
@@ -163,16 +105,16 @@ def test_a_soft_stop_and_its_resume_train_every_step_once(tmp_path, stop_at):
 
 def test_a_soft_stop_right_after_a_resume_loses_no_step(tmp_path):
     """Resumed from step 3, stopped before step 4 runs: the next resume starts at 4."""
-    trained, first = _stop_then_resume(tmp_path, stop_at=4, start=3)
+    trained, first = _stop_then_resume(tmp_path, stop_at=4, resumed_from=(3, 4))
 
-    assert _resumable_saves(first) == [3]
+    assert _resumable_saves(first) == [(3, 4)]
     assert sorted(trained) == list(range(4, MAX_STEPS))
 
 
 def test_a_soft_stop_writes_no_final_checkpoint(tmp_path):
     """A stopped run is unfinished: no ``final`` save, no completed job record."""
     trained: list[int] = []
-    t = _Trainer(tmp_path, global_step=0, stop_at=5, trained=trained)
+    t = _Trainer(tmp_path, stop_at=5, trained=trained)
     with (
         patch.object(PipelineTrainMixin, "_complete_job_history", autospec=True) as complete,
         patch.object(PipelineTrainMixin, "_record_checkpoint", autospec=True) as record,
@@ -189,7 +131,7 @@ def test_a_soft_stop_writes_no_final_checkpoint(tmp_path):
 
 
 def test_a_run_that_trains_to_the_end_is_no_soft_stop(tmp_path):
-    t = _Trainer(tmp_path, global_step=0, stop_at=None, trained=[])
+    t = _Trainer(tmp_path, stop_at=None, trained=[])
     _train(t)
 
     assert t._soft_stop_exit is False

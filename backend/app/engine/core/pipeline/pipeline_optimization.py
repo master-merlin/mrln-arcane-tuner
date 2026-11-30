@@ -980,9 +980,10 @@ class PipelineOptimizationMixin:
             self.global_step = checkpoint_state.global_step
             # The step ``train()`` starts at, read by every per-step state through ``_start_step``.
             self._resume_next_step = checkpoint_state.next_step
+            first_step = self._start_step()
             self.logger_component.elapsed_offset = checkpoint_state.elapsed_time
             # Steps before the first one this start trains: the first counts as one session step.
-            self.logger_component.step_offset = self._start_step()
+            self.logger_component.step_offset = first_step
             # Apply merged config (checkpoint base + user overrides like
             # max_train_steps, learning_rate, etc.) so subsequent saves
             # persist the correct values.
@@ -1033,7 +1034,6 @@ class PipelineOptimizationMixin:
             # Without this, the scheduler has num_training_steps=total but
             # only steps through remaining, traversing only a fraction of
             # the curve (e.g. 25% of cosine → barely decays).
-            first_step = self._start_step()
             if first_step > 0 and self.lr_scheduler is not None:
                 max_steps = int(self.config.get("max_train_steps", 1000))
                 remaining = max(max_steps - first_step, 1)
@@ -1050,7 +1050,7 @@ class PipelineOptimizationMixin:
                 )
 
             self._resume_noise_sampler(resume_path)
-            self._resume_expert_router(resume_path)
+            self._resume_expert_router(resume_path, first_step)
         except (FileNotFoundError, ValueError, OSError, RuntimeError) as e:
             self.logger.error("failed_to_resume_checkpoint", error=str(e))
             raise
@@ -1072,13 +1072,13 @@ class PipelineOptimizationMixin:
         self._primary_before_resume = self._get_primary_model()
         self.driver.on_optimizer_step(-1)
 
-    def _resume_expert_router(self, resume_path: str) -> None:
+    def _resume_expert_router(self, resume_path: str, first_step: int) -> None:
         """Continue the dual-expert router, and activate the expert of the next step.
 
         A file from other settings is ignored with a warning, and so is a missing
         one: the router stays as built. Whichever it is, the driver's hook then
-        runs for the step before the one ``train()`` starts from, so that step
-        finds its expert active and, in swap mode, resident.
+        runs for the step before ``first_step``, the one ``train()`` starts from, so
+        that step finds its expert active and, in swap mode, resident.
         """
         router = getattr(self, "expert_router", None)
         if router is None:
@@ -1097,7 +1097,7 @@ class PipelineOptimizationMixin:
         self._place_swapped_experts_optimizer_state()
 
         self._primary_before_resume = self._get_primary_model()
-        self.driver.on_optimizer_step(self._start_step() - 1)
+        self.driver.on_optimizer_step(first_step - 1)
 
     def _place_swapped_experts_optimizer_state(self) -> None:
         """In swap mode, put both experts' restored state where a run that never stopped has it.

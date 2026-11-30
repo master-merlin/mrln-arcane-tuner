@@ -1289,11 +1289,16 @@ def _hammer(writer: JobLogWriter, threads: int, lines: int) -> list[bool]:
                 writer.emit("step", {"id": [thread, line], "pad": "x" * (line * 37 % 9000)}),
             )
 
-    workers = [threading.Thread(target=emit_all, args=(i,)) for i in range(threads)]
+    workers = [
+        threading.Thread(target=emit_all, args=(i,), daemon=True) for i in range(threads)
+    ]
     for worker in workers:
         worker.start()
+    # A hang guard of its own: the tests may lift the writer's lock bound.
     for worker in workers:
-        worker.join()
+        worker.join(MUST_HAPPEN_S)
+        if worker.is_alive():
+            pytest.fail(f"hammer worker {worker.name} did not finish within MUST_HAPPEN_S")
     return returned
 
 

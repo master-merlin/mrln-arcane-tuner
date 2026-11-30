@@ -16,7 +16,6 @@ the app. The fix must keep the first property and lose the second.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import os
 import socket
@@ -32,6 +31,7 @@ LAUNCHER = BACKEND / "restart_launcher.py"
 
 sys.path.insert(0, str(BACKEND))
 import restart_launcher  # noqa: E402
+from tests.test_restart_launcher_heartbeat import STILL_STARTING, _beats  # noqa: E402
 
 # LANE-63: every test here hands the launcher a port it probed as free BEFORE
 # the child exists (the launcher polls for "free", then spawns), so the child
@@ -169,7 +169,7 @@ def _child_that_serves_after_beats(port: int, console: Path, *, beats: int = 2,
         "            text = fh.read()\n"
         "    except OSError:\n"
         "        text = ''\n"
-        "    if sum('still starting' in ln for ln in text.splitlines())"
+        f"    if sum({STILL_STARTING!r} in ln for ln in text.splitlines())"
         f" >= {beats!r}:\n"
         "        break\n"
         "    if time.monotonic() > deadline:\n"
@@ -181,10 +181,6 @@ def _child_that_serves_after_beats(port: int, console: Path, *, beats: int = 2,
     )
     return [sys.executable, "-c", code, str(console),
             "--host", "127.0.0.1", "--port", str(port)]
-
-
-def _beats(text: str) -> list[str]:
-    return [ln for ln in text.splitlines() if "still starting" in ln]
 
 
 # ── the defect: a failed start must be discoverable ──────────────────────
@@ -517,13 +513,12 @@ class TestTheTerminalIsToldWhatIsHappening:
         assert proc.returncode == 0, log.read_text(encoding="utf-8", errors="replace")
         text = console.read_text(encoding="utf-8")
         lines = text.splitlines()
-        beats = _beats(text)
-        assert len(beats) >= 2, text
-        assert all("Do NOT end this task" in beat for beat in beats), text
-        second_beat = [i for i, ln in enumerate(lines) if "still starting" in ln][1]
+        beat_at = [i for i, ln in enumerate(lines) if STILL_STARTING in ln]
+        assert len(beat_at) >= 2, text
+        assert all("Do NOT end this task" in lines[i] for i in beat_at), text
         serving = next(i for i, ln in enumerate(lines)
                        if f"serving http://127.0.0.1:{port}" in ln)
-        assert second_beat < serving, text
+        assert beat_at[1] < serving, text
 
     def test_a_start_that_serves_at_once_never_says_still_starting(self, tmp_path):
         """The negative control for the heartbeat: a replacement that is
@@ -597,156 +592,6 @@ class TestTheTerminalIsToldWhatIsHappening:
                             str(tmp_path / "nope" / "nope"))
         assert restart_launcher.open_console() is None
         restart_launcher.say(None, "must not raise")
-
-
-# ── the heartbeat's cadence, on a clock the test moves ───────────────────
-#
-# The subprocess tests above prove the beat reaches a real console; how often
-# it comes is a question about time, so it is asked on a clock the test owns.
-# Only the watch loop's inputs are stood in (its clock, its port probe, its
-# child); the narration itself, ``say`` included, is the shipped code.
-
-
-class _VirtualClock:
-    """The launcher's ``time`` module, on a clock only ``sleep`` moves.
-
-    Any name it does not define raises, so a launcher that starts reading
-    another clock fails here instead of quietly running on real time.
-    """
-
-    def __init__(self) -> None:
-        self.now = 0.0
-        self.sleeps: list[float] = []
-
-    def monotonic(self) -> float:
-        return self.now
-
-    def sleep(self, seconds: float) -> None:
-        self.sleeps.append(seconds)
-        self.now += seconds
-
-    def strftime(self, *args):
-        return time.strftime(*args)
-
-    def gmtime(self, *args):
-        return time.gmtime(*args)
-
-    def __getattr__(self, name: str):
-        raise AttributeError(f"the virtual clock has no {name!r}; the launcher "
-                             "must not read a clock the test does not move")
-
-
-class _ChildStillRunning:
-    pid = 4242
-
-    def poll(self) -> None:
-        return None
-
-
-class _ConsoleThatTimesBeats:
-    """The console the real ``say`` writes to; it notes the virtual time at
-    which each heartbeat line arrives."""
-
-    def __init__(self, clock: _VirtualClock) -> None:
-        self._clock = clock
-        self._parts: list[str] = []
-        self.beat_times: list[float] = []
-
-    def write(self, text: str) -> None:
-        self._parts.append(text)
-        if "still starting" in text:
-            self.beat_times.append(self._clock.now)
-
-    def flush(self) -> None:
-        pass
-
-    def getvalue(self) -> str:
-        return "".join(self._parts)
-
-
-@contextlib.contextmanager
-def _watch_on_a_virtual_clock(serves_at: float | None):
-    """The launcher on a :class:`_VirtualClock`, serving once it reads
-    *serves_at* (``None``: never). Its own clock and probe come back on exit,
-    whether or not the body raised."""
-    clock = _VirtualClock()
-    real_time = restart_launcher.time
-    real_probe = restart_launcher.is_listening
-
-    def is_listening(host: str, port: int) -> bool:
-        return serves_at is not None and clock.now >= serves_at
-
-    restart_launcher.time = clock
-    restart_launcher.is_listening = is_listening
-    try:
-        yield clock
-    finally:
-        restart_launcher.time = real_time
-        restart_launcher.is_listening = real_probe
-
-
-@pytest.mark.parametrize(("serves_at", "beat_times"), [
-    (0.0, []),
-    (10.25, [10.0]),
-    (35.0, [10.0, 20.0, 30.0]),
-])
-def test_watch_says_still_starting_once_per_interval_until_it_serves(
-        tmp_path, serves_at, beat_times):
-    with _watch_on_a_virtual_clock(serves_at) as clock:
-        console = _ConsoleThatTimesBeats(clock)
-        log = restart_launcher.open_log(str(tmp_path / "restart.log"))
-        try:
-            code = restart_launcher._watch(log, _ChildStillRunning(), "127.0.0.1", 8137,
-                                           300.0, console=console)
-        finally:
-            log.close()
-
-    assert code == 0
-    text = console.getvalue()
-    beats = _beats(text)
-    assert len(beats) == len(beat_times), text
-    for beat, at in zip(beats, beat_times):
-        assert f"still starting... {at:.0f}s elapsed (pid 4242)" in beat, text
-    assert f"serving http://127.0.0.1:8137 after {serves_at:.0f}s" in text.splitlines()[-1]
-    assert clock.sleeps == [0.25] * int(serves_at / 0.25)
-    assert restart_launcher.HEARTBEAT_INTERVAL == 10.0
-    assert console.beat_times == beat_times
-
-
-def test_a_start_that_never_serves_speaks_until_the_bound(tmp_path):
-    with _watch_on_a_virtual_clock(None) as clock:
-        console = _ConsoleThatTimesBeats(clock)
-        log = restart_launcher.open_log(str(tmp_path / "restart.log"))
-        try:
-            code = restart_launcher._watch(log, _ChildStillRunning(), "127.0.0.1", 8137,
-                                           25.0, console=console)
-        finally:
-            log.close()
-
-    assert code == 1
-    text = console.getvalue()
-    assert "still not serving 127.0.0.1:8137 after 25s" in text.splitlines()[-1], text
-    assert console.beat_times == [10.0, 20.0]
-
-
-def test_the_virtual_clock_hands_the_launcher_back_its_real_time():
-    real_probe = restart_launcher.is_listening
-
-    with _watch_on_a_virtual_clock(0.0):
-        pass
-    assert restart_launcher.time is time
-    assert restart_launcher.is_listening is real_probe
-
-    with pytest.raises(RuntimeError, match="the body failed"):
-        with _watch_on_a_virtual_clock(0.0):
-            raise RuntimeError("the body failed")
-    assert restart_launcher.time is time
-    assert restart_launcher.is_listening is real_probe
-
-
-def test_the_virtual_clock_refuses_a_name_it_does_not_know():
-    with pytest.raises(AttributeError, match="perf_counter"):
-        _VirtualClock().perf_counter  # noqa: B018 - the lookup is the subject
 
 
 class TestAFailureRecordDoesNotAccuseAHealthyBoot:

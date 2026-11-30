@@ -496,6 +496,40 @@ def test_a_descendant_that_outlives_its_kill_raises_children_survived_though_its
         children.stop()
 
 
+class _Inspected:
+    """A process under an ended backend or trainer, after its kill: ``status`` answers or raises."""
+
+    pid = 4344
+
+    def __init__(self, status):
+        self._status = status
+
+    def is_running(self):
+        return True
+
+    def status(self):
+        if isinstance(self._status, Exception):
+            raise self._status
+        return self._status
+
+
+@pytest.mark.parametrize(
+    ("status", "survives"),
+    [(psutil.AccessDenied(4344), True), (psutil.NoSuchProcess(4344), False), (psutil.STATUS_ZOMBIE, False)],
+    ids=["access-denied", "gone", "zombie"],
+)
+def test_a_descendant_that_cant_be_inspected_after_its_kill_counts_as_a_survivor(monkeypatch, status, survives):
+    monkeypatch.setattr(runner.facts_module, "tree", lambda pid: [])
+    monkeypatch.setattr(runner.facts_module, "kill_all", lambda processes, wait_s: [_Inspected(status)])
+    children = runner._Children()
+    children.procs.append(_Exited())
+    if survives:
+        with pytest.raises(runner.ChildrenSurvived, match="^process 4344 survived a kill"):
+            children.stop()
+    else:
+        children.stop()
+
+
 def test_a_queue_whose_child_outlives_its_kill_records_the_run_and_raises(world, monkeypatch):
     real_stop = runner._Children.stop
 

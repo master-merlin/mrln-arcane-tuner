@@ -264,6 +264,65 @@ def test_a_child_past_its_time_that_survives_its_kill_raises_children_survived(t
     assert str(survived.value) == f"the test child passed its 3 s and {named} survived a kill for 1 s"
 
 
+class _Probe:
+    """A process after its kill whose inspection answers ``status`` (a value, or an error raised)."""
+
+    def __init__(self, pid, status, running=True):
+        self.pid, self._status, self._running = pid, status, running
+
+    def is_running(self):
+        return self._running
+
+    def status(self):
+        if isinstance(self._status, Exception):
+            raise self._status
+        return self._status
+
+    def kill(self):
+        pass
+
+    def wait(self, timeout=None):
+        if isinstance(self._status, Exception):
+            raise self._status
+        raise psutil.TimeoutExpired(timeout, self.pid)
+
+
+def _probes():
+    return {"denied": _Probe(1, psutil.AccessDenied(1)), "running": _Probe(2, psutil.STATUS_RUNNING),
+            "gone": _Probe(3, psutil.NoSuchProcess(3)), "zombie": _Probe(4, psutil.STATUS_ZOMBIE),
+            "dead": _Probe(5, psutil.STATUS_DEAD), "reused": _Probe(6, psutil.STATUS_RUNNING, running=False),
+            "zombie-raised": _Probe(7, psutil.ZombieProcess(7))}
+
+
+def test_only_a_process_shown_ended_is_dropped_as_ended():
+    probes = _probes()
+    assert [p.pid for p in facts.still_running(list(probes.values()))] == [1, 2]
+
+
+def test_a_kill_whose_wait_cant_be_made_counts_what_cant_be_shown_ended_as_alive():
+    probes = _probes()
+    assert sorted(p.pid for p in facts.kill_all([probes["denied"], probes["gone"]], 0.2)) == [1]
+
+
+@pytest.mark.parametrize(("probe", "survives"), [("denied", True), ("gone", False), ("zombie", False)])
+def test_a_child_past_its_time_whose_descendant_cant_be_inspected_is_a_survivor(monkeypatch, probe, survives):
+    real_kill_all = facts.kill_all
+    descendant = _probes()[probe]
+
+    def kill_all(processes, wait_s):  # the child really ends and closes its pipes; one process under it
+        return real_kill_all(processes, wait_s) + [descendant]
+
+    monkeypatch.setattr(facts, "kill_all", kill_all)
+    run = lambda: facts.run_child([sys.executable, "-c", "import time; time.sleep(120)"],  # noqa: E731
+                                  dict(os.environ), timeout_s=3, what="the test child")
+    if survives:
+        with pytest.raises(facts.ChildrenSurvived, match="^the test child passed its 3 s and process 1 survived"):
+            run()
+    else:
+        with pytest.raises(subprocess.TimeoutExpired):
+            run()
+
+
 @pytest.mark.parametrize(
     "call",
     [lambda: facts.facts_in_child("moss-image-base", {"a": {}}, {}, sys.executable),

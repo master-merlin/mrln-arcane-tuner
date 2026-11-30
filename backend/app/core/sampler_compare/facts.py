@@ -12,6 +12,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -312,24 +313,38 @@ class ChildrenSurvived(RuntimeError):
 
 
 def kill_all(processes: list[psutil.Process], wait_s: float) -> list[psutil.Process]:
-    """Kill every process given and wait up to ``wait_s`` for them to end; -> those still running."""
+    """Kill every process given and wait up to ``wait_s`` for them to end; -> those not shown
+    ended (``still_running``)."""
+    deadline = time.monotonic() + wait_s
     for p in processes:
         try:
             p.kill()
         except psutil.Error:
-            pass  # gone already
-    return psutil.wait_procs(processes, timeout=wait_s)[1]
+            pass  # gone, or not ours to kill: the wait below decides
+    try:
+        return psutil.wait_procs(processes, timeout=wait_s)[1]
+    except psutil.Error:  # a wait it can't make: whatever isn't shown ended counts as alive
+        alive = still_running(processes)
+        while alive and time.monotonic() < deadline:
+            time.sleep(0.1)
+            alive = still_running(alive)
+        return alive
 
 
 def still_running(processes: list[psutil.Process]) -> list[psutil.Process]:
-    """Those of ``processes`` that still run now (an ended or zombie process does not)."""
+    """Those of ``processes`` not shown ended. Only a process that is gone (its pid ended or now
+    another process's) or a zombie or dead one is dropped; one that can't be inspected (access
+    denied, or any other error) counts as still running."""
     out = []
     for p in processes:
         try:
-            if p.is_running() and p.status() != psutil.STATUS_ZOMBIE:
-                out.append(p)
+            if not p.is_running() or p.status() in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD):
+                continue
+        except psutil.NoSuchProcess:  # a ZombieProcess too
+            continue
         except psutil.Error:
-            pass  # ended
+            pass  # can't tell: alive
+        out.append(p)
     return out
 
 
@@ -340,12 +355,16 @@ def survived_kill(processes: list, wait_s: float) -> str:
 
 
 def tree(pid: int) -> list[psutil.Process]:
-    """The process ``pid`` and everything under it, as far as it still runs."""
+    """The process ``pid`` and everything under it, as far as it still runs (and can be listed:
+    a root whose children can't be listed is still given, to be killed and waited for)."""
     try:
         root = psutil.Process(pid)
-        return [root, *root.children(recursive=True)]
     except psutil.Error:
         return []
+    try:
+        return [root, *root.children(recursive=True)]
+    except psutil.Error:
+        return [root]
 
 
 def run_child(argv: list[str], env: dict[str, str], timeout_s: float,

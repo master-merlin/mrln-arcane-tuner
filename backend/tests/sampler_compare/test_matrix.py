@@ -296,21 +296,27 @@ class _SurvivingDescendant:
 
     pid = 4343
 
+    def __init__(self, inspectable=True):
+        self.inspectable = inspectable
+
     def is_running(self):
         return True
 
     def status(self):
+        if not self.inspectable:
+            raise psutil.AccessDenied(self.pid)
         return "running"
 
 
-def test_a_descendant_that_outlives_its_kill_ends_the_walk_though_its_parent_ended(two, monkeypatch):
+@pytest.mark.parametrize("inspectable", [True, False], ids=["running", "access-denied"])
+def test_a_descendant_that_outlives_its_kill_ends_the_walk_though_its_parent_ended(two, monkeypatch, inspectable):
     real_kill_all = facts_module.kill_all
     kills = []
 
     def kill_all(processes, wait_s):
         alive = real_kill_all(processes, wait_s)  # the backend and trainer really end
         kills.append(processes)
-        return alive + [_SurvivingDescendant()] if len(kills) == 1 else alive
+        return alive + [_SurvivingDescendant(inspectable)] if len(kills) == 1 else alive
 
     monkeypatch.setattr(facts_module, "kill_all", kill_all)
     m = matrix.load_matrix(two.matrix())

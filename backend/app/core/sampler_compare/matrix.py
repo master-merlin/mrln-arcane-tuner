@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from app.core.sampler_compare import plan
+from app.core.sampler_compare import launch, plan, promotion, runner
 from app.core.sampler_compare.plan import BACKEND, Comparison, ConfigError
+from app.core.sampler_compare.runner import Seams
 
 MATRIX_VERSION = 1
 CANDIDATE = "candidate"
@@ -104,3 +106,93 @@ def load_matrix(path: Path) -> Matrix:
         families.append(Family(family, job, c if job is not None else None))
     settings = {key: given[key] for key in _SHARED if key in given}
     return Matrix(name, tuple(families), settings, work_dir)
+
+
+# ── One row per family ──────────────────────────────────────────────────────
+
+
+def _verdict(family: Family, outcome: launch.Outcome | None) -> tuple[str, str, list[str]]:
+    """(verdict, reason, candidate arms), by one rule order: no reference job, no report written
+    in this pass, a stopped queue, a candidate arm, an arm without a verdict, else the default kept.
+    A missing result is never read as the default kept."""
+    if family.comparison is None:
+        return UNSUPPORTED, NO_REFERENCE, []
+    written = outcome.report if outcome is not None else None
+    if written is None:
+        return NO_VERDICT, (outcome.stop if outcome is not None and outcome.stop else "no report was written"), []
+    if written.get("queue_stop"):
+        return NO_VERDICT, written["queue_stop"], []
+    arms = (written.get("promotion") or {}).get("arms") or {}
+    if not arms:
+        return NO_VERDICT, "the report holds no arm's promotion verdict", []
+    candidates = [arm for arm, verdict in arms.items() if verdict["verdict"] == promotion.CANDIDATE]
+    if candidates:
+        return CANDIDATE, f"{', '.join(candidates)} beat the family default by more than the noise floor", candidates
+    for arm, verdict in arms.items():
+        if verdict["verdict"] != promotion.NOT_CANDIDATE:
+            return NO_VERDICT, f"{arm}: {verdict['reason']}", []
+    return DEFAULT_KEPT, "no arm beats the family default by more than the noise floor", []
+
+
+def _samplers(written: dict) -> dict[str, str]:
+    """Each arm's effective sampler, as its first run in the report reads it."""
+    out: dict[str, str] = {}
+    for row in written.get("runs") or []:
+        out.setdefault(row["arm"], ", ".join(f"{key} {value}" for key, value in row["sampler"].items()))
+    return out
+
+
+def family_row(family: Family, outcome: launch.Outcome | None) -> dict:
+    """One family's row of the matrix, from the report its comparison wrote in this pass."""
+    verdict, reason, candidates = _verdict(family, outcome)
+    written = outcome.report if outcome is not None else None
+    found = (written or {}).get("promotion") or {}
+    return {
+        "family": family.name,
+        "reference_job": family.reference_job,
+        "model": written["settings"]["model"] if written else None,
+        "verdict": verdict,
+        "reason": reason,
+        "candidates": candidates,
+        "arms": found.get("arms") or {},
+        "floor": found.get("floor"),
+        "samplers": _samplers(written) if written else {},
+        "queue_stop": outcome.stop if outcome is not None else None,
+        "report": str(family.comparison.work_dir / "report.json") if written else None,
+    }
+
+
+# ── The walk ────────────────────────────────────────────────────────────────
+
+
+def _busy(m: Matrix) -> str:
+    return (f"another family matrix is running in {m.work_dir} (it holds {m.work_dir / runner.LOCK_FILE}); "
+            "wait for it to end, or give this one another name")
+
+
+def matrix_lock(m: Matrix):
+    """The matrix's work folder for this process alone (``runner.folder_lock``)."""
+    return runner.folder_lock(m.work_dir, _busy(m))
+
+
+def lock_problem(m: Matrix) -> str | None:
+    """Why the matrix's work folder is busy now, or None; creates nothing."""
+    return runner.folder_lock_problem(m.work_dir, _busy(m))
+
+
+def run_matrix(m: Matrix, seams_for: Callable[[Comparison], Seams], report_only: bool) -> list[dict]:
+    """Every family in config order, one at a time, each through its comparison's own launch:
+    -> one row per family. A family that stops is its own ``no verdict`` and the walk goes on;
+    another process on the matrix's folder raises ``runner.WorkFolderBusy`` before anything starts."""
+    rows = []
+    with matrix_lock(m):
+        for family in m.families:
+            outcome = None
+            if family.comparison is not None:
+                try:
+                    outcome = launch.run(family.comparison, seams_for(family.comparison), report_only)
+                except Exception as exc:  # noqa: BLE001 - this family's reason; the next family still runs
+                    why = f"{type(exc).__name__}: {exc}"
+                    outcome = launch.Outcome(f"stopped: {why}", why, None, 1)
+            rows.append(family_row(family, outcome))
+    return rows

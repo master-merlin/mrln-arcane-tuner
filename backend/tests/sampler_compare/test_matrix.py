@@ -2,11 +2,13 @@
 each family's report folds into."""
 import json
 
+import psutil
 import pytest
 
-from app.core.sampler_compare import matrix, plan, runner
+from app.core.sampler_compare import launch, matrix, plan, promotion, runner
 
-from .conftest import DEFINITION, DEFINITION_2, FAMILY, FAMILY_2, MATRIX, SEEDED_ARMS
+from .conftest import (DEFINITION, DEFINITION_2, FAMILY, FAMILY_2, MATRIX, SEEDED_ARMS, end, hold_lock,
+                       started_pids)
 
 
 @pytest.fixture
@@ -114,3 +116,201 @@ def test_a_family_of_the_matrix_asks_for_the_identities_its_own_comparison_file_
     seams = two.seams()
     assert (runner.prepare(from_matrix, seams, copy=False).requested
             == runner.prepare(alone, seams, copy=False).requested)
+
+
+# ── One row per family ──────────────────────────────────────────────────────
+
+
+def _arm(verdict, reason="r", gap=None):
+    return {"verdict": verdict, "reason": reason, "gap": gap}
+
+
+def _outcome(arms=None, queue_stop=None, report=True, stop=None):
+    written = None
+    if report:
+        written = {"settings": {"model": DEFINITION}, "queue_stop": queue_stop, "runs": [],
+                   "promotion": {"baseline": "family", "floor": 0.0005, "arms": arms or {}}}
+    return launch.Outcome("line", stop if stop is not None else queue_stop, written, 0)
+
+
+_C = promotion.CANDIDATE
+_N = promotion.NOT_CANDIDATE
+_V = promotion.NO_VERDICT
+
+
+@pytest.mark.parametrize(
+    ("job", "outcome", "expected"),
+    [
+        (None, None, ("unsupported", "no reference job", [])),
+        ("job-1", _outcome(report=False, stop="x"), ("no verdict", "x", [])),
+        ("job-1", _outcome({"seeded": _arm(_C, gap=-0.02), "ctrl": _arm(_V)}, queue_stop="ctrl_s42: exit 1"),
+         ("no verdict", "ctrl_s42: exit 1", [])),
+        ("job-1", _outcome({"seeded": _arm(_C, gap=-0.02), "ctrl": _arm(_V)}), ("candidate", None, ["seeded"])),
+        ("job-1", _outcome({"seeded": _arm(_N), "ctrl": _arm(_V, "r")}), ("no verdict", "ctrl: r", [])),
+        ("job-1", _outcome({"seeded": _arm(_N), "ctrl": _arm(_N)}), ("default kept", None, [])),
+        ("job-1", _outcome({}), ("no verdict", "the report holds no arm's promotion verdict", [])),
+    ],
+    ids=["no-job", "no-report", "queue-stop", "candidate", "arm-no-verdict", "default-kept", "no-arms"],
+)
+def test_every_path_to_a_family_verdict(world, job, outcome, expected):
+    c = None if job is None else world.comparison(arms=SEEDED_ARMS, baseline="family", family=FAMILY)
+    row = matrix.family_row(matrix.Family(FAMILY, job, c), outcome)
+    verdict, reason, candidates = expected
+    assert row["verdict"] == verdict and row["candidates"] == candidates
+    if reason is not None:
+        assert row["reason"] == reason
+    assert list(row) == ["family", "reference_job", "model", "verdict", "reason", "candidates", "arms", "floor",
+                         "samplers", "queue_stop", "report"]
+
+
+# ── The walk ────────────────────────────────────────────────────────────────
+
+
+def _processes(logged):
+    """The processes still running that wrote these logs: a pid counts only while the process
+    holding it was created before its log's last write (Windows hands an ended process's pid to
+    a new one at once)."""
+    out = []
+    for pid, written in logged:
+        try:
+            p = psutil.Process(pid)
+            if p.create_time() <= written and p.status() != psutil.STATUS_ZOMBIE:
+                out.append(p)
+        except psutil.Error:
+            pass  # ended
+    return out
+
+
+def _alive(logged):
+    return [p.pid for p in _processes(logged)]
+
+
+def _recorded(m):
+    """(pid, its log's last write) of every backend and trainer the matrix's runs have logged so far."""
+    backends, trainers = [], []
+    for log in sorted(m.work_dir.glob(f"{matrix.FAMILIES_FOLDER}/*/logs/*.log")):
+        written = log.stat().st_mtime
+        if log.name.endswith(".backend.log"):
+            backends += [(pid, written) for pid in started_pids(log, "fake_backend_started")]
+        else:
+            trainers += [(pid, written) for pid in started_pids(log, "fake_trainer_started")]
+    return backends, trainers
+
+
+def _seams_for(world, modes=None, **seams):
+    """Each family's seams; ``modes``: family -> {label: trainer mode}."""
+    def seams_for(c):
+        world.modes = dict((modes or {}).get(c.family, {}))
+        return world.seams(**seams)
+
+    return seams_for
+
+
+def _verdicts(rows):
+    return [row["verdict"] for row in rows]
+
+
+def test_families_run_in_turn_never_two_at_once(two):
+    m = matrix.load_matrix(two.matrix())
+    seen = {"snapshot": None, "families": []}
+
+    def backend_argv(c):
+        backends, trainers = _recorded(m)
+        # The run before was killed and waited for; a process under a killed venv launcher ends
+        # through the launcher's job object a moment later, so it is waited for here, briefly.
+        psutil.wait_procs(_processes(backends + trainers), timeout=10)
+        assert _alive(backends + trainers) == []
+        seen["snapshot"] = (backends, trainers)
+        seen["families"].append(c.family)
+        return two.backend_argv(c)
+
+    def trainer_argv(c, definition_id, config):
+        before_backends, before_trainers = seen["snapshot"]
+        assert _alive(before_backends + before_trainers) == []
+        backends, _ = _recorded(m)
+        new = [entry for entry in backends if entry not in before_backends]
+        assert len(new) == 1 and _alive(new) == [new[0][0]]
+        return two.trainer_argv(c, definition_id, config)
+
+    rows = matrix.run_matrix(m, _seams_for(two, backend_argv=backend_argv, trainer_argv=trainer_argv),
+                             report_only=False)
+    assert _verdicts(rows) == ["default kept", "default kept"], [row["reason"] for row in rows]
+    assert two.backend_starts == 12 and two.trainer_starts == 12
+    assert seen["families"] == [FAMILY] * 6 + [FAMILY_2] * 6
+    assert [row["family"] for row in rows] == [FAMILY, FAMILY_2]
+
+
+def test_a_family_without_a_reference_job_starts_nothing_and_the_rest_runs(two):
+    families = [{"family": "sdxl", "reference_job": None}, {"family": FAMILY, "reference_job": "job-1",
+                                                             "dataset": "Cars"}]
+    m = matrix.load_matrix(two.matrix(families=families))
+    rows = matrix.run_matrix(m, _seams_for(two), report_only=False)
+    assert _verdicts(rows) == ["unsupported", "default kept"]
+    assert two.trainer_starts == 6
+    assert not (m.work_dir / matrix.FAMILIES_FOLDER / "sdxl").exists()
+
+
+def _records(c):
+    path = c.work_dir / "runs.jsonl"
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def test_a_matrix_stopped_midway_resumes_and_trains_only_what_is_left(two):
+    m = matrix.load_matrix(two.matrix())
+    rows = matrix.run_matrix(m, _seams_for(two, {FAMILY_2: {"family_s42": "exit1"}}), report_only=False)
+    assert two.trainer_starts == 7
+    assert _verdicts(rows) == ["default kept", "no verdict"]
+    assert "family_s42" in rows[1]["reason"]
+    rows = matrix.run_matrix(m, _seams_for(two), report_only=False)
+    assert two.trainer_starts == 13
+    assert all(record.get("reused") for record in _records(m.families[0].comparison)[6:])
+    assert len(_records(m.families[0].comparison)) == 12
+    assert _verdicts(rows) == ["default kept", "default kept"]
+
+
+def _placed(world, path):
+    m = matrix.load_matrix(path)
+    for family in m.families:
+        world.place_all(family.comparison)
+    return m
+
+
+def test_a_changed_shared_setting_refuses_the_finished_runs_by_the_comparisons_rule(two):
+    _placed(two, two.matrix())
+    m = matrix.load_matrix(two.matrix(steps=1000))
+    rows = matrix.run_matrix(m, _seams_for(two), report_only=False)
+    assert two.trainer_starts == 0 and two.backend_starts == 0
+    assert _verdicts(rows) == ["no verdict", "no verdict"]
+    assert all("(run earlier)" in row["reason"] for row in rows)
+
+
+def test_dropping_or_reordering_a_family_leaves_the_others_runs_reused(two):
+    _placed(two, two.matrix())
+    second, first = _families()[1], _families()[0]
+    for families in ([second], [second, first]):
+        m = matrix.load_matrix(two.matrix(families=families))
+        rows = matrix.run_matrix(m, _seams_for(two), report_only=False)
+        assert all(row["verdict"] == "default kept" for row in rows)
+    assert two.trainer_starts == 0 and two.backend_starts == 0
+
+
+def test_the_matrix_is_built_from_this_passes_reports_never_an_older_file(two):
+    m = _placed(two, two.matrix())
+    assert _verdicts(matrix.run_matrix(m, _seams_for(two), report_only=False)) == ["default kept", "default kept"]
+    two.remove_job("job-2")
+    rows = matrix.run_matrix(m, _seams_for(two), report_only=False)
+    assert (m.families[1].comparison.work_dir / "report.json").exists()
+    assert rows[1]["verdict"] == "no verdict" and "no job 'job-2'" in rows[1]["reason"]
+    assert rows[1]["arms"] == {} and rows[1]["model"] is None
+
+
+def test_a_second_matrix_on_the_same_work_folder_trains_nothing(two):
+    m = matrix.load_matrix(two.matrix())
+    child = hold_lock(m.work_dir, two.root)
+    try:
+        with pytest.raises(runner.WorkFolderBusy, match="another family matrix is running in"):
+            matrix.run_matrix(m, _seams_for(two), report_only=False)
+    finally:
+        end(child)
+    assert two.trainer_starts == 0 and two.backend_starts == 0
+    assert not (m.work_dir / matrix.FAMILIES_FOLDER).exists()

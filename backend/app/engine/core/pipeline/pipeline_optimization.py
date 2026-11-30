@@ -554,9 +554,10 @@ class PipelineOptimizationMixin:
             return
         if not saved:
             return
-        # The resumed step, so a next_event that predates it cannot fire an
-        # analysis event on a one-step measurement window.
-        controller.restore_state(saved, current_step=int(getattr(self, "global_step", 0)))
+        # The last trained step, so a next_event that predates it cannot fire an
+        # analysis event on a one-step measurement window, and the events up to it
+        # stay. Not the checkpoint's label: a final save past a lowered end has a smaller one.
+        controller.restore_state(saved, current_step=max(self._start_step() - 1, 0))
         self.logger.info(
             "adaptive_state_restored",
             active=controller.active_count,
@@ -676,7 +677,7 @@ class PipelineOptimizationMixin:
         self.radc_controller = controller
         if observer is not None:
             self.radc_observer = observer
-        step = int(getattr(self, "global_step", 0))
+        step = self._start_step() - 1  # the last trained step
         # Written by the start, after it trims the log to this branch: written now, the trim
         # would judge it, and a start refused before training would leave it behind.
         self._radc_resume_event = True
@@ -1097,7 +1098,13 @@ class PipelineOptimizationMixin:
         self._place_swapped_experts_optimizer_state()
 
         self._primary_before_resume = self._get_primary_model()
-        self.driver.on_optimizer_step(first_step - 1)
+        # The hook reads the progress of the step it runs for, as in the run that never
+        # stopped; a final checkpoint's label is the step after it.
+        label, self.global_step = self.global_step, max(first_step - 1, 0)
+        try:
+            self.driver.on_optimizer_step(first_step - 1)
+        finally:
+            self.global_step = label
 
     def _place_swapped_experts_optimizer_state(self) -> None:
         """In swap mode, put both experts' restored state where a run that never stopped has it.

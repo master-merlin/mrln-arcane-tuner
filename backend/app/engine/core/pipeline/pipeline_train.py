@@ -724,7 +724,9 @@ class PipelineTrainMixin:
             from app.engine.components.radc_controller.log import append_event
 
             self._radc_resume_event = False
-            step = int(self.global_step)
+            # The last trained step, where the history's rule looks for a start's marker
+            # (``first - 1``); a checkpoint's label is that step only for a periodic save.
+            step = first - 1
             reason = append_event(output_dir, {"event": "resume", "step": step}, segment=self._segment)
             if reason:
                 self._radc_job_log(f"RADC controller: the resume at step {step} was not stored: {reason}", warning=True)

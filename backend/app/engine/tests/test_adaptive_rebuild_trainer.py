@@ -776,6 +776,11 @@ class _AdaptiveHost(PipelineOptimizationMixin):
         self._log_writer = log_writer
         self.checkpoint_manager = SimpleNamespace(output_dir=str(output_dir))
         self.global_step = global_step
+        # A periodic checkpoint of ``global_step``: its resume trains the step after it.
+        self._resume_next_step = global_step + 1 if global_step > 0 else 0
+
+    # The one first-step rule; this host has no train mixin to inherit it from.
+    _start_step = PipelineTrainMixin._start_step
 
     def _get_primary_model(self):
         return self._model

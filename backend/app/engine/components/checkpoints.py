@@ -57,7 +57,7 @@ class CheckpointState(BaseModel):
     cache_manifest: dict[str, list[str]] | None = None
 
 
-def next_step_of(meta: dict[str, Any], folder_name: str) -> int:
+def next_step_of(meta: dict[str, Any], folder_name: str, last_good: str | None = None) -> int:
     """The loop index a resume from this ``training_state.json`` trains first.
 
     A stored ``next_step`` wins. A checkpoint saved without one gets the step a resume
@@ -65,8 +65,15 @@ def next_step_of(meta: dict[str, Any], folder_name: str) -> int:
     save writes after that index trained. Two cases name no trained index: a saved 0
     (a soft stop with only step 0 done, which repeats it), and a final save, whose
     ``global_step`` is the run's step count, the index after the last one trained.
+
+    Raises ``CheckpointUnreadable`` when ``global_step`` is no step number.
     """
     step = meta.get("global_step", 0)
+    if not is_step(step):
+        raise CheckpointUnreadable(
+            f"{folder_name}/training_state.json has global_step {step!r}, not a step number; "
+            f"not resumable; last good: {last_good or 'none'}"
+        )
     config = meta.get("config")
     max_steps = config.get("max_train_steps") if isinstance(config, dict) else None
     finished = folder_name == "final" or (is_step(max_steps) and step >= max_steps)
@@ -1461,7 +1468,7 @@ class CheckpointManager:
                     f"last good: {last_good or 'none'} ({type(e).__name__})"
                 ) from e
             state.global_step = meta.get("global_step", 0)
-            state.next_step = next_step_of(meta, folder_name)
+            state.next_step = next_step_of(meta, folder_name, last_good)
             state.elapsed_time = meta.get("elapsed_time", 0.0)
             state.config = meta.get("config", {})
             state.timestamp = meta.get("timestamp", 0.0)

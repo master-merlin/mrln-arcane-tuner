@@ -299,4 +299,32 @@ def test_a_resume_event_of_a_final_checkpoint_survives_the_next_trim(tmp_path):
     _start(_resume_from(tmp_path, "checkpoint-000013", steps=16))
 
     events = [line for line in _lines(tmp_path / CONTROLLER) if "event" in line]
-    assert {"schema": 1, "event": "resume", "step": 10, "segment": second._segment} in events
+    assert {"schema": 1, "event": "resume", "step": 9, "segment": second._segment} in events
+
+
+def _resume_events(out):
+    return [line for line in _lines(out / CONTROLLER) if line.get("event") == "resume"]
+
+
+def test_a_resume_event_stays_beside_a_decision_at_the_first_step(tmp_path):
+    """A run of 9 passes at step 9 on its extension; the resume event is the last trained step's."""
+    _start(_Run(tmp_path, steps=9))
+    second = _start(_resume_from(tmp_path, "final", steps=12, keep=(10,)))
+    decisions = [line["step"] for line in _lines(tmp_path / CONTROLLER) if line.get("segment") == second._segment
+                 and "event" not in line]
+    assert 9 in decisions, "no decision at the first step: vacuous"
+    _start(_resume_from(tmp_path, "checkpoint-000010", steps=12))
+
+    assert {"schema": 1, "event": "resume", "step": 8, "segment": second._segment} in _resume_events(tmp_path)
+
+
+def test_a_resume_past_a_lowered_end_keeps_its_resume_event(tmp_path):
+    """A run of 8, resumed with 6 (nothing trains), then with 12: each resume event is at step 7."""
+    _start(_Run(tmp_path, steps=8))
+    shorter = _start(_resume_from(tmp_path, "final", steps=6))
+    longer = _start(_resume_from(tmp_path, "final", steps=12, keep=(9,)))
+    _start(_resume_from(tmp_path, "checkpoint-000009", steps=12))
+
+    events = _resume_events(tmp_path)
+    assert {"schema": 1, "event": "resume", "step": 7, "segment": shorter._segment} in events
+    assert {"schema": 1, "event": "resume", "step": 7, "segment": longer._segment} in events

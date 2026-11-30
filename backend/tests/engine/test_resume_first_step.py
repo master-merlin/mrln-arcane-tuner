@@ -15,6 +15,7 @@ resumes from it works on its own copy of the run folder.
 from __future__ import annotations
 
 import asyncio
+import json
 import shutil
 import time
 from dataclasses import dataclass
@@ -377,6 +378,34 @@ def test_a_finished_run_resumed_with_fewer_steps_keeps_its_next_step(tmp_path, s
     longer: list[int] = []
     _train(_resumed(out, "final", trained=longer, max_steps=12))
     assert longer == [8, 9, 10, 11]
+
+
+def test_adaptive_targeting_resumes_at_the_last_trained_step_past_a_lowered_end(tmp_path, sessions):
+    """A run of 8, resumed with 6 (the final is labelled 6), then with 12: the event of step 7 stays,
+    and the next window is measured from step 7."""
+    from app.engine.components.adaptive_targeting import HISTORY_FILENAME, AdaptiveTargetingController
+    from app.engine.models.adaptive import AdaptiveTargetingConfig
+
+    out = sessions().copy(tmp_path)
+    _train(_resumed(out, "final", trained=[], max_steps=6))
+    longer = _resumed(out, "final", trained=[], max_steps=12)
+    assert (longer.global_step, longer._start_step()) == (6, 8)
+    # The controller's saved state, as a run with adaptive targeting on would have saved it.
+    state_path = out / "final" / "training_state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    state["adaptive_targeting"] = {"event_index": 2, "next_event": 8}
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    events = [{"step": 4, "kind": "freeze"}, {"step": 7, "kind": "freeze"}]
+    (out / HISTORY_FILENAME).write_text(json.dumps({"events": events, "modules": []}), encoding="utf-8")
+
+    config = AdaptiveTargetingConfig(warmup_pct=0.1, interval_steps=10, min_active_pct=0.13, probe_steps=5)
+    controller = AdaptiveTargetingController(
+        model=longer._model, config=config, total_steps=12, log_writer=MagicMock(), output_dir=str(out)
+    )
+    longer._restore_adaptive_state(controller)
+
+    assert [e["step"] for e in controller._events] == [4, 7]
+    assert controller._next_event == 7 + 10
 
 
 def test_the_first_logged_step_after_a_resume_follows_the_checkpoints_last(tmp_path):

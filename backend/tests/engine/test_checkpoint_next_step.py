@@ -14,7 +14,12 @@ from pathlib import Path
 import pytest
 import torch.nn as nn
 
-from app.engine.components.checkpoints import CheckpointManager, next_step_of
+from app.engine.components.checkpoints import (
+    MANIFEST_NAME,
+    CheckpointManager,
+    CheckpointUnreadable,
+    next_step_of,
+)
 from tests.support.structlog_capture import capture_structlog
 
 
@@ -44,6 +49,27 @@ def test_an_unreadable_next_step_warns_and_uses_the_derived_step(stored):
     warned = [e for e in logs if e["event"] == "checkpoint_next_step_unreadable"]
     assert len(warned) == 1
     assert warned[0]["log_level"] == "warning"
+
+
+@pytest.mark.parametrize("label", [None, "30", 30.0, True])
+def test_a_global_step_that_is_no_step_number_is_unreadable(tmp_path, label):
+    manager, folder = _save(tmp_path, 30, next_step=31)
+    state_path = Path(folder) / "training_state.json"
+    state = _state(folder)
+    state["global_step"] = label
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    _refresh_manifest(Path(folder), "training_state.json")
+
+    with pytest.raises(CheckpointUnreadable, match=r"checkpoint-000030/training_state.json .*global_step"):
+        manager.load_checkpoint(folder, components={"unet": nn.Linear(2, 2)})
+
+
+def _refresh_manifest(folder: Path, name: str) -> None:
+    """The manifest as the save would have written it for the file's new content."""
+    manifest_path = folder / MANIFEST_NAME
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["files"][name] = (folder / name).stat().st_size
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
 
 def _save(tmp_path: Path, step: int, **kwargs) -> tuple[CheckpointManager, str]:

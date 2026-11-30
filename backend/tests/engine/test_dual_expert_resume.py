@@ -31,6 +31,7 @@ This module pins the fix:
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -347,3 +348,43 @@ def test_routing_by_progress_matches_the_unbroken_run(tmp_path):
 
     assert resumed._start_step() == 4
     assert run_steps(resumed, 4, 8) == {s: unbroken[s] for s in range(4, 8)}
+
+
+def test_a_final_checkpoints_router_reads_the_progress_of_its_last_step(tmp_path):
+    """A finished run of 8, extended to 12 without its router file: the hook for step 7 reads the
+    progress the unbroken run read there, and the steps after it train on the unbroken run's experts."""
+    from tests.engine.families.wan22.test_wan22_router_resume import (
+        ROUTER_FILE,
+        WAN22,
+        make_trainer,
+        run_steps,
+        strip_file,
+    )
+
+    config = {"max_train_steps": 12, "timestep_sampling": "radc"}
+    unbroken = run_steps(make_trainer(WAN22, config, out=tmp_path / "ref"), 0, 12)
+    first = make_trainer(WAN22, {**config, "max_train_steps": 8}, out=tmp_path / "run")
+    run_steps(first, 0, 8)
+    first.global_step = 8
+    folder = Path(first.checkpoint_manager.save_checkpoint(
+        step=8, components=first._build_trainable_components(), config=dict(first.config),
+        is_final=True, next_step=8,
+    ))
+    strip_file(folder, ROUTER_FILE)
+
+    resumed = make_trainer(WAN22, config, out=tmp_path / "run")
+    resumed.config["resume_from_checkpoint"] = str(folder)
+    seen: list[float] = []
+    real = resumed.training_progress
+
+    def progress() -> float:
+        seen.append(real())
+        return seen[-1]
+
+    resumed.training_progress = progress
+    resumed._resume_if_needed()
+
+    assert resumed._start_step() == 8
+    assert seen and set(seen) == {7 / 12}
+    assert resumed.global_step == 8  # the checkpoint's label, as before the hook
+    assert run_steps(resumed, 8, 12) == {s: unbroken[s] for s in range(8, 12)}

@@ -80,17 +80,19 @@ def dry_run(c: Comparison, seams: Seams, say: Callable[[str], None],
 @dataclass(frozen=True)
 class Outcome:
     """How a launch ended: the one line it says, the queue's (or the launch's) stop, the report it
-    wrote in this launch (None when it wrote none), and the exit code."""
+    wrote in this launch (None when it wrote none), the exit code, and, when a child of a run
+    outlived its kill (``runner.ChildrenSurvived``), that error: nothing more may start beside it."""
 
     line: str
     stop: str | None
     report: dict | None
     code: int
+    survived: str | None = None
 
     @classmethod
-    def stopped(cls, why: str) -> Outcome:
+    def stopped(cls, why: str, survived: str | None = None) -> Outcome:
         """A launch that wrote no report: ``stopped: <why>``, exit code 1."""
-        return cls(f"stopped: {why}", why, None, 1)
+        return cls(f"stopped: {why}", why, None, 1, survived)
 
 
 def run(c: Comparison, seams: Seams, report_only: bool) -> Outcome:
@@ -108,10 +110,14 @@ def _launch(c: Comparison, seams: Seams, report_only: bool) -> Outcome:
         prepared = runner.prepare(c, seams, copy=not report_only)
     except FAILURES as exc:
         return Outcome.stopped(str(exc))
+    survived = None
     try:
-        stop = None if report_only else runner.run_queue(c, seams, prepared)
+        try:
+            stop = None if report_only else runner.run_queue(c, seams, prepared)
+        except runner.ChildrenSurvived as exc:  # the queue recorded the run: its report is still written
+            stop, survived = exc.stop or str(exc), str(exc)
         code, written = report.write_report(c, stop, prepared)
     except Exception as exc:  # noqa: BLE001 - the reason, never a traceback
-        return Outcome.stopped(f"{type(exc).__name__}: {exc}")
+        return Outcome.stopped(f"{type(exc).__name__}: {exc}", survived)
     return Outcome(f"queue {'stopped: ' + stop if stop else 'done'}; report: {c.work_dir / 'report.txt'}",
-                   stop, written, 1 if stop else code)
+                   stop, written, 1 if stop else code, survived)

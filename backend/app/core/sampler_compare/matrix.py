@@ -207,16 +207,21 @@ def dry_run(m: Matrix, seams_for: Callable[[Comparison], Seams], say: Callable[[
 
 def walk(m: Matrix, seams_for: Callable[[Comparison], Seams], report_only: bool) -> list[dict]:
     """Every family in config order, one at a time, each through its comparison's own launch:
-    -> one row per family. A family that stops is its own ``no verdict`` and the walk goes on.
-    The caller holds the matrix's lock (``matrix_lock``)."""
-    rows = []
+    -> one row per family. A family that stops is its own ``no verdict`` and the walk goes on,
+    unless a child of its runs outlived its kill: then every family after it is ``no verdict``
+    with that reason and starts nothing. The caller holds the matrix's lock (``matrix_lock``)."""
+    rows, survived = [], None
     for family in m.families:
         outcome = None
-        if family.comparison is not None:
+        if family.comparison is not None and survived is not None:
+            outcome = launch.Outcome.stopped(f"not started: {survived} in an earlier family", survived)
+        elif family.comparison is not None:
             try:
                 outcome = launch.run(family.comparison, seams_for(family.comparison), report_only)
             except Exception as exc:  # noqa: BLE001 - this family's reason; the next family still runs
-                outcome = launch.Outcome.stopped(f"{type(exc).__name__}: {exc}")
+                outcome = launch.Outcome.stopped(f"{type(exc).__name__}: {exc}",
+                                                 str(exc) if isinstance(exc, runner.ChildrenSurvived) else None)
+            survived = outcome.survived
         rows.append(family_row(family, outcome))
     return rows
 

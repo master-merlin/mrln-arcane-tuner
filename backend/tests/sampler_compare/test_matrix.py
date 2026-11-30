@@ -1,6 +1,7 @@
 """The family matrix: its config, each family's comparison, the walk over the families and the row
 each family's report folds into."""
 import json
+import subprocess
 
 import psutil
 import pytest
@@ -252,6 +253,32 @@ def test_a_family_without_a_reference_job_starts_nothing_and_the_rest_runs(two):
     assert _verdicts(rows) == ["unsupported", "default kept"]
     assert two.trainer_starts == 0 and two.backend_starts == 0
     assert not (m.work_dir / matrix.FAMILIES_FOLDER / "sdxl").exists()
+
+
+def test_a_child_that_outlives_its_kill_ends_the_walk(two, monkeypatch):
+    real_stop, real_wait = runner._Children.stop, subprocess.Popen.wait
+    stops = []
+
+    def time_out(self, timeout=None):
+        raise subprocess.TimeoutExpired(self.args, timeout)
+
+    def stop(self):
+        real_stop(self)  # the fake children end; the first stop then sees one outlive its kill
+        stops.append(self)
+        if len(stops) == 1:
+            with monkeypatch.context() as patched:
+                patched.setattr(subprocess.Popen, "wait", time_out)
+                real_stop(self)
+        assert subprocess.Popen.wait is real_wait
+
+    monkeypatch.setattr(runner._Children, "stop", stop)
+    m = matrix.load_matrix(two.matrix())
+    rows = matrix.run_matrix(m, _seams_for(two), report_only=False)
+    assert two.backend_starts == 1 and two.trainer_starts == 1
+    assert _verdicts(rows) == ["no verdict", "no verdict"]
+    assert "survived a kill" in rows[0]["reason"]
+    assert rows[1]["reason"].startswith("not started: process ") and "survived a kill" in rows[1]["reason"]
+    assert not (m.work_dir / matrix.FAMILIES_FOLDER / FAMILY_2).exists()
 
 
 def _records(c):

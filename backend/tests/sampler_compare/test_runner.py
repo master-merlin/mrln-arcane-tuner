@@ -452,6 +452,53 @@ def test_a_poll_pins_every_process_seen_under_a_child(tmp_path):
         children.stop()
 
 
+class _Unkillable:
+    pid = 4242
+
+    def wait(self, timeout=None):
+        raise subprocess.TimeoutExpired("child", timeout)
+
+
+def test_a_child_that_outlives_its_kill_raises_children_survived(monkeypatch):
+    monkeypatch.setattr(runner.facts_module, "tree", lambda pid: [])
+    monkeypatch.setattr(runner.facts_module, "kill_all", lambda processes, wait_s: None)
+    children = runner._Children()
+    children.procs.append(_Unkillable())
+    with pytest.raises(runner.ChildrenSurvived, match=f"process 4242 survived a kill for {runner.KILL_WAIT_S} s"):
+        children.stop()
+
+
+def test_a_queue_whose_child_outlives_its_kill_records_the_run_and_raises(world, monkeypatch):
+    real_stop = runner._Children.stop
+
+    def stop_then_survive(self):
+        real_stop(self)
+        raise runner.ChildrenSurvived("process 7 survived a kill for 30 s")
+
+    monkeypatch.setattr(runner._Children, "stop", stop_then_survive)
+    c = world.comparison()
+    with pytest.raises(runner.ChildrenSurvived) as survived:
+        runner.run_queue(c, world.seams())
+    assert survived.value.stop == "uniform_s42: the runner failed: ChildrenSurvived: process 7 survived a kill for 30 s"
+    assert [r["arm"] for r in _records(c)] == ["uniform"] and world.trainer_starts == 1
+    assert json.loads((c.work_dir / "status.json").read_text(encoding="utf-8"))["queue_stop"] == survived.value.stop
+
+
+def test_a_launch_whose_child_outlives_its_kill_writes_its_report_and_says_so(world, monkeypatch):
+    real_stop = runner._Children.stop
+
+    def stop_then_survive(self):
+        real_stop(self)
+        raise runner.ChildrenSurvived("process 7 survived a kill for 30 s")
+
+    monkeypatch.setattr(runner._Children, "stop", stop_then_survive)
+    c = world.comparison()
+    outcome = launch.run(c, world.seams(), report_only=False)
+    assert outcome.survived == "process 7 survived a kill for 30 s"
+    assert outcome.code == 1 and outcome.stop.startswith("uniform_s42: the runner failed")
+    assert outcome.report["queue_stop"] == outcome.stop
+
+
 def test_a_card_that_cant_be_told_apart_refuses_the_run(world):
     c, stop = _run_all(world, card_problem="2 cards: name one")
     assert stop == "uniform_s42: before the run: 2 cards: name one"

@@ -653,6 +653,13 @@ def _pinned(affinity: tuple[int, ...] | None):
         me.cpu_affinity(before)
 
 
+class ChildrenSurvived(RuntimeError):
+    """A backend or trainer outlived its kill: nothing more may start beside it on this machine.
+    ``stop`` is the queue's stop once the queue has recorded the run."""
+
+    stop: str | None = None
+
+
 class _Children:
     """The backend and trainer, and every process seen under them: each kept on ``affinity`` and
     all killed by ``stop``."""
@@ -698,7 +705,7 @@ class _Children:
             try:
                 proc.wait(timeout=KILL_WAIT_S)
             except subprocess.TimeoutExpired:
-                raise RuntimeError(f"process {proc.pid} survived a kill for {KILL_WAIT_S} s") from None
+                raise ChildrenSurvived(f"process {proc.pid} survived a kill for {KILL_WAIT_S} s") from None
 
 
 def _token_headers() -> dict[str, str]:
@@ -957,7 +964,9 @@ def existing_run(c: Comparison, label: str, folder: Path, requested: dict,
 
 def run_queue(c: Comparison, seams: Seams, prepared: Prepared | None = None) -> str | None:
     """Run the queue to its end or its first stop, holding the work folder (``work_lock``);
-    -> the stop's reason, or None. A work folder another process holds is left untouched."""
+    -> the stop's reason, or None. A work folder another process holds is left untouched. A run
+    whose child outlived its kill is recorded and stops the queue, which then raises
+    ``ChildrenSurvived`` (its ``stop`` set): nothing more may start beside that child."""
     try:
         with work_lock(c):
             return _run_queue(c, seams, prepared)
@@ -975,6 +984,7 @@ def _run_queue(c: Comparison, seams: Seams, prepared: Prepared | None) -> str | 
         status.write(running=None, queue_stop=str(exc))
         return str(exc)
     stop = refused_runs(c, prepared)
+    survived: ChildrenSurvived | None = None
     if stop is None:  # the settings the identities were resolved from, and no others
         isolation.write_settings(prepared.settings, c.work_dir / isolation.ISOLATED_PATHS["MRLN_SETTINGS_PATH"])
     for arm, seed in plan.queue(c) if stop is None else ():
@@ -999,11 +1009,16 @@ def _run_queue(c: Comparison, seams: Seams, prepared: Prepared | None) -> str | 
             record = run_one(c, arm, seed, requested, prepared.manifest, seams, status)
         except Exception as exc:  # noqa: BLE001 - the queue still ends with a verdict, a record and a status
             record = _failed_run(c, arm, seed, exc)
+            if isinstance(exc, ChildrenSurvived):
+                survived = exc
         _append(c, record)
         if record["stopped_for"]:
             stop = f"{label}: {record['stopped_for']}"
             break
     status.write(running=None, queue_stop=stop)
+    if survived is not None:
+        survived.stop = stop
+        raise survived
     return stop
 
 

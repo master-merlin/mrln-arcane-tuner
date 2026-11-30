@@ -28,11 +28,13 @@ from itertools import combinations
 from pathlib import Path
 from typing import Any
 
+from app.engine.components import run_history
+
 METRICS_FILE = "validation_metrics.jsonl"
 SPLIT_FILE = "validation_split.json"
 MIN_IMAGES = 5
 DEFAULT_RESAMPLES = 10000
-FRESH_FOLDER = "resume into a fresh output folder when you mean to compare runs"
+MIXED_HISTORY = "this history was written before a start trimmed it, or its trim failed: compare a run from a folder of its own"
 FLOOR_CAVEAT = "The noise floor is a minimum bar from the seeds given, not a significance test."
 ONE_DRAW = "one noise draw: measurement noise not measured"
 
@@ -214,6 +216,13 @@ def _check_record(path: Path, line: int, record: Any) -> dict[str, Any]:
         band_loss = record.get("band_loss")
         if not isinstance(band_loss, list) or len(band_loss) != bands or not all(_loss_or_null(x) for x in band_loss):
             raise invalid("band_loss doesn't match the band centres")
+    segment = record.get("segment")
+    if segment is not None and (not isinstance(segment, str) or not segment):
+        raise invalid("segment is neither a name nor null")
+    if "lineage" in record:
+        lineage, why = run_history.checked_lineage(record["lineage"])
+        if lineage is None:
+            raise invalid(f"lineage {why}")
     return record
 
 
@@ -255,7 +264,8 @@ def _not_a_split(split: Any) -> str | None:
 
 
 def load_run(arm: str, folder: str | Path) -> Run:
-    """Read one run's two files; refuse a history whose steps repeat or go back."""
+    """Read one run's two files; refuse a history whose steps repeat or go back, or with a
+    record that the last record's lineage doesn't admit (another branch, or another training)."""
     folder = Path(folder).resolve()
     run = Run(arm=arm, folder=folder, split_text=_read(folder / SPLIT_FILE))
     try:
@@ -268,6 +278,7 @@ def load_run(arm: str, folder: str | Path) -> Run:
     path = run.metrics_path
     last: int | None = None
     grid: list[float] | None = None
+    lines: dict[int, int] = {}
     for line, text in enumerate(_read(path).splitlines(), start=1):
         if not text.strip():
             continue
@@ -278,17 +289,23 @@ def load_run(arm: str, folder: str | Path) -> Run:
         step = record["step"]
         if last is not None and step <= last:
             what = f"repeats step {step}" if step in run.records else f"goes back to step {step} after step {last}"
-            raise Refusal(
-                f"{path}: line {line} {what}. A resume into the same folder appends to its history, "
-                f"and no record says which training it came from; {FRESH_FOLDER}."
-            )
+            raise Refusal(f"{path}: line {line} {what}; {MIXED_HISTORY}.")
         if grid is not None and record["band_centres"] != grid:
             raise Refusal(f"{path}: step {step} has other band centres than the steps before it (a mixed band grid).")
         grid = record["band_centres"]
         run.records[step] = record
+        lines[step] = line
         last = step
     if not run.records:
         raise Unreadable(f"{path}: no validation records")
+    if "lineage" in run.records[last]:
+        lineage, _ = run_history.checked_lineage(run.records[last]["lineage"])
+        for step, record in run.records.items():
+            if not run_history.admits(lineage, None, record):
+                raise Refusal(
+                    f"{path}: line {lines[step]} (step {step}) was not written on the branch of the last "
+                    "record: another branch of this training, or another training."
+                )
     return run
 
 
@@ -614,6 +631,7 @@ def compare(
                 "version": _version(run.records[step]),
                 "train_seed": run.records[step].get("train_seed"),
                 "noise_draws": run.records[step].get("noise_draws", 1),
+                "segment": run.records[step].get("segment"),
             }
             for run in loaded
         ],

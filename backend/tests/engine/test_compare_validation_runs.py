@@ -112,7 +112,7 @@ def test_a_history_that_repeats_or_goes_back_exits_two(tmp_path, capsys, steps, 
     assert cli.main(_args(("uniform", a), ("radc", b))) == 2
     err = capsys.readouterr().err
     assert f"{a / vc.METRICS_FILE}: {where}" in err
-    assert "resume into a fresh output folder" in err
+    assert "compare a run from a folder of its own" in err
 
 
 def test_a_run_without_an_arm_name_is_a_usage_error(tmp_path):

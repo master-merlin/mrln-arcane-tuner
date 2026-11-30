@@ -12,6 +12,7 @@ the queue by name. Nothing is deleted: a partial run is moved aside.
 from __future__ import annotations
 
 import datetime
+import functools
 import hashlib
 import contextlib
 import json
@@ -34,6 +35,7 @@ from typing import Any
 import port_resolver
 import psutil
 import restart_launcher
+import yaml
 
 from app.core.container_config import auth_token
 from app.core.db.engine import DatabaseEngine
@@ -298,12 +300,49 @@ def _mask_rebuild(c: Comparison, seams: Seams, base: dict) -> Callable[[Path], N
     return lambda target: seams.rebuild_masks(target, opacity, env)
 
 
+_DEFINITION_FOLDERS = (BACKEND / "app" / "engine" / "models" / "definitions",
+                       *sorted((BACKEND / "app" / "engine" / "models" / "families").glob("*/definitions")))
+
+
+@functools.cache
+def _definition_families() -> dict[str, str]:
+    """Each definition id -> its family, from the definition files the registry loads
+    (``ModelRegistry.load_definitions``), read here without importing the engine or its log."""
+    out: dict[str, str] = {}
+    for folder in _DEFINITION_FOLDERS:
+        for path in sorted(folder.glob("*.y*ml")) if folder.is_dir() else ():
+            try:
+                given = yaml.safe_load(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, yaml.YAMLError):
+                continue  # the registry skips it too; the facts child says what is wrong
+            if isinstance(given, dict) and isinstance(given.get("id"), str) and isinstance(given.get("family"), str):
+                out[given["id"]] = given["family"]
+    return out
+
+
+def definition_family(definition_id: str) -> str | None:
+    """The family ``definition_id``'s definition file names, or None when no file names it."""
+    return _definition_families().get(definition_id)
+
+
+def _family_refused(c: Comparison, family: str | None) -> None:
+    raise ConfigError(f"the reference job {c.reference_job} trains the family {family!r}, not {c.family!r}")
+
+
+def _check_family(c: Comparison, family: str | None) -> None:
+    """A reference job of another family than the comparison's is refused; a definition no file
+    names is left to the facts child."""
+    if c.family is not None and family is not None and family != c.family:
+        _family_refused(c, family)
+
+
 def prepare(c: Comparison, seams: Seams, copy: bool) -> Prepared:
     """Read the reference job and the user's settings, ask the product for its facts (which refuse
     a definition no comparison can train, and a family other than the comparison's), then copy (or, without ``copy``, only hash) the dataset
     and resolve every run's requested identity. The settings copy is written later
     (``run_queue``), once no finished run is refused."""
     base, definition_id = read_reference(seams.user_db, c.reference_job)
+    _check_family(c, definition_family(definition_id))  # before the facts child starts or writes anything
     settings = isolation.read_settings(seams.user_settings)
     dataset = plan.run_dataset(base, c)
     source = source_dataset(seams.user_db, dataset)
@@ -317,9 +356,8 @@ def prepare(c: Comparison, seams: Seams, copy: bool) -> Prepared:
                 c, root / isolation.ISOLATED_PATHS["MRLN_DB_PATH"] / "facts.db", root=root), context)
     if int(facts["api_port"]) != c.port:
         raise ConfigError(f"the trainer's loopback calls would go to port {facts['api_port']}, not {c.port}")
-    if c.family is not None and facts.get("family") != c.family:
-        raise ConfigError(f"the reference job {c.reference_job} trains the family {facts.get('family')!r}, "
-                          f"not {c.family!r}")
+    if c.family is not None and facts.get("family") != c.family:  # the child answers for every definition
+        _family_refused(c, facts.get("family"))
     manifest = isolation.copy_dataset(source, c.work_dir, copy=copy,
                                       rebuild=_mask_rebuild(c, seams, base) if copy else None,
                                       recipe=isolation.mask_recipe(_mask_opacity(base)))

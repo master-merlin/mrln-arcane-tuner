@@ -1452,6 +1452,30 @@ def test_the_folder_lock_is_reentrant_in_its_own_process(world):
 
 
 @pytest.mark.parametrize("copy", [False, True])
+def test_a_reference_job_of_another_family_is_refused_before_the_facts_child(world, copy):
+    world.add_job("job-x", "sdxl_base_1.0", "sdxl")
+    c = world.comparison(reference_job="job-x", family=FAMILY_2)
+
+    def facts(*args, **kwargs):
+        raise AssertionError("the facts child was asked")
+
+    with pytest.raises(plan.ConfigError) as refused:
+        runner.prepare(c, world.seams(facts=facts), copy=copy)
+    assert str(refused.value) == f"the reference job job-x trains the family 'sdxl', not '{FAMILY_2}'"
+    assert not c.work_dir.exists()
+
+
+def test_every_definition_names_the_family_the_registry_gives_it():
+    from app.engine.models.registry import ModelRegistry, registry
+
+    registry.load_definitions(ModelRegistry._central_definitions_dir())
+    assert ModelRegistry._definitions
+    for definition_id, definition in ModelRegistry._definitions.items():
+        assert runner.definition_family(definition_id) == definition.family, definition_id
+    assert runner.definition_family("no-such-definition") is None
+
+
+@pytest.mark.parametrize("copy", [False, True])
 def test_a_reference_job_of_another_family_is_refused_on_every_path(world, copy):
     c = world.comparison(family=FAMILY_2)
     with pytest.raises(plan.ConfigError) as refused:

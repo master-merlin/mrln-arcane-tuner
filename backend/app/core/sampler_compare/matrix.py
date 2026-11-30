@@ -93,8 +93,11 @@ def load_matrix(path: Path) -> Matrix:
     families = []
     for entry, family in zip(entries, seen, strict=True):
         job = entry["reference_job"]
-        c = plan.comparison_from(_family_given(name, settings, entry, family, work_dir), f"{path} family {family}",
-                                 base_dir)
+        try:
+            c = plan.comparison_from(_family_given(name, settings, entry, family, work_dir), "its comparison",
+                                     base_dir)
+        except ConfigError as exc:  # every refusal names the family it is about
+            raise ConfigError(f"{path} family {family}: {exc}") from None
         families.append(Family(family, job, c if job is not None else None))
     return Matrix(name, tuple(families), settings, work_dir)
 

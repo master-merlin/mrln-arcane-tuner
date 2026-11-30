@@ -570,9 +570,12 @@ seeds, steps, validation, port and limits are shared. Each family gets one
 verdict: `candidate` when an arm beats the family default by more than the noise
 floor, `default kept`, `no verdict` with its reason (a run that stopped, a refused
 run, a reference job of another family), or `unsupported` when it has no reference
-job. A family that stops does not stop the others. `family_matrix.txt` in the work
-folder (`backend\outputs\sampler_compare_matrix\<name>`) lists the candidates, every
-negative result with each arm's reason and gap, and the unsupported families;
+job. A family that stops does not stop the others, unless a process of its runs
+outlives its kill: then the families after it start nothing and get `no verdict`
+with that reason. `family_matrix.txt` in the work folder
+(`backend\outputs\sampler_compare_matrix\<name>`) lists the candidates, every
+negative result (`default kept`) with each arm's reason and gap, every `no verdict`
+with its reason and the arm lines its report holds, and the unsupported families;
 `family_matrix.json` holds the same rows. Started again, the matrix trains only the
 runs not yet finished. Each family's own folder, `families\<family>`, is an
 ordinary comparison folder: a comparison file with the same settings, the name

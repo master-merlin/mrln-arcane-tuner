@@ -12,7 +12,8 @@ family may set its own ``dataset``, ``global_triggerword`` and ``steps``.
 
 Every family runs as its own comparison (see ``compare_samplers.py``) in
 ``<work folder>/families/<family>``, after the one before it ended; a family that stops is
-recorded and the next one runs. Each family gets one verdict: ``candidate`` (an arm beats the
+recorded and the next one runs (unless a process of its runs outlived its kill: then the families
+after it start nothing and get ``no verdict`` with that reason). Each family gets one verdict: ``candidate`` (an arm beats the
 family default by more than the noise floor), ``default kept``, ``no verdict`` (with its reason)
 or ``unsupported`` (no reference job). ``family_matrix.json`` and ``family_matrix.txt`` in the
 work folder list them all, negative results included. Started again, the matrix trains only
@@ -81,6 +82,9 @@ def main(argv: list[str] | None = None, seams: runner.Seams | None = None) -> in
         code, headline = matrix_report.run_and_write(m, seams_for, args.report_only)
     except runner.WorkFolderBusy as exc:
         _say(f"stopped: {exc}")
+        return 1
+    except Exception as exc:  # noqa: BLE001 - the reason, never a traceback
+        _say(f"stopped: {type(exc).__name__}: {exc}")
         return 1
     _say(headline)
     _say(f"report: {m.work_dir / matrix_report.TEXT_FILE}")

@@ -5,7 +5,7 @@ import sys
 
 import pytest
 
-from app.core.sampler_compare import matrix, plan
+from app.core.sampler_compare import matrix, matrix_report, plan
 from app.core.sampler_compare.telemetry import Card
 from app.engine.models.registry import ModelRegistry, registry
 
@@ -136,6 +136,19 @@ def test_a_matrix_start_beside_a_running_one_exits_one_and_writes_nothing(two, c
     finally:
         end(child)
     assert any(line.startswith("stopped: another family matrix is running in") for line in _lines(capsys))
+
+
+def test_a_failure_writing_the_matrix_exits_one_with_the_reason(two, capsys, monkeypatch):
+    def locked(m, rows):
+        raise PermissionError(13, "family_matrix.json is locked")
+
+    monkeypatch.setattr(matrix_report, "write_matrix", locked)
+    path = two.matrix()
+    two.place_matrix(path)
+    assert cli.main([str(path)], seams=no_children(two)) == 1
+    captured = capsys.readouterr()
+    assert captured.out.splitlines()[-1] == "stopped: PermissionError: [Errno 13] family_matrix.json is locked"
+    assert "Traceback" not in captured.out + captured.err
 
 
 # ── The example ─────────────────────────────────────────────────────────────

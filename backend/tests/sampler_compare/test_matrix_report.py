@@ -6,7 +6,7 @@ import sys
 
 import pytest
 
-from app.core.sampler_compare import isolation, matrix, matrix_report, plan, runner
+from app.core.sampler_compare import isolation, matrix, matrix_report, plan, report, runner
 
 from .conftest import DEFINITION, DEFINITION_2, FAMILY, FAMILY_2, tree
 
@@ -109,14 +109,31 @@ def test_the_matrix_report_lists_candidates_negative_results_and_unsupported(tmp
     lines = text.splitlines()
     assert lines[0] == "Family matrix cmp: 1 candidate, 1 default kept, 1 no verdict, 1 unsupported"
     negative = lines.index("Negative results:")
+    undecided = lines.index("No verdict:")
     unsupported = lines.index("Unsupported:")
-    assert lines.index("Candidates:") < negative < unsupported
-    section = lines[negative + 1:unsupported]
+    assert lines.index("Candidates:") < negative < undecided < unsupported
+    section = lines[negative + 1:undecided]
     assert any(line.startswith("  moss_image") and "default kept" in line for line in section)
     assert f"    seeded: not a candidate ({_WITHIN}, gap +0.00010)" in section
     assert f"    ctrl: not a candidate ({_WITHIN}, gap +0.00010)" in section
-    assert any(line.startswith("  wan") and "ctrl_s42: the trainer exited with 1" in line for line in section)
+    assert lines[undecided + 1:unsupported] == [f"  wan ({DEFINITION}): no verdict: ctrl_s42: the trainer exited with 1", ""]
     assert lines[unsupported + 1] == "  sdxl: no reference job"
+
+
+def test_a_family_whose_queue_stopped_after_a_candidate_arm_shows_under_no_verdict_with_its_arms(tmp_path):
+    arms = {"seeded": {"verdict": "candidate", "reason": "beats", "gap": -0.02},
+            "ctrl": {"verdict": "no verdict", "reason": "ctrl_s43 did not finish", "gap": None}}
+    rows = [_row("flux3", "no verdict", "ctrl_s43: the trainer exited with 1", arms)]
+    m = _matrix(tmp_path)
+    matrix_report.write_matrix(m, rows)
+    out, text = _read(m)
+    lines = text.splitlines()
+    undecided = lines.index("No verdict:")
+    section = lines[undecided + 1:lines.index("Unsupported:")]
+    assert section[0] == f"  flux3 ({DEFINITION}): no verdict: ctrl_s43: the trainer exited with 1"
+    assert section[1:-1] == report.arm_lines(arms, "    ") and len(section) == 4
+    assert lines[lines.index("Negative results:") + 1] == "  none"
+    assert out["families"] == rows
 
 
 def test_an_empty_section_says_none(tmp_path):

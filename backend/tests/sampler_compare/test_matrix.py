@@ -74,6 +74,13 @@ def test_a_matrix_name_too_long_for_its_longest_family_is_refused_naming_the_lim
                                                                     "reference_job": None}])).name == "m" * 47
 
 
+def test_a_refusal_of_a_familys_comparison_names_the_family(two):
+    path = two.matrix(families=_families(steps=0))
+    with pytest.raises(plan.ConfigError) as refused:
+        matrix.load_matrix(path)
+    assert str(refused.value) == f"{path} family {FAMILY_2}: steps must be a positive integer, not 0"
+
+
 def test_a_shared_key_is_checked_even_when_no_family_has_a_reference_job(two):
     _refused(two, "two or more seeds", seeds=[42], families=[{"family": FAMILY, "reference_job": None}])
 

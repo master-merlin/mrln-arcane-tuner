@@ -1,6 +1,6 @@
 """The family matrix's files: ``family_matrix.json`` (one row per family, in config order) and
-``family_matrix.txt``, which lists the candidates, every negative result and every unsupported
-family, each section printed even when it is empty."""
+``family_matrix.txt``, which lists the candidates, every negative result (``default kept``),
+every ``no verdict`` and every unsupported family, each section printed even when it is empty."""
 from __future__ import annotations
 
 import datetime
@@ -32,19 +32,20 @@ def headline(out: dict) -> str:
 def text(out: dict) -> str:
     """``family_matrix.txt`` from what ``family_matrix.json`` holds."""
     rows = out["families"]
-    candidates, negative, unsupported = [], [], []
+    candidates, negative, undecided, unsupported = [], [], [], []
     for row in rows:
         if row["verdict"] == matrix.CANDIDATE:
             candidates += [_family_line(row), *report.arm_lines(row["arms"], "    ")]
         elif row["verdict"] == matrix.DEFAULT_KEPT:
             negative += [_family_line(row), *report.arm_lines(row["arms"], "    ")]
         elif row["verdict"] == matrix.NO_VERDICT:
-            negative.append(_family_line(row))
+            undecided += [_family_line(row), *report.arm_lines(row["arms"], "    ")]
         else:
             unsupported.append(f"  {row['family']}: {row['reason']}")
     lines = [headline(out), ""]
     lines += _section("Candidates:", candidates)
     lines += _section("Negative results:", negative)
+    lines += _section("No verdict:", undecided)
     lines += _section("Unsupported:", unsupported)
     lines += _section("Reports:", [f"  {row['family']}: {row['report']}" for row in rows if row["report"]])
     return "\n".join(lines)

@@ -244,6 +244,73 @@ def test_a_child_past_its_time_is_ended_with_everything_it_started(tmp_path):
         time.sleep(0.1)
 
 
+_SPAWNS_A_DETACHED_PROCESS = (
+    "import os, pathlib, subprocess, sys, time\n"
+    "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], stdin=subprocess.DEVNULL,\n"
+    "                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+    "pathlib.Path(sys.argv[1]).write_text(f'{os.getpid()} {g.pid}')\n"
+    "time.sleep(120)\n")
+
+
+def _denied(self, recursive=False):
+    raise psutil.AccessDenied(self.pid)
+
+
+def _end(pids_file):
+    """Every process the test child wrote down, ended."""
+    if pids_file.exists():
+        processes = []
+        for pid in pids_file.read_text().split():
+            try:
+                processes.append(psutil.Process(int(pid)))
+            except psutil.Error:
+                pass
+        facts.kill_all(processes, 10)
+
+
+def test_a_tree_that_cant_be_listed_says_so_and_a_gone_one_does_not(monkeypatch):
+    me, unlisted = os.getpid(), set()
+    assert [p.pid for p in facts.tree(me, unlisted)][:1] == [me] and unlisted == set()
+    monkeypatch.setattr(psutil.Process, "children", _denied)
+    assert [p.pid for p in facts.tree(me, unlisted)] == [me] and unlisted == {me}
+    gone = subprocess.Popen([sys.executable, "-c", "pass"])
+    gone.wait(timeout=30)
+    unlisted.clear()
+    assert facts.tree(gone.pid, unlisted) == [] and unlisted == set()
+    monkeypatch.setattr(psutil, "Process", lambda pid: _denied(type("P", (), {"pid": pid})()))
+    assert facts.tree(me, unlisted) == [] and unlisted == {me}
+
+
+@pytest.mark.parametrize("listed", [False, True], ids=["children-unlisted", "children-listed"])
+def test_a_child_past_its_time_whose_children_cant_be_listed_is_a_survivor(tmp_path, monkeypatch, listed):
+    """A process under the child that holds none of its pipes: when the child's children can't be
+    listed, its end can't be shown, and the child is a survivor; when they can, all are killed."""
+    pids = tmp_path / "pids.txt"
+    if not listed:
+        monkeypatch.setattr(psutil.Process, "children", _denied)
+    run = lambda: facts.run_child([sys.executable, "-c", _SPAWNS_A_DETACHED_PROCESS, str(pids)],  # noqa: E731
+                                  dict(os.environ), timeout_s=8, what="the test child")
+    try:
+        if listed:
+            with pytest.raises(subprocess.TimeoutExpired):
+                run()
+        else:
+            with pytest.raises(facts.ChildrenSurvived,
+                               match=r"^the test child passed its 8 s and the processes under process \d+ could "
+                                     r"not be listed: their end after the kill is unverified$"):
+                run()
+    finally:
+        monkeypatch.undo()
+        if not listed:
+            _end(pids)
+    if listed:
+        started = [int(pid) for pid in pids.read_text().split()]
+        deadline = time.monotonic() + 10
+        while not all(_gone(pid) for pid in started):
+            assert time.monotonic() < deadline, f"still alive: {started}"
+            time.sleep(0.1)
+
+
 def test_a_child_past_its_time_that_survives_its_kill_raises_children_survived(tmp_path, monkeypatch):
     real_kill_all = facts.kill_all
     seen = []

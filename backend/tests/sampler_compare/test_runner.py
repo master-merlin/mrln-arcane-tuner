@@ -460,7 +460,7 @@ class _Unkillable:
 
 
 def test_a_child_that_outlives_its_kill_raises_children_survived(monkeypatch):
-    monkeypatch.setattr(runner.facts_module, "tree", lambda pid: [])
+    monkeypatch.setattr(runner.facts_module, "tree", lambda pid, unlisted=None: [])
     monkeypatch.setattr(runner.facts_module, "kill_all", lambda processes, wait_s: None)
     children = runner._Children()
     children.procs.append(_Unkillable())
@@ -488,7 +488,7 @@ class _Surviving:
 
 
 def test_a_descendant_that_outlives_its_kill_raises_children_survived_though_its_parent_ended(monkeypatch):
-    monkeypatch.setattr(runner.facts_module, "tree", lambda pid: [])
+    monkeypatch.setattr(runner.facts_module, "tree", lambda pid, unlisted=None: [])
     monkeypatch.setattr(runner.facts_module, "kill_all", lambda processes, wait_s: [_Surviving()])
     children = runner._Children()
     children.procs.append(_Exited())
@@ -519,7 +519,7 @@ class _Inspected:
     ids=["access-denied", "gone", "zombie"],
 )
 def test_a_descendant_that_cant_be_inspected_after_its_kill_counts_as_a_survivor(monkeypatch, status, survives):
-    monkeypatch.setattr(runner.facts_module, "tree", lambda pid: [])
+    monkeypatch.setattr(runner.facts_module, "tree", lambda pid, unlisted=None: [])
     monkeypatch.setattr(runner.facts_module, "kill_all", lambda processes, wait_s: [_Inspected(status)])
     children = runner._Children()
     children.procs.append(_Exited())
@@ -528,6 +528,63 @@ def test_a_descendant_that_cant_be_inspected_after_its_kill_counts_as_a_survivor
             children.stop()
     else:
         children.stop()
+
+
+_SPAWNS_THEN_ENDS = (
+    "import os, pathlib, subprocess, sys, time\n"
+    "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], stdin=subprocess.DEVNULL,\n"
+    "                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+    "pathlib.Path(sys.argv[1]).write_text(f'{os.getpid()} {g.pid}')\n"
+    "while not pathlib.Path(sys.argv[2]).exists():\n"
+    "    time.sleep(0.05)\n")
+
+
+def _children_denied(self, recursive=False):
+    raise psutil.AccessDenied(self.pid)
+
+
+def _wait_for(path, deadline_s=30):
+    deadline = time.monotonic() + deadline_s
+    while not (path.exists() and len(path.read_text().split()) == 2):
+        assert time.monotonic() < deadline, f"no {path}"
+        time.sleep(0.05)
+
+
+@pytest.mark.parametrize("listed", [False, True], ids=["children-unlisted", "children-listed"])
+def test_a_run_child_whose_children_couldnt_be_listed_is_a_survivor_after_it_ended(tmp_path, monkeypatch, listed):
+    """A backend or trainer that started a process (holding none of its pipes) and then ended: when
+    its children could not be listed, their end can't be shown and the stop raises; when they were
+    listed, the stop kills them and returns."""
+    pids, go = tmp_path / "pids.txt", tmp_path / "go"
+    children = runner._Children()
+    with open(tmp_path / "child.log", "w", encoding="utf-8") as log:
+        proc = children.start([sys.executable, "-c", _SPAWNS_THEN_ENDS, str(pids), str(go)], dict(os.environ), log)
+        try:
+            _wait_for(pids)
+            with monkeypatch.context() as patched:
+                if not listed:
+                    patched.setattr(psutil.Process, "children", _children_denied)
+                children.note(proc)
+            go.write_text("", encoding="utf-8")
+            proc.wait(timeout=30)  # the backend or trainer itself ended
+            if listed:
+                children.stop()
+                started = [int(pid) for pid in pids.read_text().split()]
+                assert runner.facts_module.still_running(
+                    [p for p in children.seen.values() if p.pid in started]) == []
+            else:
+                with pytest.raises(runner.ChildrenSurvived,
+                                   match=f"^the processes under process {proc.pid} could not be listed: their end "
+                                         "after the kill is unverified$"):
+                    children.stop()
+        finally:
+            leftover = []
+            for pid in (pids.read_text().split() if pids.exists() else ()):
+                try:
+                    leftover.append(psutil.Process(int(pid)))
+                except psutil.Error:
+                    pass
+            runner.facts_module.kill_all(leftover, 10)
 
 
 def test_a_queue_whose_child_outlives_its_kill_records_the_run_and_raises(world, monkeypatch):

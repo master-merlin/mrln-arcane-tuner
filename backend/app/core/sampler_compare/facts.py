@@ -348,22 +348,40 @@ def still_running(processes: list[psutil.Process]) -> list[psutil.Process]:
     return out
 
 
-def survived_kill(processes: list, wait_s: float) -> str:
-    """The reason ``ChildrenSurvived`` gives for ``processes`` outliving a kill."""
-    pids = ", ".join(str(p.pid) for p in processes)
-    return f"process{'es' if len(processes) > 1 else ''} {pids} survived a kill for {wait_s:g} s"
+def survived_kill(processes: list, wait_s: float, unlisted: set[int] | frozenset[int] = frozenset()) -> str:
+    """The reason ``ChildrenSurvived`` gives for ``processes`` outliving a kill, and for the roots in
+    ``unlisted``, whose processes could not be listed, so that their end can't be shown."""
+    parts = []
+    if processes:
+        pids = ", ".join(str(p.pid) for p in processes)
+        parts.append(f"process{'es' if len(processes) > 1 else ''} {pids} survived a kill for {wait_s:g} s")
+    if unlisted:
+        roots = ", ".join(str(pid) for pid in sorted(unlisted))
+        parts.append(f"the processes under process{'es' if len(unlisted) > 1 else ''} {roots} could not be "
+                     "listed: their end after the kill is unverified")
+    return "; ".join(parts)
 
 
-def tree(pid: int) -> list[psutil.Process]:
-    """The process ``pid`` and everything under it, as far as it still runs (and can be listed:
-    a root whose children can't be listed is still given, to be killed and waited for)."""
+def tree(pid: int, unlisted: set[int] | None = None) -> list[psutil.Process]:
+    """The process ``pid`` and everything under it that could be listed. A root shown gone gives
+    nothing; a root that can't be opened, or whose children can't be listed, is added to
+    ``unlisted`` (what it started can't be shown ended), and the root itself is still given when
+    it could be opened, to be killed and waited for."""
     try:
         root = psutil.Process(pid)
+    except psutil.NoSuchProcess:
+        return []
     except psutil.Error:
+        if unlisted is not None:
+            unlisted.add(pid)
         return []
     try:
         return [root, *root.children(recursive=True)]
+    except psutil.NoSuchProcess:  # the root ended while listed
+        return [root]
     except psutil.Error:
+        if unlisted is not None:
+            unlisted.add(pid)
         return [root]
 
 
@@ -371,22 +389,24 @@ def run_child(argv: list[str], env: dict[str, str], timeout_s: float,
               what: str = "a child") -> tuple[int, str, str]:
     """(exit code, stdout, stderr) of ``argv``; past ``timeout_s`` it and every process under it
     are killed and ``subprocess.TimeoutExpired`` raises, or, when one of them outlives the kill
-    (still running, or still holding the pipes), ``ChildrenSurvived`` naming ``what``."""
+    (still running, still holding the pipes, or under it unlisted: ``tree``), ``ChildrenSurvived``
+    naming ``what``."""
     proc = subprocess.Popen(argv, cwd=BACKEND, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, encoding="utf-8", errors="replace")
     try:
         out, err = proc.communicate(timeout=timeout_s)
     except subprocess.TimeoutExpired as expired:
-        alive = kill_all(tree(proc.pid), KILL_WAIT_S)
+        unlisted: set[int] = set()
+        alive = kill_all(tree(proc.pid, unlisted), KILL_WAIT_S)
         held = False
         try:
             proc.communicate(timeout=KILL_WAIT_S)
         except subprocess.TimeoutExpired:
             held = True  # something under it still holds the pipes
         alive = still_running(alive) or ([proc] if held else [])
-        if alive:
+        if alive or unlisted:
             raise ChildrenSurvived(f"{what} passed its {timeout_s:g} s and "
-                                   f"{survived_kill(alive, KILL_WAIT_S)}") from None
+                                   f"{survived_kill(alive, KILL_WAIT_S, unlisted)}") from None
         raise expired from None
     return proc.returncode, out, err
 

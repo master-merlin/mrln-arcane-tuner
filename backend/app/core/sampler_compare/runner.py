@@ -702,6 +702,7 @@ class _Children:
         self.affinity = sorted(affinity) if affinity else None
         self.procs: list[subprocess.Popen] = []
         self.seen: dict[int, psutil.Process] = {}
+        self.unlisted: set[int] = set()  # roots whose processes could not be listed once: never verified ended
 
     def start(self, argv: list[str], env: dict, log) -> subprocess.Popen:
         with _pinned(self.affinity):
@@ -711,8 +712,9 @@ class _Children:
         return proc
 
     def note(self, proc: subprocess.Popen) -> None:
-        """Every process under ``proc`` is remembered and, with an affinity, put on it."""
-        for p in facts_module.tree(proc.pid):  # empty when gone: what it started was noted earlier
+        """Every process under ``proc`` is remembered and, with an affinity, put on it; a listing
+        that fails is remembered too (``unlisted``)."""
+        for p in facts_module.tree(proc.pid, self.unlisted):  # empty when gone: what it started was noted earlier
             p = self.seen.setdefault(p.pid, p)
             if self.affinity:
                 try:
@@ -733,7 +735,8 @@ class _Children:
 
     def stop(self) -> None:
         """Kill every process seen; raise ``ChildrenSurvived`` when any of them, the backend and
-        trainer or a process under them, still runs after the kill."""
+        trainer or a process under them, still runs after the kill, or when the processes under one
+        of them could not be listed (their end can't be shown)."""
         for proc in self.procs:
             self.note(proc)
         alive = facts_module.kill_all(list(self.seen.values()), KILL_WAIT_S) or []
@@ -745,8 +748,8 @@ class _Children:
                 unended.append(proc)
         alive = facts_module.still_running(alive)  # those that ended while the backend and trainer were waited for
         survivors = unended + [p for p in alive if p.pid not in {proc.pid for proc in unended}]
-        if survivors:
-            raise ChildrenSurvived(facts_module.survived_kill(survivors, KILL_WAIT_S))
+        if survivors or self.unlisted:
+            raise ChildrenSurvived(facts_module.survived_kill(survivors, KILL_WAIT_S, self.unlisted))
 
 
 def _token_headers() -> dict[str, str]:

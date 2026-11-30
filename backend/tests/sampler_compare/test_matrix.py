@@ -328,6 +328,33 @@ def test_a_descendant_that_outlives_its_kill_ends_the_walk_though_its_parent_end
     assert not (m.work_dir / matrix.FAMILIES_FOLDER / FAMILY_2).exists()
 
 
+def _children_denied(self, recursive=False):
+    raise psutil.AccessDenied(self.pid)
+
+
+def test_a_run_whose_childrens_children_cant_be_listed_ends_the_walk(two, monkeypatch):
+    monkeypatch.setattr(psutil.Process, "children", _children_denied)
+    m = matrix.load_matrix(two.matrix())
+    rows = matrix.run_matrix(m, _seams_for(two), report_only=False)
+    assert two.backend_starts == 1 and two.trainer_starts == 1  # no later arm, no later family
+    assert _verdicts(rows) == ["no verdict", "no verdict"]
+    assert "could not be listed" in rows[0]["reason"]
+    # Neither the backend's nor the trainer's processes could be listed: both are named.
+    assert rows[1]["reason"].startswith("not started: the processes under processes ")
+    assert not (m.work_dir / matrix.FAMILIES_FOLDER / FAMILY_2).exists()
+
+
+@pytest.mark.parametrize("which", ["facts", "prefetch"])
+def test_a_preparation_child_whose_children_cant_be_listed_ends_the_walk(two, monkeypatch, which):
+    _preparation_child_times_out(monkeypatch, survives=False)  # killed, and its pipes closed
+    monkeypatch.setattr(psutil.Process, "children", _children_denied)
+    m = matrix.load_matrix(two.matrix(allow_downloads=True))
+    rows = matrix.run_matrix(m, _first_family_prepares_in_a_child(two, which), report_only=False)
+    assert two.backend_starts == 0 and two.trainer_starts == 0
+    assert _verdicts(rows) == ["no verdict", "no verdict"]
+    assert "could not be listed" in rows[0]["reason"] and "could not be listed" in rows[1]["reason"]
+
+
 def _dry_run_facts(world, survives):
     """The first family's facts child passes its time and (with ``survives``) outlives its kill;
     -> the families whose facts were asked."""

@@ -17,7 +17,7 @@ from app.engine.components.checkpoints import CheckpointManager
 from app.engine.components.radc_controller.log import read_decisions
 from app.engine.core.pipeline import validation_pass
 from tests.engine import test_radc_controller_lifecycle as lifecycle
-from tests.engine.test_resume_restores_state import _controlled
+from tests.engine.test_resume_restores_state import _controlled, _without_segment
 
 EVERY = 3
 CONFIG = {**lifecycle.ON, "validation_every_n_steps": EVERY}
@@ -79,10 +79,6 @@ def _set_aside(out, name):
 
 def _warnings(trainer):
     return [c.args[0] for c in trainer._log_writer.warning.call_args_list]
-
-
-def _without_segment(lines):
-    return [{k: v for k, v in line.items() if k != "segment"} for line in lines]
 
 
 def test_resuming_an_older_branchs_checkpoint_leaves_no_line_of_the_newer_branch(tmp_path):
@@ -159,20 +155,31 @@ def test_a_resume_of_a_checkpoint_without_a_lineage_keeps_old_lines_by_step_and_
     assert "3 lines" in unchecked[0] and str(tmp_path / VALIDATION) in unchecked[0]
 
 
+FIRST = "a" * 32  # the segment of an earlier start, in hand-written histories
+
+
+def _tagged_histories(out, steps):
+    """Both histories as an earlier start ``FIRST`` left them: a record and a decision per step."""
+    (out / VALIDATION).write_text(
+        "".join(json.dumps({"version": 2, "step": s, "segment": FIRST}) + "\n" for s in steps), encoding="utf-8")
+    (out / CONTROLLER).write_text(
+        "".join(json.dumps({"schema": 1, "step": s, "action": "hold", "segment": FIRST}) + "\n" for s in steps),
+        encoding="utf-8")
+
+
 def test_a_resume_whose_lineage_cannot_be_read_warns_and_sets_the_tagged_lines_aside(tmp_path):
-    first = _start(_Run(tmp_path, keep=(7,)))
-    state_path = tmp_path / "checkpoint-000007" / "training_state.json"
-    state = json.loads(state_path.read_text(encoding="utf-8"))
-    state["lineage"] = 5
-    state_path.write_text(json.dumps(state), encoding="utf-8")
-    run = _start(_resume(tmp_path, 7))
+    _tagged_histories(tmp_path, [0, 3, 6, 9])
+    state_path = _bare_checkpoint(tmp_path, 7, {"lineage": 5}) / "training_state.json"
+    run = _start(_resume(tmp_path, 7, steps=10))
     assert any(str(state_path) in w for w in _warnings(run))
     for name in (VALIDATION, CONTROLLER):
-        assert not [line for line in _lines(tmp_path / name) if line.get("segment") == first._segment]
+        assert not [line for line in _lines(tmp_path / name) if line.get("segment") == FIRST]
 
 
 def test_a_refused_start_trims_nothing(tmp_path):
-    _start(_Run(tmp_path, keep=(7,)))
+    # Steps past the checkpoint's: a start that reached the trim would set them aside.
+    _tagged_histories(tmp_path, [0, 3, 6, 9, 12])
+    _bare_checkpoint(tmp_path, 7, {"lineage": [[FIRST, 0]]})
     before = {name: (tmp_path / name).read_bytes() for name in (VALIDATION, CONTROLLER)}
     refused = _resume(tmp_path, 7)
 

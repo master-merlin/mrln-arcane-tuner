@@ -68,13 +68,12 @@ def _production_sources():
 
 
 def test_every_append_writer_is_declared():
-    found = {name for name, source in _production_sources() if append_opens(source)}
+    sources = dict(_production_sources())
+    found = {name for name, source in sources.items() if append_opens(source)}
     assert found - set(DECLARED) == set(), "an append writer without a verdict: declare it in DECLARED"
     assert set(DECLARED) - found == set(), "a declared writer no longer appends: remove it"
     assert set(HISTORY_WRITERS) == set(HISTORY_FILES)
-    sources = dict(_production_sources())
     for history, writer in HISTORY_WRITERS.items():
-        assert DECLARED[writer] == TRIMMED
         assert f'"{history}"' in sources[writer], f"{writer} doesn't name {history}"
     trimmed = {writer for writer, verdict in DECLARED.items() if verdict == TRIMMED}
     assert trimmed == set(HISTORY_WRITERS.values())

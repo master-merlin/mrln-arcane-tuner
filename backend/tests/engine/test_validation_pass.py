@@ -298,7 +298,6 @@ def test_a_pass_appends_a_line_and_emits_an_event(tmp_path):
 def test_a_record_names_its_start_and_lineage(tmp_path):
     t = _pipeline(tmp_path)
     _run(t, step=0)
-    t._segment = "b" * 32
     t._lineage = [("a" * 32, 0), ("b" * 32, 8)]
     _run(t, step=9)
     lines = [json.loads(line) for line in (tmp_path / "validation_metrics.jsonl").read_text(encoding="utf-8").splitlines()]

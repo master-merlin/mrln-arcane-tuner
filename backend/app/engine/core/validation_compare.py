@@ -217,7 +217,7 @@ def _check_record(path: Path, line: int, record: Any) -> dict[str, Any]:
         if not isinstance(band_loss, list) or len(band_loss) != bands or not all(_loss_or_null(x) for x in band_loss):
             raise invalid("band_loss doesn't match the band centres")
     segment = record.get("segment")
-    if segment is not None and (not isinstance(segment, str) or not segment):
+    if segment is not None and not run_history.is_segment(segment):
         raise invalid("segment is neither a name nor null")
     if "lineage" in record:
         lineage, why = run_history.checked_lineage(record["lineage"])

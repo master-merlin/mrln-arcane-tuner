@@ -14,7 +14,7 @@ each history file keeps only the lines that inherited lineage admits, one per st
    object with an integer ``step``, or the last line cut short, is not admitted.
 2. One per step. Read from the end with a bound starting at ``end``: a record
    survives when ``step < bound`` and sets the bound to its step; a marker survives
-   when ``step < bound`` and sets the bound to ``min(bound, step + 1)``.
+   when ``step < bound`` and sets the bound to ``step + 1``.
 
 Dropped lines are set aside byte for byte in a sibling file before the history is
 replaced; nothing measured is deleted.
@@ -47,6 +47,15 @@ def _is_step(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def is_segment(value: Any) -> bool:
+    """A segment id: a non-empty string."""
+    return isinstance(value, str) and bool(value)
+
+
+def _error(path: str, e: BaseException) -> str:
+    return f"{path}: {type(e).__name__}: {e}"
+
+
 def checked_lineage(value: Any) -> tuple[Lineage | None, str | None]:
     """``(lineage, None)`` for a well-formed stored lineage, else ``(None, why)``."""
     if not isinstance(value, list):
@@ -56,7 +65,7 @@ def checked_lineage(value: Any) -> tuple[Lineage | None, str | None]:
         if not isinstance(entry, (list, tuple)) or len(entry) != 2:
             return None, f"entry {i} is not a [segment, first step] pair"
         segment, first = entry
-        if not isinstance(segment, str) or not segment:
+        if not is_segment(segment):
             return None, f"entry {i} has no segment"
         if not _is_step(first) or first < 0:
             return None, f"entry {i} has no first step of 0 or more"
@@ -74,7 +83,7 @@ def read_lineage(checkpoint_dir: str) -> tuple[Lineage, str | None]:
         with open(state_path, encoding="utf-8") as f:
             state = json.load(f)
     except (OSError, ValueError) as e:
-        return [], f"{state_path}: {type(e).__name__}: {e}"
+        return [], _error(state_path, e)
     if not isinstance(state, dict):
         return [], f"{state_path}: not a JSON object"
     if "lineage" not in state:
@@ -85,16 +94,12 @@ def read_lineage(checkpoint_dir: str) -> tuple[Lineage, str | None]:
     return lineage, None
 
 
-def _segment_of(line: dict) -> Any:
-    return line.get("segment")
-
-
 def admits(lineage: Lineage, end: int | None, line: dict) -> bool:
     """Step 1 of the rule for one parsed line; ``end=None`` leaves the last span open."""
     step = line.get("step")
     if not _is_step(step):
         return False
-    segment = _segment_of(line)
+    segment = line.get("segment")
     if segment is None:
         bound = lineage[0][1] if lineage else end
         return bound is None or step < bound
@@ -112,11 +117,11 @@ def admits(lineage: Lineage, end: int | None, line: dict) -> bool:
 @dataclass(frozen=True)
 class Trim:
     path: str
-    kept: int
-    dropped: int
-    unchecked: int  # kept lines without a segment: their ancestry can't be checked
-    set_aside: str | None
-    error: str | None
+    kept: int = 0
+    dropped: int = 0
+    unchecked: int = 0  # kept lines without a segment: their ancestry can't be checked
+    set_aside: str | None = None
+    error: str | None = None
 
 
 def _parse(raw: bytes) -> dict | None:
@@ -132,21 +137,20 @@ def _parse(raw: bytes) -> dict | None:
 
 
 def _keep_flags(lines: list[bytes], first_step: int, lineage: Lineage) -> tuple[list[bool], int]:
-    parsed = [_parse(raw) for raw in lines]
     keep = [False] * len(lines)
     unchecked = 0
     bound = first_step
     for i in range(len(lines) - 1, -1, -1):
-        line = parsed[i]
+        line = _parse(lines[i])
         if line is None or not admits(lineage, first_step, line):
             continue
         step = line["step"]
         if step >= bound:
             continue
         keep[i] = True
-        if _segment_of(line) is None:
+        if line.get("segment") is None:
             unchecked += 1
-        bound = min(bound, step + 1) if "event" in line else step
+        bound = step + 1 if "event" in line else step
     return keep, unchecked
 
 
@@ -160,18 +164,6 @@ def _set_aside_path(path: str, now: float) -> str:
         candidate = os.path.join(folder, f"{stem}.superseded-{stamp}-{n}.jsonl")
         n += 1
     return candidate
-
-
-def _bytes_writer(data: bytes) -> Callable[[str], None]:
-    def write(tmp: str) -> None:
-        with open(tmp, "wb") as f:
-            f.write(data)
-
-    return write
-
-
-def _error(path: str, e: BaseException) -> str:
-    return f"{path}: {type(e).__name__}: {e}"
 
 
 def trim_history(
@@ -190,37 +182,37 @@ def trim_history(
         with open(path, "rb") as f:
             data = f.read(MAX_HISTORY_BYTES + 1)
     except FileNotFoundError:
-        return Trim(path, 0, 0, 0, None, None)
+        return Trim(path)
     except OSError as e:
-        return Trim(path, 0, 0, 0, None, _error(path, e))
+        return Trim(path, error=_error(path, e))
     if len(data) > MAX_HISTORY_BYTES:
-        return Trim(
-            path, 0, 0, 0, None, f"{path}: larger than {MAX_HISTORY_BYTES} bytes: not trimmed",
-        )
+        return Trim(path, error=f"{path}: larger than {MAX_HISTORY_BYTES} bytes: not trimmed")
 
     lines = data.splitlines(keepends=True)
     keep, unchecked = _keep_flags(lines, first_step, lineage)
     kept = sum(keep)
     dropped = len(lines) - kept
     if dropped == 0:
-        return Trim(path, kept, 0, unchecked, None, None)
+        return Trim(path, kept=kept, unchecked=unchecked)
 
     from app.engine.components.checkpoints import _atomic_write_bytes_file
 
-    kept_bytes = b"".join(raw for raw, k in zip(lines, keep) if k)
-    dropped_bytes = b"".join(raw for raw, k in zip(lines, keep) if not k)
+    def write_lines(tmp: str, wanted: bool) -> None:
+        with open(tmp, "wb") as f:
+            f.writelines(raw for raw, k in zip(lines, keep) if k == wanted)
+
     try:
         set_aside = _set_aside_path(path, clock())
-        _atomic_write_bytes_file(set_aside, _bytes_writer(dropped_bytes))
+        _atomic_write_bytes_file(set_aside, lambda tmp: write_lines(tmp, False))
     except OSError as e:
-        return Trim(path, 0, 0, 0, None, _error(path, e))
+        return Trim(path, error=_error(path, e))
     try:
-        _atomic_write_bytes_file(path, _bytes_writer(kept_bytes))
+        _atomic_write_bytes_file(path, lambda tmp: write_lines(tmp, True))
     except OSError as e:
         # The history stands whole, so its set-aside copy would only repeat it.
         try:
             os.remove(set_aside)
         except OSError:
             pass
-        return Trim(path, 0, 0, 0, None, _error(path, e))
-    return Trim(path, kept, dropped, unchecked, set_aside, None)
+        return Trim(path, error=_error(path, e))
+    return Trim(path, kept, dropped, unchecked, set_aside)

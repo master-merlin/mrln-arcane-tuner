@@ -210,9 +210,11 @@ def run_validation_pass(trainer, split, step: int) -> dict[str, Any]:
             module.training = training
         _restore_random_state(random_state)
 
+    # A pass before a start named itself (outside train()) has no lineage to write.
+    lineage = getattr(trainer, "_lineage", None)
     record = _record(
         step, per_image, bands, time.perf_counter() - started, _run_seed(trainer.config),
-        getattr(trainer, "_segment", None), getattr(trainer, "_lineage", None),
+        lineage[-1][0] if lineage else None, lineage,
     )
     path = os.path.join(trainer.checkpoint_manager.output_dir, "validation_metrics.jsonl")
     with open(path, "a", encoding="utf-8") as metrics:

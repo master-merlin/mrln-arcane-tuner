@@ -691,7 +691,7 @@ class PipelineOptimizationMixin:
         step = int(getattr(self, "global_step", 0))
         # Written by the start, after it trims the log to this branch: written now, the trim
         # would judge it, and a start refused before training would leave it behind.
-        self._radc_resume_event = step
+        self._radc_resume_event = True
         self.logger.info("radc_controller_restored", step=step, version=controller.policy.version)
 
     def _adaptive_step_extras(self) -> dict[str, int]:

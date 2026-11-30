@@ -263,7 +263,12 @@ def _decision_lines(out):
     return [line for line in read_decisions(str(out))[0] if "action" in line]
 
 
-RADC = {"validation_every_n_steps": 3}
+def _without_segment(lines):
+    """Each record without its segment: two starts' records compare equal by content."""
+    return [{k: v for k, v in line.items() if k != "segment"} for line in lines]
+
+
+RADC ={"validation_every_n_steps": 3}
 
 
 def test_a_resumed_controller_decides_as_the_run_that_never_stopped(tmp_path):
@@ -289,11 +294,8 @@ def test_a_resumed_controller_decides_as_the_run_that_never_stopped(tmp_path):
     assert resumed.radc_controller.get_state() == first.radc_controller.get_state()
     _run_with_stop(resumed, None)
 
-    def without_segment(lines):
-        return [{k: v for k, v in line.items() if k != "segment"} for line in lines]
-
-    after = without_segment([d for d in _decision_lines(tmp_path / "unbroken") if d["step"] > 7])
-    tail = without_segment(_decision_lines(tmp_path / "resumed"))
+    after = _without_segment([d for d in _decision_lines(tmp_path / "unbroken") if d["step"] > 7])
+    tail = _without_segment(_decision_lines(tmp_path / "resumed"))
     assert len(tail) == len(after) == 5
     assert tail == after
     assert resumed.radc_controller.get_state() == unbroken.radc_controller.get_state()

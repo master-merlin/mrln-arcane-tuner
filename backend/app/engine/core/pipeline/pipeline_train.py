@@ -658,6 +658,11 @@ class PipelineTrainMixin:
         self.checkpoint_manager.validation_split_content = content
         self.inventory = list(split.training_items)
 
+    @property
+    def _segment(self) -> str:
+        """This start's segment id: the last entry of its lineage, set by ``_begin_run_history``."""
+        return self._lineage[-1][0]
+
     def _begin_run_history(self) -> None:
         """Name this start, and keep in the run's histories only the branch it continues.
 
@@ -677,8 +682,7 @@ class PipelineTrainMixin:
                     "training's starts wrote before it are set aside"
                 )
         first = self.global_step + 1 if self.global_step > 0 else 0
-        self._segment = run_history.new_segment()
-        self._lineage = [*inherited, (self._segment, first)]
+        self._lineage = [*inherited, (run_history.new_segment(), first)]
         self.checkpoint_manager.lineage = self._lineage
 
         output_dir = self.checkpoint_manager.output_dir
@@ -702,11 +706,11 @@ class PipelineTrainMixin:
                         f"another branch or a later step set aside in {trim.set_aside}"
                     )
 
-        step = getattr(self, "_radc_resume_event", None)
-        if step is not None:
+        if getattr(self, "_radc_resume_event", False):
             from app.engine.components.radc_controller.log import append_event
 
-            self._radc_resume_event = None
+            self._radc_resume_event = False
+            step = int(self.global_step)
             reason = append_event(output_dir, {"event": "resume", "step": step}, segment=self._segment)
             if reason:
                 self._radc_job_log(f"RADC controller: the resume at step {step} was not stored: {reason}",
@@ -751,7 +755,7 @@ class PipelineTrainMixin:
         if sampler.latest_policy != policy:
             sampler.set_policy(policy)
         reason = append_decision(self.checkpoint_manager.output_dir, decision, policy,
-                                 segment=getattr(self, "_segment", None))
+                                 segment=self._segment)
         self._radc_job_log(line_for_job_log(decision))
         self.logger.info("radc_controller_decision", step=decision.step, action=decision.action,
                          version=decision.version, reasons=list(decision.reasons))

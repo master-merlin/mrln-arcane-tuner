@@ -153,7 +153,8 @@ def _seeds(definition: Any, arms: dict[str, dict], context: dict) -> tuple[str |
 
 def _arm_refusal(definition: Any, arms: dict[str, dict], context: dict, seeds: dict[str, dict]) -> str | None:
     """The controller's start conditions, then the product's own setup and first draws of each arm
-    with a noise sampler on (the seeded table in place of the directive)."""
+    with a noise sampler on (the seeded table in place of the directive), on the square bucket
+    training makes at the job's first resolution."""
     from app.engine.components.radc_controller.requirements import config_refusal
     from app.engine.core import noise_map
 
@@ -170,7 +171,11 @@ def _arm_refusal(definition: Any, arms: dict[str, dict], context: dict, seeds: d
             config["band_table"] = seeds[arm]["table"]
         # The shell builds the sampler from its config: the band count goes there.
         config["validation_timestep_bands"] = context["bands"]
-        row = noise_map.map_definition(definition, noise_map.SamplerSpec(arm, config), context["resolutions"][0],
+        # The probe checks the sampler's setup and first draws, not the job's resolutions (training
+        # snaps those to its buckets; a seeded arm's table was drawn at each of them already).
+        resolution = noise_map.square_bucket(definition, context["resolutions"][0], steps=1, phases=1,
+                                             bands=context["bands"])
+        row = noise_map.map_definition(definition, noise_map.SamplerSpec(arm, config), resolution,
                                        steps=1, phases=1, bands=context["bands"])
         if row["status"] != "mapped":
             return f"arm {arm}: {row['reason']}"

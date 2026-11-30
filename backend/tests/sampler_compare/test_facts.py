@@ -378,6 +378,15 @@ def test_a_16_band_seeded_arm_is_probed_on_a_16_band_sampler():
         facts.facts_here("moss-image-base", {"own": {}, "explicit": explicit}, CONTEXT)
 
 
+@pytest.mark.parametrize("sampler", [LAB, {"noise_sampler": "two_phase"}])
+def test_an_unseeded_noise_sampler_arm_trains_at_a_resolution_that_is_no_square_bucket(sampler):
+    got = facts.facts_here("moss-image-base", {"own": {}, "lab": sampler}, {**CONTEXT, "resolutions": [1000, 1024]})
+    assert got["arms"]["lab"]["effective"]["noise_sampler"] == sampler["noise_sampler"]
+    # A seeded arm draws its table at every resolution of the job: it keeps the map's refusal.
+    with pytest.raises(ValueError, match="arm seeded: .*no family band table at 1000"):
+        facts.facts_here("moss-image-base", {"own": {}, "seeded": SEEDED}, {**CONTEXT, "resolutions": [1000, 1024]})
+
+
 def test_a_missing_context_or_resolution_falls_back_to_the_schemas():
     from app.engine.core.noise_map import DEFAULT_BANDS, MapOptions
     from app.engine.models.base import BaseTrainingConfig

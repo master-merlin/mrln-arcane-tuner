@@ -300,7 +300,9 @@ def test_a_record_names_its_start_and_lineage(tmp_path):
     _run(t, step=0)
     t._lineage = [("a" * 32, 0), ("b" * 32, 8)]
     _run(t, step=9)
-    lines = [json.loads(line) for line in (tmp_path / "validation_metrics.jsonl").read_text(encoding="utf-8").splitlines()]
+    lines = [
+        json.loads(line) for line in (tmp_path / "validation_metrics.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
     assert "segment" not in lines[0] and "lineage" not in lines[0]
     assert lines[1]["segment"] == "b" * 32
     assert lines[1]["lineage"] == [["a" * 32, 0], ["b" * 32, 8]]

@@ -268,7 +268,7 @@ def _without_segment(lines):
     return [{k: v for k, v in line.items() if k != "segment"} for line in lines]
 
 
-RADC ={"validation_every_n_steps": 3}
+RADC = {"validation_every_n_steps": 3}
 
 
 def test_a_resumed_controller_decides_as_the_run_that_never_stopped(tmp_path):

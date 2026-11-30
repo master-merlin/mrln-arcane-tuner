@@ -3,6 +3,7 @@
 A new append writer fails this test until it is added here: either a history every start trims
 (``run_history.HISTORY_FILES``), or a file that is safe as it is, with the reason.
 """
+
 from __future__ import annotations
 
 import ast

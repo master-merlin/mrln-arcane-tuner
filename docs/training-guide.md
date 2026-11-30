@@ -517,7 +517,7 @@ start of a job, fresh or resumed, first trims `validation_metrics.jsonl` and
 `radc_controller.jsonl` to the branch it continues: the lines written on the way
 to the weights it starts from, one per step, all before its first step. A start
 without a checkpoint keeps none of an earlier history. The other lines are set
-aside, byte for byte, in `<name>.superseded-<date>-<time>.jsonl` beside the file,
+aside, byte for byte, in `<name>.superseded-<date>-<time>Z.jsonl` (UTC) beside the file,
 and the job log says how many and where; nothing measured is deleted. Every new
 line names the start that wrote it (`segment`), and every validation record also
 the starts that led to its weights (`lineage`), which a checkpoint keeps too.

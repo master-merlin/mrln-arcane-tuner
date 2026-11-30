@@ -29,9 +29,7 @@ def _finite_or_null(value: Any) -> Any:
     return value
 
 
-def append_decision(
-    output_dir: str, decision: Decision, policy: BandPolicy, segment: str | None = None
-) -> str | None:
+def append_decision(output_dir: str, decision: Decision, policy: BandPolicy, segment: str | None = None) -> str | None:
     """Appends one line; ``None`` when it is stored, else ``"<path>: <ErrorName>: <text>"``.
 
     ``segment`` names the start of the training that wrote it, when given."""

@@ -3,6 +3,7 @@
 The trainer is the controller's loop stub (CPU, learning rate 0) with a real checkpoint manager on
 one output folder, the real validation pass and its writer; only each image's losses are made up.
 """
+
 from __future__ import annotations
 
 import json
@@ -121,8 +122,9 @@ def test_a_soft_stop_resume_keeps_the_pass_of_its_own_step(tmp_path):
 
 
 def _old_records(path, steps):
-    path.write_text("".join(json.dumps({"version": 2, "step": s, "old": i}) + "\n" for i, s in enumerate(steps)),
-                    encoding="utf-8")
+    path.write_text(
+        "".join(json.dumps({"version": 2, "step": s, "old": i}) + "\n" for i, s in enumerate(steps)), encoding="utf-8"
+    )
 
 
 def test_a_start_without_a_checkpoint_sets_an_old_history_aside(tmp_path):
@@ -137,8 +139,9 @@ def test_a_start_without_a_checkpoint_sets_an_old_history_aside(tmp_path):
 def _bare_checkpoint(out, step, state):
     folder = out / f"checkpoint-{step:06d}"
     folder.mkdir()
-    (folder / "training_state.json").write_text(json.dumps({"global_step": step, "config": {}, **state}),
-                                                encoding="utf-8")
+    (folder / "training_state.json").write_text(
+        json.dumps({"global_step": step, "config": {}, **state}), encoding="utf-8"
+    )
     return folder
 
 
@@ -161,10 +164,12 @@ FIRST = "a" * 32  # the segment of an earlier start, in hand-written histories
 def _tagged_histories(out, steps):
     """Both histories as an earlier start ``FIRST`` left them: a record and a decision per step."""
     (out / VALIDATION).write_text(
-        "".join(json.dumps({"version": 2, "step": s, "segment": FIRST}) + "\n" for s in steps), encoding="utf-8")
+        "".join(json.dumps({"version": 2, "step": s, "segment": FIRST}) + "\n" for s in steps), encoding="utf-8"
+    )
     (out / CONTROLLER).write_text(
         "".join(json.dumps({"schema": 1, "step": s, "action": "hold", "segment": FIRST}) + "\n" for s in steps),
-        encoding="utf-8")
+        encoding="utf-8",
+    )
 
 
 def test_a_resume_whose_lineage_cannot_be_read_warns_and_sets_the_tagged_lines_aside(tmp_path):

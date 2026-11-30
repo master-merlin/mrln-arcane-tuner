@@ -1,4 +1,5 @@
 """A run's history files keep one line per step, each from the branch that led to the weights now training."""
+
 from __future__ import annotations
 
 import calendar
@@ -46,8 +47,11 @@ def test_new_segment_is_32_hex_characters():
 
 def test_a_resumed_older_checkpoint_keeps_only_its_own_branch(tmp_path):
     lines = [
-        _line(0, "s1"), _line(3, "s1"), _line(6, "s1"),
-        _line(7, "s2", event="resume"), _line(9, "s2"),
+        _line(0, "s1"),
+        _line(3, "s1"),
+        _line(6, "s1"),
+        _line(7, "s2", event="resume"),
+        _line(9, "s2"),
     ]
     path = _write(tmp_path, *lines)
     trim = trim_history(str(path), 16, [("s1", 0)])
@@ -58,8 +62,13 @@ def test_a_resumed_older_checkpoint_keeps_only_its_own_branch(tmp_path):
 
 def test_a_lineage_of_two_segments_keeps_each_inside_its_span(tmp_path):
     lines = [
-        _line(0, "s1"), _line(3, "s1"), _line(6, "s1"), _line(9, "s1"), _line(12, "s1"),
-        _line(7, "s2", event="resume"), _line(9, "s2"),
+        _line(0, "s1"),
+        _line(3, "s1"),
+        _line(6, "s1"),
+        _line(9, "s1"),
+        _line(12, "s1"),
+        _line(7, "s2", event="resume"),
+        _line(9, "s2"),
     ]
     path = _write(tmp_path, *lines)
     trim_history(str(path), 10, [("s1", 0), ("s2", 8)])
@@ -89,8 +98,12 @@ def test_a_trim_keeps_the_lines_below_the_first_step_byte_for_byte(tmp_path):
     trim = trim_history(str(path), 1501, [])
     assert path.read_bytes() == b"".join(lines[:4])
     assert trim == Trim(
-        path=str(path), kept=4, dropped=1, unchecked=4,
-        set_aside=trim.set_aside, error=None,
+        path=str(path),
+        kept=4,
+        dropped=1,
+        unchecked=4,
+        set_aside=trim.set_aside,
+        error=None,
     )
     assert trim.set_aside is not None
 
@@ -122,7 +135,10 @@ def test_a_backward_step_supersedes_the_lines_at_and_after_it(tmp_path):
 
 def test_a_marker_keeps_the_record_of_its_own_step(tmp_path):
     lines = [
-        _line(6), _line(7), _line(7, event="resume", tag=1), _line(9),
+        _line(6),
+        _line(7),
+        _line(7, event="resume", tag=1),
+        _line(9),
         _line(7, event="resume", tag=2),
     ]
     path = _write(tmp_path, *lines)
@@ -150,7 +166,9 @@ def test_a_repeated_line_of_one_segment_keeps_its_last(tmp_path):
     [
         pytest.param([_line(0), _line(9), _line(3)], [0, 2], id="lf"),
         pytest.param(
-            [_line(0, eol=b"\r\n"), _line(9, eol=b"\r\n"), _line(3, eol=b"\r\n")], [0, 2], id="crlf",
+            [_line(0, eol=b"\r\n"), _line(9, eol=b"\r\n"), _line(3, eol=b"\r\n")],
+            [0, 2],
+            id="crlf",
         ),
         pytest.param([_line(0), _line(3), b'{"step": 15, "k": "\xc3'], [0, 1], id="cut-utf8"),
         pytest.param([_line(0), _line(3), _line(5, eol=b"")], [0, 1], id="unended"),
@@ -174,18 +192,18 @@ def test_the_dropped_lines_are_set_aside_verbatim(tmp_path):
     path = _write(tmp_path, *lines)
     when = calendar.timegm((2026, 1, 2, 3, 4, 5, 0, 0, 0))
     trim = trim_history(str(path), 100, [], clock=lambda: when)
-    expected = tmp_path / "validation_metrics.superseded-20260102-030405.jsonl"
+    expected = tmp_path / "validation_metrics.superseded-20260102-030405Z.jsonl"
     assert trim.set_aside == str(expected)
     assert expected.read_bytes() == lines[1]
 
 
 def test_a_taken_set_aside_name_gets_a_number(tmp_path):
     when = calendar.timegm((2026, 1, 2, 3, 4, 5, 0, 0, 0))
-    taken = tmp_path / "validation_metrics.superseded-20260102-030405.jsonl"
+    taken = tmp_path / "validation_metrics.superseded-20260102-030405Z.jsonl"
     taken.write_bytes(b"earlier\n")
     path = _write(tmp_path, _line(0), _line(9), _line(3))
     trim = trim_history(str(path), 100, [], clock=lambda: when)
-    assert trim.set_aside == str(tmp_path / "validation_metrics.superseded-20260102-030405-2.jsonl")
+    assert trim.set_aside == str(tmp_path / "validation_metrics.superseded-20260102-030405Z-2.jsonl")
     assert taken.read_bytes() == b"earlier\n"
 
 

@@ -19,6 +19,7 @@ each history file keeps only the lines that inherited lineage admits, one per st
 Dropped lines are set aside byte for byte in a sibling file before the history is
 replaced; nothing measured is deleted.
 """
+
 from __future__ import annotations
 
 import json
@@ -157,7 +158,7 @@ def _keep_flags(lines: list[bytes], first_step: int, lineage: Lineage) -> tuple[
 def _set_aside_path(path: str, now: float) -> str:
     folder, name = os.path.split(path)
     stem = name[: -len(".jsonl")] if name.endswith(".jsonl") else name
-    stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime(now))
+    stamp = time.strftime("%Y%m%d-%H%M%SZ", time.gmtime(now))  # UTC
     candidate = os.path.join(folder, f"{stem}.superseded-{stamp}.jsonl")
     n = 2
     while os.path.lexists(candidate):

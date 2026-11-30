@@ -34,9 +34,12 @@ METRICS_FILE = "validation_metrics.jsonl"
 SPLIT_FILE = "validation_split.json"
 MIN_IMAGES = 5
 DEFAULT_RESAMPLES = 10000
-MIXED_HISTORY = "this history was written before a start trimmed it, or its trim failed: compare a run from a folder of its own"
+MIXED_HISTORY = (
+    "this history was written before a start trimmed it, or its trim failed: compare a run from a folder of its own"
+)
 FLOOR_CAVEAT = "The noise floor is a minimum bar from the seeds given, not a significance test."
 ONE_DRAW = "one noise draw: measurement noise not measured"
+UNTRACED = "records written before histories named their start, beside records that do: their branch can't be checked"
 
 BEATS = "beats the noise floor"
 WITHIN = "within the noise floor"
@@ -152,6 +155,8 @@ class Run:
     folder: Path
     split_text: str
     records: dict[int, dict[str, Any]] = field(default_factory=dict)
+    # Records without a segment admitted beside segmented ones: their branch can't be traced.
+    untraced: int = 0
 
     @property
     def metrics_path(self) -> Path:
@@ -306,6 +311,7 @@ def load_run(arm: str, folder: str | Path) -> Run:
                     f"{path}: line {lines[step]} (step {step}) was not written on the branch of the last "
                     "record: another branch of this training, or another training."
                 )
+        run.untraced = sum(1 for record in run.records.values() if record.get("segment") is None)
     return run
 
 
@@ -574,6 +580,7 @@ def compare(
     )
     if shared_draws < 2:
         notes.append(ONE_DRAW)
+    notes.extend(f"{run.metrics_path}: {run.untraced} {UNTRACED}" for run in loaded if run.untraced)
     notes.append(FLOOR_CAVEAT)
     reasons = interval_reasons + floor_reasons
 

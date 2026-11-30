@@ -659,9 +659,15 @@ class PipelineTrainMixin:
         self.inventory = list(split.training_items)
 
     @property
-    def _segment(self) -> str:
-        """This start's segment id: the last entry of its lineage, set by ``_begin_run_history``."""
-        return self._lineage[-1][0]
+    def _segment(self) -> str | None:
+        """This start's segment id: the last entry of its lineage, set by ``_begin_run_history``;
+        None before a start named itself."""
+        lineage = getattr(self, "_lineage", None)
+        return lineage[-1][0] if lineage else None
+
+    def _start_step(self) -> int:
+        """The first step this start trains: the one after a resumed checkpoint's, else 0."""
+        return self.global_step + 1 if self.global_step > 0 else 0
 
     def _begin_run_history(self) -> None:
         """Name this start, and keep in the run's histories only the branch it continues.
@@ -681,7 +687,7 @@ class PipelineTrainMixin:
                     f"Run history: the checkpoint's lineage can't be read ({problem}); lines this "
                     "training's starts wrote before it are set aside"
                 )
-        first = self.global_step + 1 if self.global_step > 0 else 0
+        first = self._start_step()
         self._lineage = [*inherited, (run_history.new_segment(), first)]
         self.checkpoint_manager.lineage = self._lineage
 
@@ -697,8 +703,13 @@ class PipelineTrainMixin:
                     "named their start: their ancestry can't be checked"
                 )
             if trim.dropped:
-                self.logger.info("run_history_trimmed", path=trim.path, kept=trim.kept,
-                                 dropped=trim.dropped, set_aside=trim.set_aside)
+                self.logger.info(
+                    "run_history_trimmed",
+                    path=trim.path,
+                    kept=trim.kept,
+                    dropped=trim.dropped,
+                    set_aside=trim.set_aside,
+                )
                 log_writer = getattr(self, "_log_writer", None)
                 if log_writer is not None:
                     log_writer.log(
@@ -713,8 +724,7 @@ class PipelineTrainMixin:
             step = int(self.global_step)
             reason = append_event(output_dir, {"event": "resume", "step": step}, segment=self._segment)
             if reason:
-                self._radc_job_log(f"RADC controller: the resume at step {step} was not stored: {reason}",
-                                   warning=True)
+                self._radc_job_log(f"RADC controller: the resume at step {step} was not stored: {reason}", warning=True)
 
     def _maybe_validate(self, step: int, max_steps: int) -> None:
         """Run the held-out pass when one is due; its time isn't step time."""
@@ -754,8 +764,7 @@ class PipelineTrainMixin:
         policy = controller.policy
         if sampler.latest_policy != policy:
             sampler.set_policy(policy)
-        reason = append_decision(self.checkpoint_manager.output_dir, decision, policy,
-                                 segment=self._segment)
+        reason = append_decision(self.checkpoint_manager.output_dir, decision, policy, segment=self._segment)
         self._radc_job_log(line_for_job_log(decision))
         self.logger.info("radc_controller_decision", step=decision.step, action=decision.action,
                          version=decision.version, reasons=list(decision.reasons))
@@ -967,7 +976,7 @@ class PipelineTrainMixin:
         if save_every_cfg > 0:
             self.logger_component._save_every = save_every_cfg
 
-        start_step = self.global_step + 1 if self.global_step > 0 else 0
+        start_step = self._start_step()
         sps_window: list[float] = []  # Sliding window for Samples/s smoothing
         # Set only by the adaptive rebuild exit below; read after the loop and
         # by run_trainer, which must not write a final LoRA for a run the

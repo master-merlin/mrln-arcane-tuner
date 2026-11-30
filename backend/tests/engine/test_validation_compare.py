@@ -175,6 +175,15 @@ def test_old_records_before_a_lineage_load(tmp_path):
     assert sorted(vc.load_run("A", a).records) == [0, 3, 9]
 
 
+def test_old_records_beside_segmented_ones_are_counted_in_a_note(tmp_path):
+    a = _write(tmp_path / "a", [_v2(0, _losses([1, 1])), _v2(3, _losses([1, 1])), _tagged(9, "s1", [["s1", 8]])])
+    b = _write(tmp_path / "b", [_v2(s, _losses([1, 1])) for s in (0, 3, 9)])
+    assert vc.load_run("A", a).untraced == 2
+    assert vc.load_run("B", b).untraced == 0  # no segmented record: nothing to trace against
+    notes = vc.compare([("A", a), ("B", b)])["notes"]
+    assert [note for note in notes if vc.UNTRACED in note] == [f"{a / vc.METRICS_FILE}: 2 {vc.UNTRACED}"]
+
+
 def test_a_trimmed_history_compares(tmp_path):
     from app.engine.components.run_history import trim_history
 

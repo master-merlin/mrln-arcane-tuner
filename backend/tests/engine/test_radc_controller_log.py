@@ -117,5 +117,17 @@ def test_a_line_names_the_start_that_wrote_it_when_given(tmp_path):
     assert Decision.from_dict(lines[0]) == decision
 
 
+def test_a_trainer_that_never_named_its_start_stores_its_decision_without_a_segment(tmp_path):
+    from tests.engine.radc_controller_support import record_at
+    from tests.engine.test_radc_controller_lifecycle import ON, _RadcLoop, improving
+
+    trainer = _RadcLoop(tmp_path, ON)
+    assert not hasattr(trainer, "_lineage") and trainer._segment is None
+    trainer._radc_after_validation(record_at(0, lambda image, draw, band: improving(0, image, draw, band)))
+    lines, skipped = read_decisions(str(tmp_path))
+    assert skipped == 0 and len(lines) == 1
+    assert lines[0]["step"] == 0 and "segment" not in lines[0]
+
+
 def test_a_missing_log_reads_as_empty(tmp_path):
     assert read_decisions(str(tmp_path / "nowhere")) == ([], 0)

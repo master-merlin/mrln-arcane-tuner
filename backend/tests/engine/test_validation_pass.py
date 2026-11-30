@@ -295,6 +295,22 @@ def test_a_pass_appends_a_line_and_emits_an_event(tmp_path):
     assert [c.args[0] for c in t._log_writer.emit.call_args_list] == ["validation", "validation"]
 
 
+def test_a_record_names_its_start_and_lineage(tmp_path):
+    t = _pipeline(tmp_path)
+    _run(t, step=0)
+    t._lineage = [("a" * 32, 0), ("b" * 32, 8)]
+    _run(t, step=9)
+    lines = [
+        json.loads(line) for line in (tmp_path / "validation_metrics.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert "segment" not in lines[0] and "lineage" not in lines[0]
+    assert lines[1]["segment"] == "b" * 32
+    assert lines[1]["lineage"] == [["a" * 32, 0], ["b" * 32, 8]]
+    assert lines[1]["version"] == 2
+    kind, event = t._log_writer.emit.call_args.args
+    assert set(event) == _TODAYS_FIELDS
+
+
 def test_a_non_finite_loss_is_written_as_null(tmp_path):
     t = _pipeline(tmp_path)
     forward = t.forward_pass

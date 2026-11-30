@@ -421,7 +421,9 @@ stopping; nothing stops the run. Each decision is a line in
 evidence, and one `RADC controller:` line in the job log. A checkpoint keeps
 the controller, so a resumed run continues its version count and its accepted
 tables; a resume whose saved controller and saved sampler disagree on the
-table stops and names both versions.
+table stops and names both versions. A resumed run's log keeps only the
+decisions of the branch it continues, as the validation history does (see
+**One history per training** below); its `resume` line follows them.
 
 ### Held-out validation
 
@@ -506,11 +508,25 @@ The comparison refuses runs that don't measure the same thing: other held-out
 images, other noise bands, other models (each split file names the model its run
 trains; an older one that doesn't gets a note in the report), one folder given
 twice, two runs of one setting with the same seed, or a history whose steps
-repeat or go back. A loss a pass couldn't compute (written as null) makes only
-that step unusable: compare at another `--step`. A resume continues in
-the same output folder and appends to its history, so a resume from an earlier
-checkpoint repeats steps: resume into a fresh output folder when you mean to
-compare runs (a new job under another LoRA name, resuming from the checkpoint).
+repeat or go back, or with a record written on another branch than its last
+record. A loss a pass couldn't compute (written as null) makes only that step
+unusable: compare at another `--step`.
+
+**One history per training.** A resume continues in the same output folder. Each
+start of a job, fresh or resumed, first trims `validation_metrics.jsonl` and
+`radc_controller.jsonl` to the branch it continues: the lines written on the way
+to the weights it starts from, one per step, all before its first step. A start
+without a checkpoint keeps none of an earlier history. The other lines are set
+aside, byte for byte, in `<name>.superseded-<date>-<time>Z.jsonl` (UTC) beside the file,
+and the job log says how many and where; nothing measured is deleted. Every new
+line names the start that wrote it (`segment`), and every validation record also
+the starts that led to its weights (`lineage`), which a checkpoint keeps too.
+Lines written before records named their start can't be traced: they stay by
+their step, and the job log warns how many. A trim that fails leaves the file as
+it was, and the job log says why; the run goes on. A line once set aside isn't
+brought back: resuming an older checkpoint after a newer branch ran leaves a gap
+in the history where that older branch's later steps were, never another
+branch's numbers.
 
 **Comparing timestep samplers in one command.** `backend\scripts\compare_samplers.py`
 trains and compares the runs for you. Copy `backend\scripts\compare_samplers.example.json`,

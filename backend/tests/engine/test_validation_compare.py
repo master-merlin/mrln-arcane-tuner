@@ -121,7 +121,7 @@ def test_a_repeated_step_is_refused_with_the_file_line_and_step(tmp_path):
         vc.compare([("A", a), ("B", b)])
     message = str(refused.value)
     assert "validation_metrics.jsonl: line 4 repeats step 500" in message
-    assert vc.FRESH_FOLDER in message
+    assert vc.MIXED_HISTORY in message
 
 
 def test_a_pass_written_twice_in_a_row_is_refused(tmp_path):
@@ -140,7 +140,120 @@ def test_a_rolled_back_resume_is_refused_with_the_file_line_and_step(tmp_path):
         vc.compare([("A", a), ("B", b)])
     message = str(refused.value)
     assert "validation_metrics.jsonl: line 4 goes back to step 1500 after step 1999" in message
-    assert vc.FRESH_FOLDER in message
+    assert vc.MIXED_HISTORY in message
+
+
+def _tagged(step, segment, lineage=None):
+    record = _v2(step, _losses([1, 1]))
+    record["segment"] = segment
+    if lineage is not None:
+        record["lineage"] = lineage
+    return record
+
+
+def test_a_record_off_the_last_records_lineage_is_refused_with_the_file_and_line(tmp_path):
+    records = [_tagged(s, "s1") for s in (0, 3, 6)]
+    records += [_tagged(7, "s2"), _tagged(18, "s3", [["s1", 0], ["s3", 16]])]
+    a = _write(tmp_path / "a", records)
+    with pytest.raises(vc.Refusal) as refused:
+        vc.load_run("A", a)
+    message = str(refused.value)
+    assert f"{a / vc.METRICS_FILE}: line 4 (step 7) was not written on the branch of the last record" in message
+
+
+def test_a_history_of_several_segments_on_one_lineage_loads(tmp_path):
+    lineage = [["s1", 0], ["s2", 8]]
+    a = _write(tmp_path / "a", [_tagged(s, "s1") for s in (0, 3, 6)] + [_tagged(s, "s2", lineage) for s in (9, 12)])
+    b = _write(tmp_path / "b", [_v2(s, _losses([1, 1])) for s in (0, 12)])
+    assert sorted(vc.load_run("A", a).records) == [0, 3, 6, 9, 12]
+    report = vc.compare([("A", a), ("B", b)])
+    assert [run["segment"] for run in report["runs"]] == ["s2", None]
+
+
+def test_old_records_before_a_lineage_load(tmp_path):
+    a = _write(tmp_path / "a", [_v2(0, _losses([1, 1])), _v2(3, _losses([1, 1])), _tagged(9, "s1", [["s1", 8]])])
+    assert sorted(vc.load_run("A", a).records) == [0, 3, 9]
+
+
+def test_an_untagged_tail_never_switches_off_the_branch_check(tmp_path):
+    records = [
+        _tagged(0, "s1", [["s1", 0]]),
+        _tagged(6, "s2", [["s1", 0], ["s2", 4]]),
+        _tagged(9, "s3", [["s1", 0], ["s3", 8]]),
+        _v2(12, _losses([1, 1])),
+    ]
+    a = _write(tmp_path / "a", records)
+    with pytest.raises(vc.Unreadable) as unreadable:
+        vc.load_run("A", a)
+    message = str(unreadable.value)
+    assert f"{a / vc.METRICS_FILE}: line 4 (step 12): an untagged record follows tagged ones" in message
+    b = _write(tmp_path / "b", records[:3])
+    with pytest.raises(vc.Refusal, match=r"line 2 \(step 6\) was not written on the branch"):
+        vc.load_run("B", b)
+
+
+def test_an_all_legacy_history_loads(tmp_path):
+    a = _write(tmp_path / "a", [_v2(s, _losses([1, 1])) for s in (0, 3, 6)])
+    run = vc.load_run("A", a)
+    assert sorted(run.records) == [0, 3, 6]
+    assert run.untraced == 0
+
+
+def test_old_records_beside_segmented_ones_are_counted_in_a_note(tmp_path):
+    a = _write(tmp_path / "a", [_v2(0, _losses([1, 1])), _v2(3, _losses([1, 1])), _tagged(9, "s1", [["s1", 8]])])
+    b = _write(tmp_path / "b", [_v2(s, _losses([1, 1])) for s in (0, 3, 9)])
+    assert vc.load_run("A", a).untraced == 2
+    assert vc.load_run("B", b).untraced == 0  # no segmented record: nothing to trace against
+    notes = vc.compare([("A", a), ("B", b)])["notes"]
+    assert [note for note in notes if vc.UNTRACED in note] == [f"{a / vc.METRICS_FILE}: 2 {vc.UNTRACED}"]
+
+
+def test_a_trimmed_history_compares(tmp_path):
+    from app.engine.components.run_history import trim_history
+
+    steps = (0, 500, 1000, 1500, 1999)
+    a = _write(tmp_path / "a", [_v2(s, _losses([1, 1])) for s in (*steps, 1500, 1999)])
+    b = _write(tmp_path / "b", [_v2(s, _losses([1, 1])) for s in steps])
+    with pytest.raises(vc.Refusal):
+        vc.compare([("A", a), ("B", b)])
+    assert trim_history(str(a / vc.METRICS_FILE), 5000, []).error is None
+    assert vc.compare([("A", a), ("B", b)])["step"] == 1999
+
+
+MALFORMED_LINEAGES = [[["", 0]], [["a", -1]], [["a", True]], [["a", 8], ["b", 0]]]
+WELL_FORMED_LINEAGES = [[["a", 0], ["b", 8]], [["a", 0], ["b", 0]]]
+
+
+@pytest.mark.parametrize("lineage", MALFORMED_LINEAGES)
+def test_a_record_with_a_malformed_lineage_is_unreadable(tmp_path, lineage):
+    a = _write(tmp_path / "a", [_tagged(0, "a", lineage)])
+    with pytest.raises(vc.Unreadable) as unreadable:
+        vc.load_run("A", a)
+    assert f"{a / vc.METRICS_FILE}: line 1 is not a validation record: lineage" in str(unreadable.value)
+
+
+@pytest.mark.parametrize("segment", ["", 5])
+def test_a_record_with_a_malformed_segment_is_unreadable(tmp_path, segment):
+    a = _write(tmp_path / "a", [_tagged(0, segment)])
+    with pytest.raises(vc.Unreadable, match="line 1 is not a validation record: segment"):
+        vc.load_run("A", a)
+
+
+def test_the_comparison_and_the_checkpoint_reader_reject_the_same_lineages(tmp_path):
+    from app.engine.components.run_history import read_lineage
+
+    for i, lineage in enumerate(MALFORMED_LINEAGES + WELL_FORMED_LINEAGES):
+        # A well-formed lineage's record sits in its last segment's span, so only the lineage can refuse it.
+        segment, step = lineage[-1] if lineage in WELL_FORMED_LINEAGES else ("x", 0)
+        folder = _write(tmp_path / f"run{i}", [_tagged(step, segment, lineage)])
+        (folder / "training_state.json").write_text(json.dumps({"lineage": lineage}), encoding="utf-8")
+        try:
+            vc.load_run("A", folder)
+            comparison_rejects = False
+        except vc.Unreadable:
+            comparison_rejects = True
+        assert comparison_rejects == (read_lineage(str(folder))[1] is not None), lineage
+        assert comparison_rejects == (lineage in MALFORMED_LINEAGES)
 
 
 def test_a_single_arm_is_refused(tmp_path):

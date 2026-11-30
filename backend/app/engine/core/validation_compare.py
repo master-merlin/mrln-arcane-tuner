@@ -28,13 +28,18 @@ from itertools import combinations
 from pathlib import Path
 from typing import Any
 
+from app.engine.components import run_history
+
 METRICS_FILE = "validation_metrics.jsonl"
 SPLIT_FILE = "validation_split.json"
 MIN_IMAGES = 5
 DEFAULT_RESAMPLES = 10000
-FRESH_FOLDER = "resume into a fresh output folder when you mean to compare runs"
+MIXED_HISTORY = (
+    "this history was written before a start trimmed it, or its trim failed: compare a run from a folder of its own"
+)
 FLOOR_CAVEAT = "The noise floor is a minimum bar from the seeds given, not a significance test."
 ONE_DRAW = "one noise draw: measurement noise not measured"
+UNTRACED = "records written before histories named their start, beside records that do: their branch can't be checked"
 
 BEATS = "beats the noise floor"
 WITHIN = "within the noise floor"
@@ -150,6 +155,8 @@ class Run:
     folder: Path
     split_text: str
     records: dict[int, dict[str, Any]] = field(default_factory=dict)
+    # Records without a segment admitted beside segmented ones: their branch can't be traced.
+    untraced: int = 0
 
     @property
     def metrics_path(self) -> Path:
@@ -214,6 +221,13 @@ def _check_record(path: Path, line: int, record: Any) -> dict[str, Any]:
         band_loss = record.get("band_loss")
         if not isinstance(band_loss, list) or len(band_loss) != bands or not all(_loss_or_null(x) for x in band_loss):
             raise invalid("band_loss doesn't match the band centres")
+    segment = record.get("segment")
+    if segment is not None and not run_history.is_segment(segment):
+        raise invalid("segment is neither a name nor null")
+    if "lineage" in record:
+        lineage, why = run_history.checked_lineage(record["lineage"])
+        if lineage is None:
+            raise invalid(f"lineage {why}")
     return record
 
 
@@ -255,7 +269,9 @@ def _not_a_split(split: Any) -> str | None:
 
 
 def load_run(arm: str, folder: str | Path) -> Run:
-    """Read one run's two files; refuse a history whose steps repeat or go back."""
+    """Read one run's two files; refuse a history whose steps repeat or go back, or with a
+    record that the lineage of the last record carrying one doesn't admit (another branch, or
+    another training). An untagged record after a tagged one makes the history unreadable."""
     folder = Path(folder).resolve()
     run = Run(arm=arm, folder=folder, split_text=_read(folder / SPLIT_FILE))
     try:
@@ -268,6 +284,8 @@ def load_run(arm: str, folder: str | Path) -> Run:
     path = run.metrics_path
     last: int | None = None
     grid: list[float] | None = None
+    lines: dict[int, int] = {}
+    tagged = False
     for line, text in enumerate(_read(path).splitlines(), start=1):
         if not text.strip():
             continue
@@ -278,17 +296,31 @@ def load_run(arm: str, folder: str | Path) -> Run:
         step = record["step"]
         if last is not None and step <= last:
             what = f"repeats step {step}" if step in run.records else f"goes back to step {step} after step {last}"
-            raise Refusal(
-                f"{path}: line {line} {what}. A resume into the same folder appends to its history, "
-                f"and no record says which training it came from; {FRESH_FOLDER}."
-            )
+            raise Refusal(f"{path}: line {line} {what}; {MIXED_HISTORY}.")
         if grid is not None and record["band_centres"] != grid:
             raise Refusal(f"{path}: step {step} has other band centres than the steps before it (a mixed band grid).")
         grid = record["band_centres"]
+        if record.get("segment") is not None:
+            tagged = True
+        elif tagged:
+            # Every start since the first tagged one names itself: an untagged record after it
+            # can't be told apart from another training's, and would hide the branch check.
+            raise Unreadable(f"{path}: line {line} (step {step}): an untagged record follows tagged ones")
         run.records[step] = record
+        lines[step] = line
         last = step
     if not run.records:
         raise Unreadable(f"{path}: no validation records")
+    newest = next((record for record in reversed(run.records.values()) if "lineage" in record), None)
+    if newest is not None:
+        lineage, _ = run_history.checked_lineage(newest["lineage"])
+        for step, record in run.records.items():
+            if not run_history.admits(lineage, None, record):
+                raise Refusal(
+                    f"{path}: line {lines[step]} (step {step}) was not written on the branch of the last "
+                    "record: another branch of this training, or another training."
+                )
+        run.untraced = sum(1 for record in run.records.values() if record.get("segment") is None)
     return run
 
 
@@ -557,6 +589,7 @@ def compare(
     )
     if shared_draws < 2:
         notes.append(ONE_DRAW)
+    notes.extend(f"{run.metrics_path}: {run.untraced} {UNTRACED}" for run in loaded if run.untraced)
     notes.append(FLOOR_CAVEAT)
     reasons = interval_reasons + floor_reasons
 
@@ -614,6 +647,7 @@ def compare(
                 "version": _version(run.records[step]),
                 "train_seed": run.records[step].get("train_seed"),
                 "noise_draws": run.records[step].get("noise_draws", 1),
+                "segment": run.records[step].get("segment"),
             }
             for run in loaded
         ],

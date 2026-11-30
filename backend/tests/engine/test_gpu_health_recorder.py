@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 import types
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -503,10 +504,26 @@ def hanging_init(monkeypatch: pytest.MonkeyPatch) -> Any:
 
 
 def _returns_soon(call: Any) -> Any:
-    """``call``'s result, from the side, so that a hang fails the test."""
+    """``call``'s result, from the side, so that a hang fails the test by name.
+
+    What ``call`` raises is raised here.
+    """
     results: queue.Queue = queue.Queue()
-    threading.Thread(target=lambda: results.put(call()), daemon=True).start()
-    return results.get(timeout=MUST_HAPPEN_S)
+
+    def run() -> None:
+        try:
+            results.put((True, call()))
+        except BaseException as error:  # noqa: BLE001 - handed to the test thread
+            results.put((False, error))
+
+    threading.Thread(target=run, daemon=True).start()
+    try:
+        returned, value = results.get(timeout=MUST_HAPPEN_S)
+    except queue.Empty:
+        pytest.fail(f"{getattr(call, '__name__', call)} did not return in {MUST_HAPPEN_S} s")
+    if not returned:
+        raise value
+    return value
 
 
 def test_a_hanging_init_runs_on_the_recorders_thread_and_holds_up_nothing(
@@ -1259,36 +1276,276 @@ def test_the_random_states_are_the_same_after_running(
 # ── The writer, now written from two threads ────────────────────────────
 
 
-def _hammer(writer: JobLogWriter, threads: int, lines: int) -> None:
+def _hammer(writer: JobLogWriter, threads: int, lines: int) -> list[bool]:
+    """Each thread emits its lines; gives what each emit returned."""
     start = threading.Barrier(threads)
+    returned: list[bool] = []
 
     def emit_all(thread: int) -> None:
-        start.wait(MUST_HAPPEN_S)
+        start.wait(MUST_HAPPEN_S)  # a thread that never started breaks it, not a hang
         for line in range(lines):
             # Lengths on both sides of the buffer's size, so flushes land anywhere.
-            writer.emit("step", {"id": [thread, line], "pad": "x" * (line * 37 % 9000)})
+            returned.append(
+                writer.emit("step", {"id": [thread, line], "pad": "x" * (line * 37 % 9000)}),
+            )
 
-    workers = [threading.Thread(target=emit_all, args=(i,)) for i in range(threads)]
+    workers = [
+        threading.Thread(target=emit_all, args=(i,), daemon=True) for i in range(threads)
+    ]
     for worker in workers:
         worker.start()
+    # A hang guard of its own: the tests may lift the writer's lock bound.
     for worker in workers:
-        worker.join()
+        worker.join(MUST_HAPPEN_S)
+        if worker.is_alive():
+            pytest.fail(f"hammer worker {worker.name} did not finish within MUST_HAPPEN_S")
+    return returned
 
 
-def test_emit_from_8_threads_gives_only_whole_parseable_lines(tmp_path: Path) -> None:
+class _VirtualWaits:
+    """Stands in for the writer module's ``threading``, so that its waits run on no clock.
+
+    A timed wait (``Thread.join(t)``, ``RLock.acquire(timeout=t)``) ends when the thing
+    waited for happens. When the thread it waits on is stalled, as a fake marks it, or
+    waits itself, through this stand-in, on the waiting thread (a deadlock), the wait
+    records its bound in ``waited`` and gives up at once: what a real wait does once its
+    bound has run out. A wait on a thread that is itself in a timed wait waits for that
+    one to end, as it will at once. A wait with no bound on a stalled thread is recorded
+    in ``unbounded`` and fails the test. Of the rest of ``threading``, only the names the
+    writer uses today pass through: a new one fails loudly rather than run on real time.
+    """
+
+    _PASSED_THROUGH = frozenset({"local"})
+
+    def __init__(self) -> None:
+        self.waited: list[float] = []
+        self.unbounded: list[str] = []
+        self._cond = threading.Condition(threading.Lock())
+        self._stalled: dict[threading.Thread, threading.Event] = {}
+        self._waiting_on: dict[threading.Thread, tuple[Any, bool]] = {}
+        waits = self
+
+        class Thread(threading.Thread):
+            _ended = False
+
+            def run(self) -> None:
+                try:
+                    super().run()
+                finally:
+                    with waits._cond:
+                        self._ended = True
+                        waits._cond.notify_all()
+
+            def join(self, timeout: float | None = None) -> None:
+                if waits._wait(lambda: self, timeout, lambda: self._ended):
+                    super().join()  # it has ended: this returns at once
+
+        self.Thread = Thread
+
+    def __getattr__(self, name: str) -> Any:
+        if name in self._PASSED_THROUGH:
+            return getattr(threading, name)
+        raise AttributeError(
+            f"threading.{name}: the writer uses it now, and the test's stand-in for "
+            "threading must learn it, or its waits run on real time",
+        )
+
+    def RLock(self) -> _VirtualRLock:  # noqa: N802 - the name it stands in for
+        return _VirtualRLock(self)
+
+    def stalls(self, until: threading.Event) -> None:
+        """The calling thread is stalled, until it resumes or ``until`` is set."""
+        with self._cond:
+            self._stalled[threading.current_thread()] = until
+            self._cond.notify_all()
+
+    def resumes(self) -> None:
+        with self._cond:
+            self._stalled.pop(threading.current_thread(), None)
+            self._cond.notify_all()
+
+    def _is_stalled(self, thread: threading.Thread) -> bool:
+        return thread in self._stalled and not self._stalled[thread].is_set()
+
+    def _why_it_cannot_end(self, target: Any, me: threading.Thread) -> str | None:
+        """A deadlock or a stall the wait on ``target`` can't outlast; None: it will end."""
+        direct = True  # no timed wait between me and the thread looked at
+        seen: set[threading.Thread] = set()
+        thread = target
+        while thread is not None:
+            if thread is me:
+                return "a deadlock"
+            if thread in seen:
+                return None  # a deadlock among others: each of them gives up on its own
+            seen.add(thread)
+            if self._is_stalled(thread):
+                return "a stalled thread" if direct else None
+            entry = self._waiting_on.get(thread)
+            if entry is None:
+                return None  # running: it will end, stall or wait
+            next_target, timed = entry
+            direct = direct and not timed
+            thread = next_target()
+        return None
+
+    def _wait(self, target: Any, timeout: float | None, ready: Any) -> bool:
+        """Wait until ``ready()``; False when the wait gave up at its bound."""
+        me = threading.current_thread()
+        timed = timeout is not None
+        with self._cond:
+            if ready():
+                return True
+            if timed and timeout <= 0:
+                return False
+            self._waiting_on[me] = (target, timed)
+            self._cond.notify_all()
+            try:
+                while not ready():
+                    why = self._why_it_cannot_end(target(), me)
+                    if why is not None:
+                        if not timed:
+                            self.unbounded.append(f"{me.name} waited with no bound on {why}")
+                            raise AssertionError(self.unbounded[-1])
+                        self.waited.append(timeout)
+                        return False
+                    if not self._cond.wait(MUST_HAPPEN_S):
+                        self.unbounded.append(f"{me.name} waited and nothing moved")
+                        raise AssertionError(self.unbounded[-1])
+                return True
+            finally:
+                del self._waiting_on[me]
+                self._cond.notify_all()
+
+
+class _VirtualRLock:
+    """A real ``RLock`` underneath, which knows its owner, waited on through the stand-in."""
+
+    def __init__(self, waits: _VirtualWaits) -> None:
+        self._waits = waits
+        self._lock = threading.RLock()
+        self._owner: threading.Thread | None = None
+        self._count = 0
+
+    def _take(self) -> bool:
+        if not self._lock.acquire(blocking=False):
+            return False
+        me = threading.current_thread()
+        if self._owner is me:
+            self._count += 1
+        else:
+            self._owner, self._count = me, 1
+        return True
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        # The same refusals as threading.RLock's.
+        if not blocking and timeout != -1:
+            raise ValueError("can't specify a timeout for a non-blocking call")
+        if timeout < 0 and timeout != -1:
+            raise ValueError("timeout value must be a non-negative number")
+        bound = None if blocking and timeout == -1 else (timeout if blocking else 0.0)
+        return self._waits._wait(lambda: self._owner, bound, self._take)
+
+    def release(self) -> None:
+        with self._waits._cond:
+            if self._owner is not threading.current_thread():
+                raise RuntimeError("cannot release un-acquired lock")
+            self._count -= 1
+            if self._count == 0:
+                self._owner = None
+            self._lock.release()
+            self._waits._cond.notify_all()
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, *_: object) -> None:
+        self.release()
+
+
+@pytest.fixture(name="waits")
+def _virtual_waits(monkeypatch: pytest.MonkeyPatch) -> Iterator[_VirtualWaits]:
+    """The stand-in as the writer module's ``threading``, before the writer is built.
+
+    No wait of the test may have gone unbounded.
+    """
+    waits = _VirtualWaits()
+    monkeypatch.setattr(job_log_writer, "threading", waits)
+    yield waits
+    assert waits.unbounded == []
+
+
+def _ids_in_file_order(lines: list[str]) -> list[tuple[int, int]]:
+    return [tuple(json.loads(line)["data"]["id"]) for line in lines]
+
+
+def _each_threads_own_order(ids: list[tuple[int, int]], threads: int) -> list[list[int]]:
+    return [[n for t, n in ids if t == thread] for thread in range(threads)]
+
+
+def test_emit_from_8_threads_gives_only_whole_parseable_lines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The bound is not what this test is about: no line may run out of it here, however
+    # long the host leaves the thread that holds the lock unscheduled.
+    monkeypatch.setattr(job_log_writer, "LOCK_WAIT_S", threading.TIMEOUT_MAX)
     switch_interval = sys.getswitchinterval()
     sys.setswitchinterval(1e-6)
     try:
         writer = JobLogWriter(str(tmp_path))
-        _hammer(writer, threads=8, lines=500)
+        returned = _hammer(writer, threads=8, lines=500)
         writer.close()
     finally:
         sys.setswitchinterval(switch_interval)
 
     text = (tmp_path / "job_log.jsonl").read_text(encoding="utf-8")
     assert text.endswith("\n")
-    ids = [tuple(json.loads(line)["data"]["id"]) for line in text.splitlines()]
+    ids = _ids_in_file_order(text.splitlines())
     assert sorted(ids) == [(t, n) for t in range(8) for n in range(500)]
+    assert all(returned)
+    assert _each_threads_own_order(ids, 8) == [list(range(500))] * 8
+
+
+def test_a_line_given_up_at_the_bound_is_missing_whole_and_emit_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, waits: _VirtualWaits,
+) -> None:
+    monkeypatch.setattr(job_log_writer, "LOCK_WAIT_S", 0.3)
+    fake = _FileThatStallsOn('"gpu_health"', waits)
+    writer = _writer_on(tmp_path, fake)
+    stuck = threading.Thread(
+        target=writer.emit, args=("gpu_health", {"readable": True}), daemon=True,
+    )
+    stuck.start()
+    assert fake.in_write.wait(MUST_HAPPEN_S)
+    try:
+        # One after another: two waiters at once would each spend a bound.
+        written = _returns_soon(lambda: [writer.step({"step": n}) for n in range(6)])
+        assert written == [False] * 6
+        assert fake.parts == []
+        assert waits.waited == [0.3]
+    finally:
+        fake.release.set()
+    stuck.join(MUST_HAPPEN_S)
+
+    lines = "".join(fake.parts).splitlines(keepends=True)
+    assert len(lines) == 1
+    assert lines[0].endswith("\n")
+    assert json.loads(lines[0])["type"] == "gpu_health"
+
+
+def test_each_threads_lines_keep_their_order_when_every_write_is_interleaved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(job_log_writer, "LOCK_WAIT_S", threading.TIMEOUT_MAX)
+    fake = _FileThatWritesInTwoParts()
+    writer = _writer_on(tmp_path, fake)
+
+    returned = _hammer(writer, threads=8, lines=3)
+
+    assert returned == [True] * 24
+    lines = "".join(fake.parts).splitlines()
+    assert len(lines) == 24
+    ids = _ids_in_file_order(lines)
+    assert _each_threads_own_order(ids, 8) == [[0, 1, 2]] * 8
 
 
 class _FileThatWritesInTwoParts:
@@ -1326,13 +1583,16 @@ class _FileThatWritesInTwoParts:
         self.closed = True
 
 
-def test_emit_holds_its_lock_across_the_whole_write(tmp_path: Path) -> None:
+def test_emit_holds_its_lock_across_the_whole_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(job_log_writer, "LOCK_WAIT_S", threading.TIMEOUT_MAX)
     writer = JobLogWriter(str(tmp_path))
     writer._file.close()
     fake = _FileThatWritesInTwoParts()
     writer._file = fake
 
-    _hammer(writer, threads=8, lines=3)
+    assert _hammer(writer, threads=8, lines=3) == [True] * 24
 
     assert not fake.overlapped.is_set()
     lines = "".join(fake.parts).splitlines()
@@ -1397,18 +1657,39 @@ def test_nothing_can_be_written_between_the_exit_line_and_the_close(
     assert [json.loads(line)["type"] for line in lines] == ["exit"]
 
 
-class _FileThatStallsOnAReading(_FileThatWritesInTwoParts):
-    """A disk that stalls on the recorder's line, until released."""
+class _Stalls:
+    """A write that stalls until ``release`` is set, and tells the stand-in so.
 
-    def __init__(self) -> None:
-        super().__init__()
+    Once released, a write stalls nothing and spends no bound.
+    """
+
+    def __init__(self, waits: _VirtualWaits) -> None:
+        self.waits = waits
         self.in_write = threading.Event()
         self.release = threading.Event()
+        self.stalled_thread: threading.Thread | None = None
+
+    def _stall(self) -> None:
+        if self.release.is_set():
+            return
+        self.stalled_thread = threading.current_thread()
+        self.waits.stalls(until=self.release)
+        self.in_write.set()
+        self.release.wait(MUST_HAPPEN_S * 4)
+        self.waits.resumes()
+
+
+class _FileThatStallsOn(_FileThatWritesInTwoParts, _Stalls):
+    """A disk that stalls on the line holding ``marker``, until released."""
+
+    def __init__(self, marker: str, waits: _VirtualWaits) -> None:
+        _FileThatWritesInTwoParts.__init__(self)
+        _Stalls.__init__(self, waits)
+        self.marker = marker
 
     def write(self, text: str) -> None:
-        if '"gpu_health"' in text:
-            self.in_write.set()
-            self.release.wait(MUST_HAPPEN_S * 4)
+        if self.marker in text:
+            self._stall()
         self.parts.append(text)
 
 
@@ -1421,10 +1702,10 @@ def _writer_on(tmp_path: Path, fake: Any) -> JobLogWriter:
 
 
 def test_a_stuck_write_holds_another_threads_line_for_one_bound_only(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, waits: _VirtualWaits,
 ) -> None:
-    monkeypatch.setattr(job_log_writer, "LOCK_WAIT_S", 0.5, raising=False)
-    fake = _FileThatStallsOnAReading()
+    monkeypatch.setattr(job_log_writer, "LOCK_WAIT_S", 0.5)
+    fake = _FileThatStallsOn('"gpu_health"', waits)
     writer = _writer_on(tmp_path, fake)
     stuck = threading.Thread(
         target=writer.emit, args=("gpu_health", {"readable": True}), daemon=True,
@@ -1432,18 +1713,11 @@ def test_a_stuck_write_holds_another_threads_line_for_one_bound_only(
     stuck.start()
     assert fake.in_write.wait(MUST_HAPPEN_S)
     try:
-        results: queue.Queue = queue.Queue()
-
-        def training_thread() -> None:
-            started = time.monotonic()
-            written = [writer.step({"step": n}) for n in range(4)] + [writer.log("next")]
-            results.put((written, time.monotonic() - started))
-
-        threading.Thread(target=training_thread, daemon=True).start()
-        # Waiting on the stuck write for good would leave this queue empty.
-        written, seconds = results.get(timeout=10.0)
+        written = _returns_soon(
+            lambda: [writer.step({"step": n}) for n in range(4)] + [writer.log("next")],
+        )
         assert written == [False] * 5  # each line lost, and each one says so
-        assert seconds < 1.5  # one bound of 0.5 s, and no more waiting while it is stuck
+        assert waits.waited == [0.5]  # one bound, and no more waiting while it is stuck
     finally:
         fake.release.set()
     stuck.join(MUST_HAPPEN_S)
@@ -1455,35 +1729,22 @@ def test_a_stuck_write_holds_another_threads_line_for_one_bound_only(
 
 
 def test_a_stuck_write_bounds_the_exit_line_and_the_close(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, waits: _VirtualWaits,
 ) -> None:
-    monkeypatch.setattr(job_log_writer, "LOCK_WAIT_S", 0.1, raising=False)
-    fake = _FileThatStallsOnAReading()
+    monkeypatch.setattr(job_log_writer, "LOCK_WAIT_S", 0.1)
+    fake = _FileThatStallsOn('"gpu_health"', waits)
     writer = _writer_on(tmp_path, fake)
     threading.Thread(
         target=writer.emit, args=("gpu_health", {"readable": True}), daemon=True,
     ).start()
     assert fake.in_write.wait(MUST_HAPPEN_S)
     try:
-        assert _returns_within(5.0, lambda: writer.exit(0)) is None
-        assert _returns_within(5.0, writer.close) is None
+        assert _returns_soon(lambda: writer.exit(0)) is None
+        assert _returns_soon(writer.close) is None
+        assert waits.waited == [0.1]
         assert not any('"exit"' in part for part in fake.parts)
     finally:
         fake.release.set()
-
-
-class _FileThatStallsOn(_FileThatStallsOnAReading):
-    """A disk that stalls on the line holding ``marker``, with no other write going on."""
-
-    def __init__(self, marker: str) -> None:
-        super().__init__()
-        self.marker = marker
-
-    def write(self, text: str) -> None:
-        if self.marker in text:
-            self.in_write.set()
-            self.release.wait(MUST_HAPPEN_S * 4)
-        self.parts.append(text)
 
 
 def _on_the_way_out(writer: JobLogWriter) -> None:
@@ -1492,24 +1753,78 @@ def _on_the_way_out(writer: JobLogWriter) -> None:
 
 
 def test_on_the_way_out_a_write_stuck_on_the_disk_holds_the_job_for_a_bound_only(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, waits: _VirtualWaits,
 ) -> None:
     monkeypatch.setattr(job_log_writer, "LOCK_WAIT_S", 0.3)
-    fake = _FileThatStallsOn("gpu_health_summary")
+    monkeypatch.setattr(job_log_writer, "NOTE_WAIT_S", 0.2)
+    fake = _FileThatStallsOn("gpu_health_summary", waits)
     writer = _writer_on(tmp_path, fake)
     _on_the_way_out(writer)
     try:
-        started = time.monotonic()
         # The lock is free: it is the write itself that doesn't return.
-        assert _returns_within(5.0, lambda: writer.log("gpu_health_summary: x")) is False
+        assert _returns_soon(lambda: writer.log("gpu_health_summary: x")) is False
+        assert waits.waited == [0.3]
         assert writer.stuck is True
-        assert _returns_within(5.0, lambda: writer.log("a traceback line")) is False
-        assert _returns_within(5.0, lambda: writer.exit(1, error="broke")) is None
-        assert _returns_within(5.0, writer.close) is None
-        assert time.monotonic() - started < 2.5
+        assert _returns_soon(lambda: writer.log("a traceback line")) is False
+        assert waits.waited == [0.3]  # a stuck log is waited on no more
+        assert _returns_soon(lambda: writer.exit(1, error="broke")) is None
+        assert waits.waited == [0.3, 0.3]  # the exit line waits its full bound once more
+        assert _returns_soon(writer.close) is None
+        assert waits.waited == [0.3, 0.3]
         assert not any('"exit"' in part for part in fake.parts)
     finally:
         fake.release.set()
+
+
+class _Call:
+    """Each way a line is written, on a writer whose lock a stalled write holds."""
+
+    @staticmethod
+    def emit(writer: JobLogWriter) -> None:
+        assert writer.log("a line") is False
+
+    @staticmethod
+    def emit_on_the_way_out(writer: JobLogWriter) -> None:
+        _on_the_way_out(writer)
+        assert writer.log("a line") is False
+
+    @staticmethod
+    def exit(writer: JobLogWriter) -> None:
+        assert writer.exit(0) is None
+
+    @staticmethod
+    def close(writer: JobLogWriter) -> None:
+        assert writer.close() is None
+
+
+@pytest.mark.parametrize("way", ["emit", "emit_on_the_way_out", "exit", "close"])
+def test_every_way_a_line_is_written_gives_up_after_one_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    way: str, waits: _VirtualWaits,
+) -> None:
+    monkeypatch.setattr(job_log_writer, "LOCK_WAIT_S", 0.3)
+    fake = _FileThatStallsOn('"gpu_health"', waits)
+    writer = _writer_on(tmp_path, fake)
+    stalled = threading.Thread(
+        target=writer.emit, args=("gpu_health", {"readable": True}), daemon=True,
+    )
+    stalled.start()
+    assert fake.in_write.wait(MUST_HAPPEN_S)
+    call = getattr(_Call, way)
+    try:
+        _returns_soon(lambda: call(writer))
+        assert waits.waited == [0.3]
+        assert fake.parts == []
+        _returns_soon(lambda: call(writer))  # the log is stuck now: no second bound
+        assert waits.waited == [0.3]
+        assert fake.parts == []
+    finally:
+        fake.release.set()
+    stalled.join(MUST_HAPPEN_S)
+
+    assert [json.loads(part)["type"] for part in fake.parts] == ["gpu_health"]
+    if way == "exit":
+        assert "exit() called twice" in capsys.readouterr().err
 
 
 def test_on_the_way_out_lines_land_in_order_and_the_exit_line_last(tmp_path: Path) -> None:
@@ -1522,29 +1837,31 @@ def test_on_the_way_out_lines_land_in_order_and_the_exit_line_last(tmp_path: Pat
     assert [json.loads(line)["type"] for line in lines] == ["log", "exit"]
 
 
-def test_on_the_way_out_a_log_from_inside_a_write_does_not_deadlock(tmp_path: Path) -> None:
+def test_on_the_way_out_a_log_from_inside_a_write_does_not_deadlock(
+    tmp_path: Path, waits: _VirtualWaits,
+) -> None:
     writer = JobLogWriter(str(tmp_path))
     atexit.unregister(writer.close)
     writer._file.close()
     fake = _FileThatLogsWhileWriting(writer)
     writer._file = fake
     _on_the_way_out(writer)
-    assert _returns_within(MUST_HAPPEN_S, lambda: writer.emit("log", "outer")) is True
+    assert writer.emit("log", "outer") is True
     assert len(fake.parts) == 2
     assert writer.stuck is False
+    # A deadlock is a wait on itself: it would show as a bound run out.
+    assert waits.waited == []
 
 
-class _StallingStream:
+class _StallingStream(_Stalls):
     """A stderr whose writes stall until released, as a stalled trainer_stdout.log does."""
 
-    def __init__(self) -> None:
+    def __init__(self, waits: _VirtualWaits) -> None:
+        super().__init__(waits)
         self.text: list[str] = []
-        self.in_write = threading.Event()
-        self.release = threading.Event()
 
     def write(self, text: str) -> int:
-        self.in_write.set()
-        self.release.wait(MUST_HAPPEN_S * 4)
+        self._stall()
         self.text.append(text)
         return len(text)
 
@@ -1562,46 +1879,46 @@ def _say(text: str) -> Any:
 
 
 def test_on_the_way_out_a_stalled_stderr_cannot_hold_the_stuck_warning(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, waits: _VirtualWaits,
 ) -> None:
     monkeypatch.setattr(job_log_writer, "LOCK_WAIT_S", 0.3)
-    monkeypatch.setattr(job_log_writer, "NOTE_WAIT_S", 0.3, raising=False)
-    stderr = _StallingStream()
+    monkeypatch.setattr(job_log_writer, "NOTE_WAIT_S", 0.2)
+    stderr = _StallingStream(waits)
     monkeypatch.setattr(sys, "stderr", stderr)
-    fake = _FileThatStallsOn("gpu_health_summary")
+    fake = _FileThatStallsOn("gpu_health_summary", waits)
     writer = _writer_on(tmp_path, fake)
     _on_the_way_out(writer)
     try:
-        started = time.monotonic()
         # The job log stalls, and so does the stderr the warning about it goes to.
-        assert _returns_within(5.0, lambda: writer.log("gpu_health_summary: x")) is False
+        assert _returns_soon(lambda: writer.log("gpu_health_summary: x")) is False
         assert writer.stuck is True
-        assert _returns_within(5.0, lambda: writer.exit(0)) is None
-        assert time.monotonic() - started < 2.5
+        assert _returns_soon(lambda: writer.exit(0)) is None
+        # The write, the warning, the exit line: one bound each.
+        assert waits.waited == [0.3, 0.2, 0.3]
     finally:
         fake.release.set()
         stderr.release.set()
 
 
 def test_a_note_to_a_stalled_stderr_waits_once_for_a_bound_then_not_at_all(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, waits: _VirtualWaits,
 ) -> None:
-    monkeypatch.setattr(job_log_writer, "NOTE_WAIT_S", 0.3, raising=False)
-    stderr = _StallingStream()
+    monkeypatch.setattr(job_log_writer, "NOTE_WAIT_S", 0.3)
+    stderr = _StallingStream(waits)
     monkeypatch.setattr(sys, "stderr", stderr)
     try:
-        started = time.monotonic()
-        assert _returns_within(5.0, lambda: _say("first")) is False
-        assert _returns_within(5.0, lambda: _say("second")) is False
-        assert time.monotonic() - started < 1.0  # one bound, then given up at once
+        assert _returns_soon(lambda: _say("first")) is False
+        assert _returns_soon(lambda: _say("second")) is False
+        assert waits.waited == [0.3]  # one bound, then given up at once
         assert stderr.in_write.is_set()
     finally:
         stderr.release.set()
-    # The stalled write has landed: notes get through again, and in order.
-    deadline = time.monotonic() + MUST_HAPPEN_S
-    while stderr.text != ["first\n"] and time.monotonic() < deadline:
-        time.sleep(0.01)
+    # The stream takes the next note once the stalled write's thread has ended.
+    assert stderr.stalled_thread is not None
+    stderr.stalled_thread.join(MUST_HAPPEN_S)
+    assert not stderr.stalled_thread.is_alive()
     assert _say("third") is True
+    assert waits.waited == [0.3]
     assert stderr.text == ["first\n", "third\n"]
 
 
@@ -1610,12 +1927,6 @@ def test_a_note_says_what_it_says_when_stderr_is_fine(
 ) -> None:
     assert _say("WARNING: something") in (True, None)
     assert capsys.readouterr().err == "WARNING: something\n"
-
-
-def _returns_within(seconds: float, call: Any) -> Any:
-    results: queue.Queue = queue.Queue()
-    threading.Thread(target=lambda: results.put(call()), daemon=True).start()
-    return results.get(timeout=seconds)
 
 
 def test_a_line_is_written_and_says_so(tmp_path: Path) -> None:

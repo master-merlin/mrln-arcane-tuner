@@ -17,7 +17,7 @@ from typing import Any
 
 import psutil
 
-from app.core.sampler_compare.plan import BACKEND
+from app.core.sampler_compare.plan import BACKEND, CONTROLLER_KEYS, SEED_KEY
 from app.engine.strategies.timestep_keys import (
     NOISE_SAMPLER_KEYS,
     NOISE_SAMPLER_SCHEMA_DEFAULTS,
@@ -37,11 +37,14 @@ _TOLERANCE = 1e-9
 
 _TEXT_KEYS = frozenset({"timestep_sampling", "noise_sampler", "band_table_objective"})
 _LIST_KEYS = frozenset({"fixed_sigmas", "band_table"})
+_BOOL_KEYS = frozenset(CONTROLLER_KEYS)
 
 
 def _canonical_value(key: str, value: Any) -> Any:
     if key in _TEXT_KEYS:
         return value
+    if key in _BOOL_KEYS:
+        return value.strip().lower() == "true" if isinstance(value, str) else bool(value)
     if key in _LIST_KEYS:
         return [float(v) for v in value] if isinstance(value, list) else value
     try:
@@ -51,10 +54,10 @@ def _canonical_value(key: str, value: Any) -> Any:
 
 
 def canonical_sampler(config: dict) -> dict:
-    """The config's timestep and noise sampler keys under their canonical names, as the samplers
-    read them: the canonical key first, else its older name. No defaults are added."""
+    """The config's timestep, noise sampler and controller keys under their canonical names, as
+    training reads them: the canonical key first, else its older name. No defaults are added."""
     out: dict[str, Any] = {}
-    for key in ("timestep_sampling", *TIMESTEP_PARAMETERS, *NOISE_SAMPLER_KEYS):
+    for key in ("timestep_sampling", *TIMESTEP_PARAMETERS, *NOISE_SAMPLER_KEYS, *CONTROLLER_KEYS):
         if config.get(key) is not None:
             out[key] = _canonical_value(key, config[key])
             continue
@@ -66,6 +69,8 @@ def canonical_sampler(config: dict) -> dict:
 
 
 def _logged_default(key: str) -> Any:
+    if key in _BOOL_KEYS:
+        return False  # the controller is off unless a run config turns it on
     if key in NOISE_SAMPLER_SCHEMA_DEFAULTS:
         return NOISE_SAMPLER_SCHEMA_DEFAULTS[key]
     return TIMESTEP_SCHEMA_DEFAULTS.get(key)
@@ -80,9 +85,10 @@ def _differs(got: Any, want: Any) -> bool:
 def sampler_mismatch(logged_config: dict, effective: dict) -> str | None:
     """Why the sampler a run logged is not the effective one asked for, or None. A key the log
     carries under neither name counts as its schema default. An effective sampler without a noise
-    sampler asks for it off."""
+    sampler asks for it off, and one without the controller asks for the controller off."""
     logged = canonical_sampler(logged_config)
-    wanted = {"noise_sampler": NOISE_SAMPLER_SCHEMA_DEFAULTS["noise_sampler"], **effective}
+    wanted = {"noise_sampler": NOISE_SAMPLER_SCHEMA_DEFAULTS["noise_sampler"],
+              **{key: _logged_default(key) for key in CONTROLLER_KEYS}, **effective}
     for key, want in wanted.items():
         got = logged.get(key, _logged_default(key))
         if not _differs(got, want):
@@ -101,13 +107,96 @@ def _own_draw(definition: Any) -> bool:
     return not capabilities(definition).get("supports_flow_timestep_sampling", True)
 
 
-def refusal(definition: Any, arms: dict[str, dict], *, own_draw: bool | None = None) -> str | None:
+def normalised_context(context: dict | None) -> dict:
+    """What a seeded table and the start conditions read (``plan.seed_context``), each key that is
+    missing or empty filled from its source: the run-config schema's resolutions and noise draws,
+    the noise map's band count and steps."""
+    from app.engine.core.band_seed import resolved_resolutions
+    from app.engine.core.noise_map import DEFAULT_BANDS, MapOptions
+    from app.engine.models.base import BaseTrainingConfig
+
+    context = context or {}
+    draws = context.get("noise_draws")
+    return {
+        "resolutions": resolved_resolutions(context.get("resolutions")),
+        "bands": int(context.get("bands") or DEFAULT_BANDS),
+        "steps": int(context.get("steps") or MapOptions().steps),
+        "noise_draws": int(draws if draws is not None
+                           else BaseTrainingConfig.model_fields["validation_noise_draws"].default),
+    }
+
+
+def _seed_floor(settings: dict) -> float:
+    from app.engine.strategies.timestep_keys import noise_sampler_setting
+
+    return float(noise_sampler_setting(settings, "band_table_floor"))
+
+
+def _seeds(definition: Any, arms: dict[str, dict], context: dict) -> tuple[str | None, dict[str, dict]]:
+    """(why an arm's family-seeded table can't be made, or None; each seeded arm's table and recipe)."""
+    from app.engine.core.band_seed import BandSeedUnavailable, family_band_table
+
+    out = {}
+    for arm, settings in arms.items():
+        if SEED_KEY not in settings:
+            continue
+        try:
+            out[arm] = family_band_table(definition, resolutions=context["resolutions"], bands=context["bands"],
+                                         steps=context["steps"], sampler_floor=_seed_floor(settings))
+        except BandSeedUnavailable as exc:
+            return f"arm {arm}: {exc}", out
+    return None, out
+
+
+def _arm_refusal(definition: Any, arms: dict[str, dict], context: dict, seeds: dict[str, dict]) -> str | None:
+    """The controller's start conditions, then the product's own setup and first draws of each arm
+    with a noise sampler on (the seeded table in place of the directive)."""
+    from app.engine.components.radc_controller.requirements import config_refusal
+    from app.engine.core import noise_map
+
+    for arm, settings in arms.items():
+        reason = config_refusal({**settings, "validation_enabled": True,
+                                 "validation_noise_draws": context["noise_draws"]})
+        if reason:
+            return f"arm {arm}: {reason}"
+    for arm, settings in arms.items():
+        if settings.get("noise_sampler", "off") in (None, "off"):
+            continue
+        config = {key: settings[key] for key in NOISE_SAMPLER_KEYS if key in settings}
+        if arm in seeds:
+            config["band_table"] = seeds[arm]["table"]
+        # The shell builds the sampler from its config: the band count goes there.
+        config["validation_timestep_bands"] = context["bands"]
+        row = noise_map.map_definition(definition, noise_map.SamplerSpec(arm, config), context["resolutions"][0],
+                                       steps=1, phases=1, bands=context["bands"])
+        if row["status"] != "mapped":
+            return f"arm {arm}: {row['reason']}"
+    return None
+
+
+def refusal(definition: Any, arms: dict[str, dict], *, own_draw: bool | None = None,
+            context: dict | None = None) -> str | None:
     """Why no comparison can train ``definition`` with ``arms``, or None: the product's own
     checks, as its trainer would make them once the weights are loaded. A definition whose trainer
     draws its own timesteps takes no timestep key (a noise sampler, or no setting, it takes), an
     arm with a noise sampler on sets no timestep key either, and every arm measures validation loss, which ``validation_split.refusal_reason`` refuses without
-    the trainer's ``validation_timestep_domain``. ``own_draw``: :func:`_own_draw`, when the
-    caller has it already."""
+    the trainer's ``validation_timestep_domain``. Then, per arm, the controller's start conditions
+    (training's own sentence), the family-seeded table, and the setup and first draws of a noise
+    sampler. ``own_draw``: :func:`_own_draw`, when the caller has it already; ``context``:
+    :func:`normalised_context`'s input."""
+    return _refusal(definition, arms, own_draw, normalised_context(context))[0]
+
+
+def _refusal(definition: Any, arms: dict[str, dict], own_draw: bool | None,
+             context: dict) -> tuple[str | None, dict[str, dict]]:
+    reason = _definition_refusal(definition, arms, own_draw)
+    if reason:
+        return reason, {}
+    reason, seeds = _seeds(definition, arms, context)
+    return reason or _arm_refusal(definition, arms, context, seeds), seeds
+
+
+def _definition_refusal(definition: Any, arms: dict[str, dict], own_draw: bool | None) -> str | None:
     from app.engine.core.noise_map import NO_FLOW_SAMPLING
     from app.engine.core.pipeline import validation_split
     from app.engine.models.registry import registry
@@ -139,36 +228,22 @@ def hub_paths(definition: Any) -> list[str]:
                    if isinstance(getattr(c, "path", None), str) and c.path.startswith("huggingface:")})
 
 
-def facts_here(definition_id: str, arms: dict[str, dict]) -> dict:
-    """The facts, resolved in this process (it imports the engine, and with it torch). A definition
-    no comparison can train (``refusal``) raises ``ValueError`` naming why."""
-    from app.engine.core.pipeline.pipeline_data import _resolve_api_port
-    from app.engine.models.registry import registry
+def _effective(definition: Any, settings: dict, own_draw: bool, seed: dict | None) -> dict:
+    """One arm's effective sampler and where each value comes from."""
     from app.engine.strategies.timestep_sampling import apply_family_timestep_defaults
 
-    registry.initialize()
-    definition = registry.get_definition(definition_id)
-    if definition is None:
-        raise ValueError(f"no model definition {definition_id!r}")
-    own_draw = _own_draw(definition)
-    reason = refusal(definition, arms, own_draw=own_draw)
-    if reason:
-        raise ValueError(f"the comparison can't train {definition_id}: {reason}")
-    resolved = {}
-    for arm, settings in arms.items():
-        given = canonical_sampler(settings)
-        effective: dict[str, Any] = {}
-        source: dict[str, str] = {}
-        if given.get("noise_sampler", "off") != "off":
-            # A noise sampler replaces the timestep draw: its keys alone set what the run draws.
-            for key in NOISE_SAMPLER_KEYS:
-                effective[key] = given.get(key, _canonical_value(key, NOISE_SAMPLER_SCHEMA_DEFAULTS[key]))
-                source[key] = "arm" if key in given else "schema"
-            resolved[arm] = {"effective": effective, "source": source}
-            continue
-        if own_draw:  # its own draw, which no key sets
-            resolved[arm] = {"effective": effective, "source": source}
-            continue
+    given = canonical_sampler(settings)
+    effective: dict[str, Any] = {}
+    source: dict[str, str] = {}
+    if given.get("noise_sampler", "off") != "off":
+        # A noise sampler replaces the timestep draw: its keys alone set what the run draws.
+        for key in NOISE_SAMPLER_KEYS:
+            effective[key] = given.get(key, _canonical_value(key, NOISE_SAMPLER_SCHEMA_DEFAULTS[key]))
+            source[key] = "arm" if key in given else "schema"
+        if seed is not None:
+            effective["band_table"] = _canonical_value("band_table", seed["table"])
+            source["band_table"] = "seed"
+    elif not own_draw:  # a definition that draws its own way takes no key
         config = apply_family_timestep_defaults(definition, copy.deepcopy(settings))
         filled = canonical_sampler(config)
         for key in ("timestep_sampling", *TIMESTEP_PARAMETERS):
@@ -178,9 +253,34 @@ def facts_here(definition_id: str, arms: dict[str, dict]) -> dict:
             elif key in TIMESTEP_SCHEMA_DEFAULTS:
                 effective[key] = _canonical_value(key, TIMESTEP_SCHEMA_DEFAULTS[key])
                 source[key] = "schema"
-        resolved[arm] = {"effective": effective, "source": source}
-    return {"api_port": _resolve_api_port(), "arms": resolved, "hub_paths": hub_paths(definition),
-            "local_hub_paths": loader_hub_paths(definition)}
+    for key in CONTROLLER_KEYS:
+        if key in given:
+            effective[key], source[key] = given[key], "arm"
+    out = {"effective": effective, "source": source}
+    if seed is not None:
+        out["band_seed"] = seed["recipe"]
+    return out
+
+
+def facts_here(definition_id: str, arms: dict[str, dict], context: dict | None = None) -> dict:
+    """The facts, resolved in this process (it imports the engine, and with it torch). A definition
+    no comparison can train (``refusal``) raises ``ValueError`` naming why. ``context`` is what a
+    seeded table and the controller's start conditions read (:func:`normalised_context`)."""
+    from app.engine.core.pipeline.pipeline_data import _resolve_api_port
+    from app.engine.models.registry import registry
+
+    context = normalised_context(context)
+    registry.initialize()
+    definition = registry.get_definition(definition_id)
+    if definition is None:
+        raise ValueError(f"no model definition {definition_id!r}")
+    own_draw = _own_draw(definition)
+    reason, seeds = _refusal(definition, arms, own_draw, context)
+    if reason:
+        raise ValueError(f"the comparison can't train {definition_id}: {reason}")
+    resolved = {arm: _effective(definition, settings, own_draw, seeds.get(arm)) for arm, settings in arms.items()}
+    return {"api_port": _resolve_api_port(), "family": definition.family, "arms": resolved,
+            "hub_paths": hub_paths(definition), "local_hub_paths": loader_hub_paths(definition)}
 
 
 def kill_all(processes: list[psutil.Process], wait_s: float) -> None:
@@ -219,9 +319,12 @@ def run_child(argv: list[str], env: dict[str, str], timeout_s: float) -> tuple[i
     return proc.returncode, out, err
 
 
-def facts_in_child(definition_id: str, arms: dict[str, dict], env: dict[str, str], python: str) -> dict:
+def facts_in_child(definition_id: str, arms: dict[str, dict], env: dict[str, str], python: str,
+                   context: dict | None = None) -> dict:
     """``facts_here`` in a child of ``python`` under ``env``, bounded by ``CHILD_TIMEOUT_S``."""
     argv = [python, "-m", "app.core.sampler_compare.facts", definition_id, json.dumps(arms)]
+    if context is not None:
+        argv.append(json.dumps(context))
     try:
         code, stdout, stderr = run_child(argv, env, CHILD_TIMEOUT_S)
     except subprocess.TimeoutExpired:
@@ -358,8 +461,9 @@ def main(argv: list[str]) -> int:
         sys.stdout.write(MARKER + json.dumps(rebuild_masks_here(argv[1], float(argv[2]))) + "\n")
         sys.stdout.flush()
         return 0
-    definition_id, arms = argv
-    sys.stdout.write(MARKER + json.dumps(facts_here(definition_id, json.loads(arms))) + "\n")
+    definition_id, arms, *rest = argv
+    context = json.loads(rest[0]) if rest else None
+    sys.stdout.write(MARKER + json.dumps(facts_here(definition_id, json.loads(arms), context)) + "\n")
     sys.stdout.flush()
     return 0
 

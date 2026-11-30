@@ -347,6 +347,103 @@ def test_the_dry_runs_facts_child_refuses_a_definition_it_cannot_compare(tmp_pat
         facts.facts_in_child("sdxl_base_1.0", {"a": {"timestep_sampling": "radc"}}, env, sys.executable)
 
 
+CONTEXT = {"resolutions": [1024], "bands": 8, "steps": 64, "noise_draws": 2}
+SEEDED = {"noise_sampler": "band_table", "band_table_seed": "family"}
+
+
+def _family_table(definition_id, **changes):
+    from app.engine.core.band_seed import family_band_table
+
+    options = {"resolutions": [1024], "bands": 8, "steps": 64, "sampler_floor": 0.01, **changes}
+    return family_band_table(registry.get_definition(definition_id), **options)["table"]
+
+
+def test_setup_parity_a_seeded_arm_gets_the_factorys_table():
+    got = facts.facts_here("moss-image-base", {"own": {}, "seeded": SEEDED}, CONTEXT)
+    seeded = got["arms"]["seeded"]
+    assert seeded["effective"]["band_table"] == _family_table("moss-image-base")
+    assert seeded["source"]["band_table"] == "seed"
+    assert seeded["band_seed"]["resolutions"] == [1024]
+    assert "band_seed" not in got["arms"]["own"]
+    assert got["family"] == registry.get_definition("moss-image-base").family
+
+
+def test_a_16_band_seeded_arm_is_probed_on_a_16_band_sampler():
+    got = facts.facts_here("moss-image-base", {"own": {}, "seeded": SEEDED}, {**CONTEXT, "bands": 16})
+    assert len(got["arms"]["seeded"]["effective"]["band_table"]) == 16
+    explicit = {"noise_sampler": "band_table", "band_table": [0.0625] * 16}
+    facts.facts_here("moss-image-base", {"own": {}, "explicit": explicit}, {**CONTEXT, "bands": 16})
+    with pytest.raises(ValueError, match="arm explicit: .*16.*8|arm explicit: .*8.*16"):
+        facts.facts_here("moss-image-base", {"own": {}, "explicit": explicit}, CONTEXT)
+
+
+def test_a_missing_context_or_resolution_falls_back_to_the_schemas():
+    from app.engine.core.noise_map import DEFAULT_BANDS, MapOptions
+    from app.engine.models.base import BaseTrainingConfig
+
+    fields = BaseTrainingConfig.model_fields
+    assert facts.normalised_context(None) == {
+        "resolutions": fields["resolutions"].default, "bands": DEFAULT_BANDS, "steps": MapOptions().steps,
+        "noise_draws": fields["validation_noise_draws"].default}
+    for resolutions in (None, []):
+        got = facts.facts_here("moss-image-base", {"own": {}, "seeded": SEEDED}, {**CONTEXT, "resolutions": resolutions})
+        assert got["arms"]["seeded"]["band_seed"]["resolutions"] == fields["resolutions"].default
+    got = facts.facts_here("moss-image-base", {"own": {}, "lab": LAB})
+    assert got["arms"]["lab"]["effective"]["band_table"] == TABLE
+
+
+def test_a_controller_arm_is_refused_with_trainings_own_sentence():
+    with pytest.raises(ValueError, match="needs noise_sampler band_table"):
+        facts.facts_here("moss-image-base", {"own": {}, "ctrl": {"radc_controller_enabled": True}}, CONTEXT)
+    ctrl = {**LAB, "radc_controller_enabled": True}
+    with pytest.raises(ValueError, match="needs validation_noise_draws of 2 or more"):
+        facts.facts_here("moss-image-base", {"own": {}, "ctrl": ctrl}, {**CONTEXT, "noise_draws": 1})
+    got = facts.facts_here("moss-image-base", {"own": {}, "ctrl": ctrl}, CONTEXT)
+    assert got["arms"]["ctrl"]["effective"]["radc_controller_enabled"] is True
+    assert got["arms"]["ctrl"]["source"]["radc_controller_enabled"] == "arm"
+
+
+def test_a_family_that_cannot_take_the_band_table_is_refused_naming_why():
+    from app.engine.core.pipeline import validation_split
+    from app.engine.core.pipeline.pipeline_base import applies_noise_weight
+
+    found = None
+    for definition_id in registry.list_models():
+        definition = registry.get_definition(definition_id)
+        family = registry.get_family_class(definition.family)(definition, {})
+        trainer = family.get_trainer_class()
+        offers = validation_split.refusal_reason(getattr(family, "family_name", None) or definition.family,
+                                                 getattr(trainer, "validation_timestep_domain", None), [], {}, {}) is None
+        if offers and not applies_noise_weight(trainer):
+            found = definition_id
+            break
+    assert found is not None, "no definition that offers validation computes its own step loss"
+    with pytest.raises(ValueError, match="does not apply the importance weight"):
+        facts.facts_here(found, {"own": {}, "lab": LAB}, CONTEXT)
+    for definition_id in ("hidream_o1_image", "wan2.2-t2v-a14b", "wan2.2-i2v-a14b", "bernini-r-14b"):
+        with pytest.raises(ValueError, match="Validation is unavailable"):
+            facts.facts_here(definition_id, {"own": {}, "ctrl": {"radc_controller_enabled": True}}, CONTEXT)
+
+
+def test_measurement_identity_a_run_that_ran_the_controller_is_not_an_arm_without_it():
+    off = {**TABLE_EFFECTIVE}
+    assert facts.sampler_mismatch({**off, "radc_controller_enabled": True}, off) == \
+        "the run's radc_controller_enabled is True, not False"
+    on = {**off, "radc_controller_enabled": True}
+    assert facts.sampler_mismatch(off, on) == "the run's radc_controller_enabled is False, not True"
+    assert facts.sampler_mismatch({**off, "radc_controller_enabled": False}, off) is None
+    assert facts.sampler_mismatch(on, on) is None
+
+
+TABLE_EFFECTIVE = {"noise_sampler": "band_table", "band_table": TABLE}
+
+
+def test_an_arm_without_a_controller_key_records_none():
+    got = facts.facts_here("moss-image-base", {"own": {}, "lab": LAB}, CONTEXT)
+    for arm in ("own", "lab"):
+        assert "radc_controller_enabled" not in got["arms"][arm]["effective"]
+
+
 def _hf_world(monkeypatch, external):
     from app.core import hf_auth
     from app.core.schemas.model_overrides import ModelSettings, ModelSourceType

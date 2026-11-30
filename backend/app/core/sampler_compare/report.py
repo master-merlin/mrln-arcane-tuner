@@ -11,12 +11,14 @@ import datetime
 import json
 from typing import Any
 
-from app.core.sampler_compare import isolation, plan, runner
+from app.core.sampler_compare import isolation, plan, promotion, runner
 from app.core.sampler_compare.plan import Comparison
+from app.engine.components.radc_controller.log import ordered_actions, summarise_decisions
 from app.engine.core import validation_compare as vc
 
 REPORT_VERSION = 1
-_SOURCES = {"arm": "from the arm", "family": "from the family", "schema": "from the schema"}
+_SOURCES = {"arm": "from the arm", "family": "from the family", "schema": "from the schema",
+            "seed": "from the family's band shares"}
 _PEAKS = ("minutes", "peak_temperature_c", "peak_vram_mib", "peak_power_w", "min_available_ram_gib",
           "peak_rss_gib", "mean_step_time_s", "stopped_for")
 
@@ -43,10 +45,10 @@ def sampler_text(facts: dict, arm: str) -> dict[str, str]:
             for key, value in resolved["effective"].items()}
 
 
-def _settings(c: Comparison, definition_id: str) -> dict[str, Any]:
+def _settings(c: Comparison, definition_id: str, family: str | None) -> dict[str, Any]:
     return {
-        "name": c.name, "model": definition_id, "reference_job": c.reference_job, "dataset": c.dataset,
-        "arms": c.arms, "seeds": list(c.seeds), "steps": c.steps,
+        "name": c.name, "model": definition_id, "family": family, "reference_job": c.reference_job,
+        "dataset": c.dataset, "arms": c.arms, "baseline": c.baseline, "seeds": list(c.seeds), "steps": c.steps,
         "passes": plan.passes(c.steps, c.validation.every),
         "validation": {"every": c.validation.every, "noise_draws": c.validation.noise_draws,
                        "holdout_fraction": c.validation.holdout_fraction, "split_seed": c.validation.split_seed},
@@ -63,9 +65,11 @@ def _rows(c: Comparison, prepared: runner.Prepared) -> tuple[list[dict], list, l
         folder = runner.run_dir(c, name, prepared.definition_id)
         records = runner.metrics(folder)
         finished = folder.exists() and runner.is_complete(folder, c, records)
+        controller = runner.controller_on(prepared.requested[name])
+        decisions = summarise_decisions(str(folder)) if controller else None  # read once, for both uses
         # The report records no measurement: ``vc.compare`` refuses runs that measure differently.
         why = runner.reusable(folder, c, name, prepared.requested[name], prepared.manifest, records,
-                              record=False) if finished else None
+                              record=False, decisions=decisions) if finished else None
         if finished and why:
             refusals.append(f"{name}: {why}")
         elif finished:
@@ -76,6 +80,8 @@ def _rows(c: Comparison, prepared: runner.Prepared) -> tuple[list[dict], list, l
             "refused": why, "run_dir": str(folder) if folder.exists() else None,
             **{key: record.get(key) for key in _PEAKS},
             "sampler": sampler_text(prepared.facts, arm),
+            "controller_on": controller,
+            "controller": None if decisions is None or decisions.empty else decisions.counts(),
         })
     return rows, accepted, refusals
 
@@ -87,6 +93,28 @@ def _pairs(result: dict) -> list[dict]:
 
 def _cell(value: Any, width: int) -> str:
     return f"{'-' if value is None else value:>{width}}"
+
+
+def _controller_line(summary: dict | None) -> str:
+    if summary is None:
+        return "    controller: no decision logged"
+    counts = ", ".join(f"{count} {action}" for action, count in ordered_actions(summary["actions"]))
+    version = summary["last_version"]
+    return f"    controller: {counts or 'no decision'}; table v{'-' if version is None else version}"
+
+
+def _promotion_lines(out: dict) -> list[str]:
+    found = out["promotion"]
+    if found is None:
+        return []
+    lines = [f"Promotion against {found['baseline']} ({out['settings']['family']}):"]
+    for arm, verdict in found["arms"].items():
+        if verdict["verdict"] == promotion.NO_VERDICT:
+            lines.append(f"  {arm}: {promotion.NO_VERDICT}: {verdict['reason']}")
+            continue
+        gap = "" if verdict["gap"] is None else f", gap {verdict['gap']:+.5f}"
+        lines.append(f"  {arm}: {verdict['verdict']} ({verdict['reason']}{gap})")
+    return lines
 
 
 def _text(out: dict) -> str:
@@ -103,6 +131,7 @@ def _text(out: dict) -> str:
         for p in out["pairs"]:
             interval = "no interval" if p["interval"] is None else f"[{p['interval'][0]:+.5f}, {p['interval'][1]:+.5f}]"
             lines.append(f"{p['a']} - {p['b']}: gap {p['gap']:+.5f}, 95% {interval}: {p['verdict']}")
+    lines += _promotion_lines(out)
     lines += ["", f"Settings: {json.dumps(out['settings'])}", ""]
     lines.append(f"{'run':<28}{'done':<6}{'used':<6}{'min':>7}{'peak C':>8}{'VRAM MiB':>10}{'W':>7}"
                  f"{'min RAM GiB':>13}  stop")
@@ -113,6 +142,8 @@ def _text(out: dict) -> str:
                      f"{_cell(row['peak_temperature_c'], 8)}{_cell(row['peak_vram_mib'], 10)}"
                      f"{_cell(row['peak_power_w'], 7)}{_cell(row['min_available_ram_gib'], 13)}  {stop}")
         lines.append("    sampler: " + ", ".join(f"{k} {v}" for k, v in row["sampler"].items()))
+        if row["controller_on"]:
+            lines.append(_controller_line(row["controller"]))
     lines.append("")
     lines += [f"- {note}" for note in out["notes"]]
     return "\n".join(lines) + "\n"
@@ -139,11 +170,12 @@ def write_report(c: Comparison, queue_stop: str | None, prepared: runner.Prepare
     out = {
         "version": REPORT_VERSION,
         "written": f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S}",
-        "settings": _settings(c, prepared.definition_id),
+        "settings": _settings(c, prepared.definition_id, prepared.facts.get("family")),
         "queue_stop": queue_stop,
         "runs": rows,
         "floor": result["floor"] if result else None,
         "pairs": _pairs(result) if result else [],
+        "promotion": promotion.promotion(c.baseline, list(c.arms), rows, result, compare_error),
         "notes": notes,
         "compare_error": compare_error,
     }

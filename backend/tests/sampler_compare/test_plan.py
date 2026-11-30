@@ -10,6 +10,8 @@ from app.engine.core.pipeline.validation_pass import is_due
 from app.engine.models.base import BaseTrainingConfig
 from app.engine.strategies.timestep_keys import NOISE_SAMPLER_KEYS, TIMESTEP_KEYS
 
+from .conftest import SEEDED, SEEDED_ARMS, seed_recipe
+
 CONFIG = {
     "version": 1,
     "name": "radc-moss",
@@ -278,3 +280,115 @@ def test_names_and_paths_are_no_part_of_an_identity(tmp_path):
 
 def test_a_run_without_an_identity_differs(tmp_path):
     assert plan.identity_difference(None, _identity(_comparison(tmp_path))) == ["no recorded identity"]
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected"),
+    [
+        ({"arms": {"own": {}, "ctrl": {"radc_controller_enabled": "yes"}}},
+         "arm ctrl: radc_controller_enabled must be true or false, not 'yes'"),
+        ({"arms": {"own": {}, "seeded": {**SEEDED, "band_table_seed": "uniform"}}},
+         "arm seeded: band_table_seed must be 'family', not 'uniform'"),
+        ({"arms": {"own": {}, "seeded": {"band_table_seed": "family"}}},
+         "arm seeded: band_table_seed needs noise_sampler band_table in the arm"),
+        ({"arms": {"own": {}, "seeded": {**SEEDED, "band_table": [0.125] * 8}}},
+         "arm seeded: band_table_seed and band_table are both set; give one"),
+        ({"baseline": "nope"}, "baseline 'nope' names no arm"),
+        ({"arms": {"family": {"logit_normal_mu": 0.5}, "seeded": SEEDED}, "baseline": "family"},
+         "the baseline arm 'family' sets logit_normal_mu: it must set no key, since it is the family default"),
+        ({"arms": {"own": {}, "odd": {"learning_rate": 0.1}}},
+         "arm odd: 'learning_rate' is no timestep, noise sampler or controller key (radc_controller_enabled), "
+         "nor band_table_seed"),
+        ({"arms": {"own": {}, "odd": [1]}},
+         "arm odd must be an object of timestep, noise sampler or controller keys (radc_controller_enabled) "
+         "and band_table_seed"),
+    ],
+)
+def test_each_new_arm_key_mistake_is_refused_by_name(tmp_path, changes, expected):
+    with pytest.raises(plan.ConfigError) as caught:
+        _comparison(tmp_path, **changes)
+    assert str(caught.value) == expected
+
+
+def test_a_baseline_and_the_new_arm_keys_load(tmp_path):
+    c = _comparison(tmp_path, arms=SEEDED_ARMS, baseline="family")
+    assert c.baseline == "family"
+    assert plan.seeded_arms(c) == ("seeded", "ctrl")
+    assert _comparison(tmp_path).baseline is None
+
+
+def test_the_reference_jobs_controller_never_leaks_into_an_arm(tmp_path):
+    c = _comparison(tmp_path, arms={"own": {}, "ctrl": {"noise_sampler": "band_table", "radc_controller_enabled": True}})
+    assert plan.run_config({**BASE, "radc_controller_enabled": True}, c, "own", 42)["radc_controller_enabled"] is False
+    assert "radc_controller_enabled" not in plan.run_config(BASE, c, "own", 42)
+    assert plan.run_config(BASE, c, "ctrl", 42)["radc_controller_enabled"] is True
+
+
+def test_a_seeded_arm_trains_the_resolved_table_and_no_directive(tmp_path):
+    c = _comparison(tmp_path, arms={"own": {}, "seeded": SEEDED})
+    config = plan.run_config(BASE, c, "seeded", 42, tables={"seeded": [0.125] * 8})
+    assert config["band_table"] == [0.125] * 8
+    assert "band_table_seed" not in config
+    assert config["noise_sampler"] == "band_table"
+
+
+def test_the_seed_context_is_the_reference_jobs(tmp_path):
+    c = _comparison(tmp_path)
+    assert plan.seed_context({**BASE, "resolutions": [512, 1024], "validation_timestep_bands": 16,
+                              "num_frames": 49}, c) == {
+        "resolutions": [512, 1024], "bands": 16, "steps": 2000, "noise_draws": 4, "num_frames": 49}
+    assert plan.seed_context(BASE, c) == {"resolutions": None, "bands": 8, "steps": 2000, "noise_draws": 4,
+                                          "num_frames": None}
+
+
+@pytest.mark.parametrize(("override", "expected"), [(121, 121), (0, 49), (None, 49)])
+def test_the_seed_contexts_frames_are_the_datasets_override_else_the_jobs(tmp_path, override, expected):
+    c = _comparison(tmp_path)
+    entry = {"dataset_name": "Original", "num_frames": override}
+    assert plan.seed_context({**BASE, "num_frames": 49, "datasets": [entry]}, c)["num_frames"] == expected
+
+
+def _seeded_identity(c, table=None, controller=True, resolutions=(1024,)):
+    table = table or [0.125] * 8
+    arms = {**c.arms, "ctrl": {**SEEDED, "radc_controller_enabled": controller}}
+    c = dataclasses.replace(c, arms=arms)
+    config = plan.run_config(BASE, c, "ctrl", 42, tables={"ctrl": table})
+    effective = {"noise_sampler": "band_table", "band_table": table, "radc_controller_enabled": controller}
+    return plan.identity(c, "moss-image-base", "a", config, effective, _HUB, "m",
+                         band_seed=seed_recipe(None, list(resolutions)))
+
+
+def test_measurement_identity_the_seed_recipe_and_controller_flag_are_in_the_identity(tmp_path):
+    c = _comparison(tmp_path)
+    recorded = _seeded_identity(c)
+    other_table = [0.125] * 6 + [0.1, 0.15]
+    assert plan.identity_difference(recorded, _seeded_identity(c, table=other_table)) == [
+        "config.band_table", "effective_sampler.band_table"]
+    assert "config.radc_controller_enabled" in plan.identity_difference(recorded, _seeded_identity(c, controller=False))
+    assert plan.identity_difference(recorded, _seeded_identity(c, resolutions=(512, 1024))) == [
+        "band_table_seed.resolutions"]
+
+
+def test_an_arm_without_the_new_keys_keeps_its_earlier_identity(tmp_path):
+    c = _comparison(tmp_path)
+    found = _identity(c, arm="uniform")
+    assert "band_table_seed" not in found
+    assert found["config"] == {
+        "learning_rate": 0.0001,
+        "datasets": [{"dataset_name": "Porsche 911 Targa", "repeats": 2}],
+        "validation_enabled": True,
+        "seed": 42,
+        "timestep_sampling": "uniform",
+        "max_train_steps": 2000,
+        "validation_every_n_steps": 500,
+        "validation_noise_draws": 4,
+        "validation_holdout_fraction": 0.3,
+        "validation_split_seed": 0,
+        "validation_timestep_bands": 8,
+        "store_quantized_version": False,
+        "sample_every_n_steps": 0,
+        "sample_before_training": False,
+        "sample_prompts": [],
+        "save_every_n_steps": 0,
+        "resume_from_checkpoint": "",
+    }

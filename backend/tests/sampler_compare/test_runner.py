@@ -27,7 +27,7 @@ from app.engine.core import validation_compare as vc
 from app.engine.core.pipeline.validation_pass import is_due
 
 from . import fake_backend, fake_trainer
-from .conftest import DEFINITION, GIB, FakeClock, fake_facts, listening_owner, started_pids
+from .conftest import DEFINITION, GIB, SEEDED, SEEDED_ARMS, FakeClock, fake_facts, listening_owner, started_pids
 from .test_isolation import hub_snapshot
 
 QUEUE = ["uniform_s42", "radc_s42", "uniform_s43", "radc_s43"]
@@ -736,7 +736,8 @@ def _hub_world(world, tmp_path, monkeypatch):
     cache = tmp_path / "hub"
     hub_snapshot(cache, "org/base", "a" * 40)
     monkeypatch.setattr(isolation, "hub_cache", lambda: cache)
-    world.facts = lambda definition_id, arms, env: {**fake_facts(definition_id, arms, env), "hub_paths": [HUB_PATH]}
+    world.facts = lambda definition_id, arms, env, context: {**fake_facts(definition_id, arms, env, context),
+                                                             "hub_paths": [HUB_PATH]}
     return cache
 
 
@@ -801,8 +802,9 @@ def test_a_local_diffusers_root_downloads_its_hub_components_before_the_identiti
     cache = _hub_world(world, tmp_path, monkeypatch)
     for entry in cache.iterdir():  # an empty cache
         os.rename(entry, tmp_path / entry.name)
-    world.facts = lambda definition_id, arms, env: {**fake_facts(definition_id, arms, env),
-                                                    "hub_paths": [HUB_PATH, HUB_VAE], "local_hub_paths": [HUB_VAE]}
+    world.facts = lambda definition_id, arms, env, context: {**fake_facts(definition_id, arms, env, context),
+                                                             "hub_paths": [HUB_PATH, HUB_VAE],
+                                                             "local_hub_paths": [HUB_VAE]}
     local = _weights(tmp_path / "local-diffusers")
     world.set_settings({"models": {"overrides": {DEFINITION: {"source_type": "local_diffusers",
                                                               "local_path": str(local)}}}})
@@ -937,11 +939,11 @@ def test_a_retry_after_a_failed_start_under_the_same_mask_recipe_reuses_the_copy
 def test_a_definition_the_product_cannot_compare_is_refused_before_the_copy_or_a_download(world):
     from app.core.sampler_compare import facts as facts_module
 
-    def product_facts(definition_id, arms, env):  # the product's own checks, as its child runs them
+    def product_facts(definition_id, arms, env, context):  # the product's own checks, as its child runs them
         try:
-            return facts_module.facts_here("sdxl_base_1.0", arms)
-        except ValueError as exc:
-            raise RuntimeError(f"the product facts child exited with 1: {exc}") from None
+            return facts_module.facts_here("sdxl_base_1.0", arms, context)
+        except facts_module.Refused as exc:
+            raise RuntimeError(str(exc)) from None
 
     def download(*args):
         raise AssertionError("a download for a definition the comparison refuses")
@@ -1284,3 +1286,86 @@ def test_the_recorded_measurement_digest_is_unchanged_for_files_already_recorded
     assert runner._measured_digest(_split(timestep_bands=8)) == recorded
     assert runner._measured_digest(_split()) == recorded
     assert runner._measured_digest(_split(timestep_bands=2)) == recorded
+
+
+# ── Seeded tables and the controller ────────────────────────────────────────
+
+def _files(root):
+    return {str(p): p.stat().st_mtime_ns for p in root.rglob("*") if p.is_file()}
+
+
+@pytest.mark.parametrize(
+    ("change", "key"),
+    [("table", "config.band_table"), ("flag", "config.radc_controller_enabled"),
+     ("recipe", "band_table_seed.resolutions")],
+)
+def test_dataset_snapshot_a_retry_with_another_seeded_table_controller_flag_or_recipe_is_refused(world, change, key):
+    c = world.comparison(arms=SEEDED_ARMS)
+    folder = world.place_finished(c, "ctrl", 42)
+    first = world.prepared(c)
+    assert runner.existing_run(c, "ctrl_s42", folder, first.requested["ctrl_s42"], first.manifest,
+                               record=False)[0] == "reuse"
+    if change == "table":
+        world.seed_table = [0.125] * 6 + [0.1, 0.15]
+    elif change == "flag":
+        c = world.comparison(arms={**SEEDED_ARMS, "ctrl": SEEDED})
+    else:
+        world.seed_resolutions = [512]
+    before = _files(c.work_dir)
+    retry = runner.prepare(c, world.seams(), copy=False)
+    state, why = runner.existing_run(c, "ctrl_s42", folder, retry.requested["ctrl_s42"], retry.manifest,
+                                     record=False)
+    assert state == "refuse" and key in why
+    assert "ctrl_s42 (run earlier)" in runner.refused_runs(c, retry)
+    assert _files(c.work_dir) == before
+
+
+def test_every_requested_identity_of_a_seeded_arm_holds_the_resolved_table(world):
+    world.seed_table = [0.1] * 4 + [0.15] * 4
+    c = world.comparison(arms=SEEDED_ARMS)
+    requested = world.prepared(c).requested
+    for seed in c.seeds:
+        identity = requested[plan.label("ctrl", seed)]
+        assert identity["config"]["band_table"] == identity["effective_sampler"]["band_table"] == [0.1] * 4 + [0.15] * 4
+        assert "band_table_seed" not in identity["config"]
+        assert identity["band_table_seed"]["source"] == "family"
+        assert "band_table_seed" not in requested[plan.label("family", seed)]
+
+
+def test_a_controller_run_without_a_decision_line_is_refused(world):
+    from app.engine.components.radc_controller import log as decision_log
+
+    c = world.comparison(arms=SEEDED_ARMS)
+    prepared = world.prepared(c)
+    folder = world.place_finished(c, "ctrl", 42, mode="no_decisions")
+    requested = prepared.requested["ctrl_s42"]
+    assert runner.finished_run_problem(folder, c, "ctrl_s42", requested, prepared.manifest,
+                                       record=False) == runner.NO_DECISION
+    with open(folder / decision_log.LOG_NAME, "a", encoding="utf-8") as log:
+        log.write(json.dumps({"schema": decision_log.LOG_SCHEMA, "event": "resume", "step": 0}) + "\n")
+    assert runner.finished_run_problem(folder, c, "ctrl_s42", requested, prepared.manifest,
+                                       record=False) == runner.NO_DECISION
+    with open(folder / decision_log.LOG_NAME, "a", encoding="utf-8") as log:
+        log.write(json.dumps({"schema": decision_log.LOG_SCHEMA, "step": 500, "action": "hold", "version": 0,
+                              "reasons": [], "segment": 1, "lineage": ["a"]}) + "\n")
+    assert runner.finished_run_problem(folder, c, "ctrl_s42", requested, prepared.manifest, record=False) is None
+    # An arm without the controller asks for no log.
+    family = world.place_finished(c, "family", 42)
+    assert runner.finished_run_problem(family, c, "family_s42", prepared.requested["family_s42"], prepared.manifest,
+                                       record=False) is None
+
+
+def test_the_facts_seam_gets_the_reference_jobs_resolutions_bands_steps_and_draws(world):
+    contexts = []
+
+    def facts(definition_id, arms, env, context):
+        contexts.append(context)
+        return world.world_facts(definition_id, arms, env, context)
+
+    c = world.comparison(arms=SEEDED_ARMS)
+    runner.prepare(c, world.seams(facts=facts), copy=False)
+    assert contexts == [{"resolutions": None, "bands": 8, "steps": 2000, "noise_draws": 4, "num_frames": None}]
+    world.set_base(resolutions=[512, 768], validation_timestep_bands=16, num_frames=49)
+    runner.prepare(c, world.seams(facts=facts), copy=False)
+    assert contexts[-1] == {"resolutions": [512, 768], "bands": 16, "steps": 2000, "noise_draws": 4,
+                            "num_frames": 49}

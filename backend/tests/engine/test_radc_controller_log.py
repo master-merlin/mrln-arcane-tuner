@@ -5,15 +5,18 @@ import builtins
 import json
 import math
 
-from app.engine.components.radc_controller.controller import Decision, RadcController
+from app.engine.components.radc_controller.controller import ACCEPT, APPLY, HOLD, REVERT, Decision, RadcController
 from app.engine.components.radc_controller.log import (
+    ACTIONS,
     ADVICE_LINE,
     LOG_NAME,
     LOG_SCHEMA,
     append_decision,
     append_event,
     line_for_job_log,
+    ordered_actions,
     read_decisions,
+    summarise_decisions,
 )
 from app.engine.strategies.band_policy import BandPolicy
 from tests.engine.radc_controller_support import stream
@@ -131,3 +134,41 @@ def test_a_trainer_that_never_named_its_start_stores_its_decision_without_a_segm
 
 def test_a_missing_log_reads_as_empty(tmp_path):
     assert read_decisions(str(tmp_path / "nowhere")) == ([], 0)
+
+
+def test_the_decision_summary_reads_either_log_shape(tmp_path):
+    empty = summarise_decisions(str(tmp_path))
+    assert empty.empty and not empty.decided
+    lines = [
+        {"schema": LOG_SCHEMA, "step": 500, "action": "apply", "version": 1, "reasons": []},
+        {"schema": LOG_SCHEMA, "step": 1000, "action": "accept", "version": 1, "reasons": [], "segment": 0,
+         "lineage": ["a"]},
+        {"schema": LOG_SCHEMA, "event": "resume", "step": 1000},
+        {"schema": LOG_SCHEMA, "step": 1500, "action": "hold", "version": 1},
+        {"schema": LOG_SCHEMA, "step": 2000, "action": "revert", "version": 3, "segment": 1, "lineage": ["a", "b"]},
+        {"schema": LOG_SCHEMA, "step": 2500, "action": "hold", "version": 4},
+    ]
+    text = "\n".join(json.dumps(line) for line in lines) + '\n{"schema": 1, "step": 30'
+    (tmp_path / LOG_NAME).write_text(text, encoding="utf-8")
+    summary = summarise_decisions(str(tmp_path))
+    assert summary.counts() == {"actions": {"apply": 1, "accept": 1, "revert": 1, "hold": 2},
+                                "events": 1, "skipped": 1, "last_version": 4}
+    assert summary.decided and not summary.empty
+
+
+def test_an_event_alone_is_no_decision(tmp_path):
+    assert append_event(str(tmp_path), {"event": "resume", "step": 100}) is None
+    summary = summarise_decisions(str(tmp_path))
+    assert not summary.decided and not summary.empty and summary.events == 1
+
+
+def test_a_line_with_a_null_action_is_no_decision(tmp_path):
+    (tmp_path / LOG_NAME).write_text(json.dumps({"schema": 1, "step": 500, "action": None}) + "\n", encoding="utf-8")
+    summary = summarise_decisions(str(tmp_path))
+    assert not summary.decided and summary.actions == {}
+
+
+def test_the_summary_lists_the_controllers_actions_in_order_then_any_other_by_name():
+    counts = {"zeta": 1, HOLD: 2, "beta": 3, REVERT: 1, APPLY: 4}
+    assert ordered_actions(counts) == [(APPLY, 4), (REVERT, 1), (HOLD, 2), ("beta", 3), ("zeta", 1)]
+    assert ACTIONS == (APPLY, ACCEPT, REVERT, HOLD)

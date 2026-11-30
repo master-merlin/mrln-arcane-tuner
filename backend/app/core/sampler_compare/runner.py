@@ -42,6 +42,7 @@ from app.core.sampler_compare import facts as facts_module
 from app.core.sampler_compare import isolation, plan, telemetry
 from app.core.sampler_compare.plan import BACKEND, Comparison, ConfigError, Limits
 from app.core.sampler_compare.telemetry import Card, Peaks, Sample, TelemetryFile
+from app.engine.components.radc_controller.log import DecisionSummary, summarise_decisions
 from app.engine.core import validation_compare as vc
 
 GIB = 2**30
@@ -90,7 +91,8 @@ class Seams:
     backend_argv: Callable[[Comparison], list[str]]
     trainer_argv: Callable[[Comparison, str, dict], list[str]]
     port_taken: Callable[[int], bool]
-    facts: Callable[[str, dict, dict], dict]
+    # (definition_id, arms, env, plan.seed_context): the product's facts, from a child
+    facts: Callable[[str, dict, dict, dict], dict]
     user_db: Path
     user_settings: Path
     port_answers: Callable[[int], bool] = port_answers  # the only probe once a backend is started
@@ -123,7 +125,8 @@ class Seams:
             backend_argv=backend_argv,
             trainer_argv=trainer_argv,
             port_taken=port_taken,
-            facts=lambda definition_id, arms, env: facts_module.facts_in_child(definition_id, arms, env, python),
+            facts=lambda definition_id, arms, env, context: facts_module.facts_in_child(definition_id, arms, env,
+                                                                                         python, context),
             prefetch=lambda definition_id, env: facts_module.prefetch_in_child(definition_id, env, python),
             rebuild_masks=lambda target, opacity, env: facts_module.rebuild_masks_in_child(target, opacity, env,
                                                                                            python),
@@ -253,12 +256,16 @@ class Prepared:
 
 def requested_identities(c: Comparison, base: dict, definition_id: str, facts: dict,
                          dataset_digest: str, model_source: dict, metadata_digest: str) -> dict[str, dict]:
-    """label -> the identity each run of the queue is asked for now."""
+    """label -> the identity each run of the queue is asked for now. A seeded arm trains the table
+    the facts resolved, and its identity carries the table's recipe."""
     rebuilt = plan.recreates_masks(base)
+    arms = facts["arms"]
+    tables = {arm: arms[arm]["effective"]["band_table"] for arm in plan.seeded_arms(c)}
     return {
-        plan.label(arm, seed): plan.identity(c, definition_id, dataset_digest, plan.run_config(base, c, arm, seed),
-                                             facts["arms"][arm]["effective"], model_source, metadata_digest,
-                                             masks_rebuilt=rebuilt)
+        plan.label(arm, seed): plan.identity(c, definition_id, dataset_digest,
+                                             plan.run_config(base, c, arm, seed, tables),
+                                             arms[arm]["effective"], model_source, metadata_digest,
+                                             masks_rebuilt=rebuilt, band_seed=arms[arm].get("band_seed"))
         for arm, seed in plan.queue(c)
     }
 
@@ -290,17 +297,16 @@ def prepare(c: Comparison, seams: Seams, copy: bool) -> Prepared:
     (``run_queue``), once no finished run is refused."""
     base, definition_id = read_reference(seams.user_db, c.reference_job)
     settings = isolation.read_settings(seams.user_settings)
-    first_arm, first_seed = plan.queue(c)[0]
-    first_config = plan.run_config(base, c, first_arm, first_seed)
-    dataset = plan.dataset_name(first_config)
+    dataset = plan.run_dataset(base, c)
     source = source_dataset(seams.user_db, dataset)
+    context = plan.seed_context(base, c)
     if copy:
-        facts = seams.facts(definition_id, c.arms, isolation.child_env(c, _db_folder(c) / "facts.db"))
+        facts = seams.facts(definition_id, c.arms, isolation.child_env(c, _db_folder(c) / "facts.db"), context)
     else:  # nothing is written into the work folder: the fact child's stores go to a scratch folder
         with tempfile.TemporaryDirectory(prefix="sampler-compare-", ignore_cleanup_errors=True) as scratch:
             root = Path(scratch)
             facts = seams.facts(definition_id, c.arms, isolation.child_env(
-                c, root / isolation.ISOLATED_PATHS["MRLN_DB_PATH"] / "facts.db", root=root))
+                c, root / isolation.ISOLATED_PATHS["MRLN_DB_PATH"] / "facts.db", root=root), context)
     if int(facts["api_port"]) != c.port:
         raise ConfigError(f"the trainer's loopback calls would go to port {facts['api_port']}, not {c.port}")
     manifest = isolation.copy_dataset(source, c.work_dir, copy=copy,
@@ -497,18 +503,37 @@ def _sampler_and_seed(folder: Path, c: Comparison, label: str, requested: dict) 
 
 
 def finished_run_problem(folder: Path, c: Comparison, label: str, requested: dict, manifest: dict[str, str],
-                         records: list[dict] | None = None, record: bool = True) -> str | None:
+                         records: list[dict] | None = None, record: bool = True,
+                         decisions: DecisionSummary | None = None) -> str | None:
     """Why the run on disk is not a finished run of ``requested``, or None: every pass, the sampler
-    and seed it ran, and its split (recorded as the measurement only with ``record``). Checked after
-    a run, before a reuse and before the report."""
+    and seed it ran, its controller's decisions, and its split (recorded as the measurement only
+    with ``record``). Checked after a run, before a reuse and before the report. ``records`` and
+    ``decisions``: what the caller read from the run already."""
     if not folder.exists():
         return "the run wrote no run folder"
     records = metrics(folder) if records is None else records
     wanted = plan.passes(c.steps, c.validation.every)
     if _steps(records) != wanted:
         return f"incomplete metrics: passes {_steps(records)} of {wanted}"
-    return _sampler_and_seed(folder, c, label, requested) or split_problem(
-        folder, c, requested, manifest, record=record, records=records)
+    return (_sampler_and_seed(folder, c, label, requested) or _controller_problem(folder, requested, decisions)
+            or split_problem(folder, c, requested, manifest, record=record, records=records))
+
+
+NO_DECISION = "its controller log holds no decision: the controller did not run, or its log could not be written"
+
+
+def controller_on(requested: dict) -> bool:
+    """Whether the run asked for is to run the controller."""
+    return requested["effective_sampler"].get("radc_controller_enabled") is True
+
+
+def _controller_problem(folder: Path, requested: dict, decisions: DecisionSummary | None) -> str | None:
+    """A run asked to run the controller must have logged at least one decision (an event line,
+    such as a resume, is none). ``decisions``: the run's log summed up, when the caller has it."""
+    if not controller_on(requested):
+        return None
+    decisions = summarise_decisions(str(folder)) if decisions is None else decisions
+    return None if decisions.decided else NO_DECISION
 
 
 def _identity_problem(recorded: dict | None, requested: dict) -> str | None:
@@ -528,11 +553,13 @@ def _verdict_problem(c: Comparison, label: str) -> str | None:
 
 
 def reusable(folder: Path, c: Comparison, label: str, requested: dict, manifest: dict[str, str],
-             records: list[dict] | None = None, record: bool = True) -> str | None:
+             records: list[dict] | None = None, record: bool = True,
+             decisions: DecisionSummary | None = None) -> str | None:
     """Why a finished run on disk can't stand for the run asked for now, or None."""
     return (_identity_problem(_read_json(_log(c, label, "identity.json")), requested)
             or _verdict_problem(c, label)
-            or finished_run_problem(folder, c, label, requested, manifest, records, record=record))
+            or finished_run_problem(folder, c, label, requested, manifest, records, record=record,
+                                    decisions=decisions))
 
 
 def move_aside(c: Comparison, label: str, folder: Path) -> list[Path]:

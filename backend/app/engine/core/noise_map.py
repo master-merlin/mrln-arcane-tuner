@@ -427,6 +427,23 @@ def map_definition(definition, sampler: SamplerSpec, resolution: int, **options)
     return _map(definition, sampler, resolution, MapOptions(**options), capabilities(definition))
 
 
+def square_bucket(definition, resolution: int, **options) -> int:
+    """The square bucket training makes at ``resolution``: its side snapped down to a whole latent
+    grid and ``BUCKET_DIVISIBILITY`` (the smallest such bucket at the least), so :func:`map_definition`
+    maps it; ``resolution`` itself for a grid-free definition. ``options``: :class:`MapOptions`'."""
+    downscale = _downscale(definition, MapOptions(**options), capabilities(definition))
+    if downscale is None:
+        return resolution
+    step = math.lcm(downscale[0], BUCKET_DIVISIBILITY)
+    return max(step, resolution - resolution % step)
+
+
+def grid_free(definition, **options) -> bool:
+    """Whether :func:`map_definition` draws ``definition`` without a latent grid, so its row is the
+    same at every resolution. ``options`` are the fields of :class:`MapOptions`."""
+    return _downscale(definition, MapOptions(**options), capabilities(definition)) is None
+
+
 # ── The report over the registry ──
 
 

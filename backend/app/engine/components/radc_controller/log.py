@@ -8,11 +8,15 @@ from __future__ import annotations
 import json
 import math
 import os
+from collections import Counter
+from dataclasses import dataclass
 from typing import Any
 
-from app.engine.components.radc_controller.controller import Decision
+from app.engine.components.radc_controller.controller import ACCEPT, APPLY, HOLD, REVERT, Decision
 from app.engine.strategies.band_policy import BandPolicy
 
+# The controller's actions in the order a summary lists them.
+ACTIONS = (APPLY, ACCEPT, REVERT, HOLD)
 LOG_NAME = "radc_controller.jsonl"
 LOG_SCHEMA = 1
 PREFIX = "RADC controller"
@@ -78,6 +82,53 @@ def read_decisions(output_dir: str) -> tuple[list[dict], int]:
         else:
             skipped += 1
     return lines, skipped
+
+
+@dataclass(frozen=True)
+class DecisionSummary:
+    """A decision log summed up: each action's count (in the order the log first shows it), the
+    event lines, the lines skipped (cut short, or of another schema), the last table version,
+    whether any line names an action, and the lines read. Reads only ``action``, ``event`` and
+    ``version``, so a log with more fields reads the same."""
+
+    actions: dict[str, int]
+    events: int
+    skipped: int
+    last_version: int | None
+    decided: bool
+    lines: int
+
+    @property
+    def empty(self) -> bool:
+        """No line at all, read or skipped."""
+        return not self.lines and not self.skipped
+
+    def counts(self) -> dict[str, Any]:
+        """``{"actions", "events", "skipped", "last_version"}``."""
+        return {"actions": dict(self.actions), "events": self.events, "skipped": self.skipped,
+                "last_version": self.last_version}
+
+
+def ordered_actions(actions: dict[str, int]) -> list[tuple[str, int]]:
+    """Each counted action of a summary's ``actions`` and its count: the controller's own in
+    :data:`ACTIONS` order, then any other by name."""
+    order = [*ACTIONS, *sorted(set(actions) - set(ACTIONS))]
+    return [(action, actions[action]) for action in order if actions.get(action)]
+
+
+def summarise_decisions(output_dir: str) -> DecisionSummary:
+    """The log in ``output_dir`` (:func:`read_decisions`) summed up as a :class:`DecisionSummary`."""
+    lines, skipped = read_decisions(output_dir)
+    actions = Counter(str(line["action"]) for line in lines if line.get("action") is not None)
+    versions = [line.get("version") for line in lines if line.get("version") is not None]
+    return DecisionSummary(
+        actions=dict(actions),
+        events=sum(1 for line in lines if line.get("event") is not None),
+        skipped=skipped,
+        last_version=int(versions[-1]) if versions else None,
+        decided=any(line.get("action") is not None for line in lines),
+        lines=len(lines),
+    )
 
 
 def line_for_job_log(decision: Decision) -> str:

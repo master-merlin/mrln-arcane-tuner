@@ -25,7 +25,9 @@ SEED_STEP = 0.0005
 PICTURES = (".png", ".jpg", ".jpeg", ".webp")
 MODES = ("ok", "exit1", "hang", "partial", "wrong_sampler", "other_split", "no_digest", "other_model",
          "no_model", "wrong_split_seed", "wrong_draws", "wrong_fraction", "wrong_bands", "foreign_picture",
-         "wrong_seed", "one_bad_record")
+         "wrong_seed", "one_bad_record", "no_decisions")
+# The controller's decision log, as ``radc_controller.log`` names it.
+DECISION_LOG = "radc_controller.jsonl"
 
 
 def say(event: str, **fields) -> None:
@@ -123,12 +125,22 @@ def write_training_log(out: Path, config: dict, mode: str) -> None:
     (out / "training_log.json").write_text(json.dumps({"config": logged}, indent=2), encoding="utf-8")
 
 
+def write_decisions(out: Path, config: dict, mode: str) -> None:
+    """A run with the controller on logs one decision per pass after the first (``no_decisions``: none)."""
+    if not config.get("radc_controller_enabled") or mode == "no_decisions":
+        return
+    with open(out / DECISION_LOG, "a", encoding="utf-8") as log:
+        for step in passes(config)[1:]:
+            log.write(json.dumps({"schema": 1, "step": step, "action": "hold", "version": 0, "reasons": []}) + "\n")
+
+
 def write_run(config: dict, definition_id: str, mode: str, folder: Path, name: str) -> Path:
     """Every file a finished run of ``mode`` writes, at once (for tests that place runs on disk)."""
     out, split = write_split(config, definition_id, mode, folder, name)
     steps = passes(config)
     for i, step in enumerate(steps):
         write_pass(out, step, split, config, mode, last=i == len(steps) - 1)
+    write_decisions(out, config, mode)
     write_training_log(out, config, mode)
     return out
 
@@ -178,6 +190,7 @@ def main() -> int:
     for i, step in enumerate(steps):
         write_pass(out, step, split, config, mode, last=i == len(steps) - 1)
         say("step_progress", step=step + 1, step_time=0.01)
+    write_decisions(out, config, mode)
     write_training_log(out, config, mode)
     say("training_completed_successfully")
     return 0

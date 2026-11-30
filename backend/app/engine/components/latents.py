@@ -186,22 +186,28 @@ class LatentManager:
             return max(int(num_frames), 1)
         return max((int(num_frames) - 1) // int(temporal_downscale) + 1, 1)
 
-    def expected_latent_frames(self, num_frames: int) -> int:
-        """Latent frames the VAE yields for ``num_frames`` pixel frames.
+    @staticmethod
+    def chunked_latent_frames(num_frames: int, temporal_downscale: int, clip_length: int) -> int:
+        """Latent frames a VAE of ``temporal_downscale`` yields for ``num_frames`` pixel frames.
 
-        One ``(F - 1) / t + 1`` for a VAE that encodes the clip whole. A chunked
-        VAE (``vae.clip_length`` declared) encodes every full chunk and the
-        remainder separately, each by that same formula, and concatenates.
+        One ``(F - 1) / t + 1`` for a VAE that encodes the clip whole
+        (``clip_length`` 0). A chunked VAE encodes every full chunk of
+        ``clip_length`` frames and the remainder separately, each by that same
+        formula, and concatenates.
         """
-        td = self.temporal_downscale()
-        clip = self._vae_clip_length
-        if not clip:
-            return self.latent_frames(num_frames, td)
-        full, rest = divmod(int(num_frames), clip)
-        expected = full * self.latent_frames(clip, td)
+        if not clip_length:
+            return LatentManager.latent_frames(num_frames, temporal_downscale)
+        full, rest = divmod(int(num_frames), int(clip_length))
+        expected = full * LatentManager.latent_frames(clip_length, temporal_downscale)
         if rest:
-            expected += self.latent_frames(rest, td)
+            expected += LatentManager.latent_frames(rest, temporal_downscale)
         return max(expected, 1)
+
+    def expected_latent_frames(self, num_frames: int) -> int:
+        """Latent frames the VAE yields for ``num_frames`` pixel frames
+        (:meth:`chunked_latent_frames` at this VAE's temporal downscale and
+        declared ``vae.clip_length``)."""
+        return self.chunked_latent_frames(num_frames, self.temporal_downscale(), self._vae_clip_length)
 
     @staticmethod
     def slice_latent_window(

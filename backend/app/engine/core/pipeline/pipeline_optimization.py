@@ -583,24 +583,12 @@ class PipelineOptimizationMixin:
         from app.engine.components.radc_controller.constraints import Limits
         from app.engine.components.radc_controller.controller import RadcController
         from app.engine.components.radc_controller.observer import BandObserver
+        from app.engine.components.radc_controller.requirements import config_refusal
 
-        if not self.config.get("validation_enabled", False):
-            raise ValueError(
-                "radc_controller_enabled needs validation_enabled: the RADC controller moves the band "
-                "table from the held-out validation passes, and this run measures none"
-            )
-        draws = int(self.config.get("validation_noise_draws", 1))
-        if draws < 2:
-            raise ValueError(
-                "radc_controller_enabled needs validation_noise_draws of 2 or more: the RADC controller "
-                f"moves a band only when the noise draws agree, and this run measures {draws}"
-            )
-        sampler = getattr(self, "noise_sampler", None)
-        if getattr(sampler, "name", None) != "band_table":
-            raise ValueError(
-                "radc_controller_enabled needs noise_sampler band_table: the RADC controller moves the "
-                f"band table, and this run's noise_sampler is {self.config.get('noise_sampler', 'off')!r}"
-            )
+        refusal = config_refusal(self.config)
+        if refusal is not None:
+            raise ValueError(refusal)
+        sampler = self.noise_sampler
         bands = sampler.band_count
         base = sampler.table or [1.0 / bands] * bands
         every = int(self.config.get("validation_every_n_steps", 500))

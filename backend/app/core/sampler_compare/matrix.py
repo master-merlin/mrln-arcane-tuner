@@ -76,7 +76,7 @@ def load_matrix(path: Path) -> Matrix:
     work_dir = plan.resolve_work_dir(given.get("work_dir"), BACKEND / "outputs" / "sampler_compare_matrix" / name,
                                      base_dir)
     settings = {key: given[key] for key in _SHARED if key in given}
-    families, seen = [], set()
+    seen: list[str] = []
     for i, entry in enumerate(entries):
         plan.check_keys(f"families[{i}]", entry, _FAMILY_KEYS, _FAMILY_OPTIONAL)
         family = entry["family"]
@@ -85,14 +85,29 @@ def load_matrix(path: Path) -> Matrix:
                               "up to 32, as the registry spells it")
         if family in seen:
             raise ConfigError(f"family {family!r} repeats: list each family once")
-        seen.add(family)
+        seen.append(family)
         job = entry["reference_job"]
         if job is not None and (not isinstance(job, str) or not job):
             raise ConfigError(f"family {family}: reference_job must be a job id or null")
+    _check_name_fits(name, seen)
+    families = []
+    for entry, family in zip(entries, seen, strict=True):
+        job = entry["reference_job"]
         c = plan.comparison_from(_family_given(name, settings, entry, family, work_dir), f"{path} family {family}",
                                  base_dir)
         families.append(Family(family, job, c if job is not None else None))
     return Matrix(name, tuple(families), settings, work_dir)
+
+
+def _check_name_fits(name: str, families: list[str]) -> None:
+    """Each family's comparison is named ``<name>-<family>`` (``_family_given``): the matrix name
+    leaves room for the longest family's."""
+    longest = max(families, key=len)
+    limit = plan.NAME_MAX - 1 - len(longest)
+    if len(name) > limit:
+        raise ConfigError(f"the matrix name {name!r} is {len(name)} characters; each family's comparison is named "
+                          f"<name>-<family>, and with the family {longest!r} that passes {plan.NAME_MAX}: "
+                          f"give a matrix name of {limit} characters or fewer")
 
 
 # ── One row per family ──────────────────────────────────────────────────────

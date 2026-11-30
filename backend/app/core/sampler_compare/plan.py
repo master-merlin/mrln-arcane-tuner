@@ -33,7 +33,8 @@ NAME_AND_PATH_KEYS = frozenset({
     "validation_output_dir", "validation_split_path", "validation_metrics_path",
 })
 
-_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+NAME_MAX = 64  # a comparison name's longest spelling (``check_name``)
+_NAME = re.compile(rf"^[A-Za-z0-9][A-Za-z0-9_.-]{{0,{NAME_MAX - 1}}}$")
 _ARM = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
 _REQUIRED = ("version", "name", "reference_job", "arms", "seeds", "steps", "validation", "port", "limits")
 _OPTIONAL = ("dataset", "global_triggerword", "cpu_affinity", "allow_downloads", "work_dir", "baseline", "family")

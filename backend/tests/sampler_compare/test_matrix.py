@@ -62,6 +62,17 @@ def test_a_matrix_with_no_family_is_refused(two):
     _refused(two, "families", families=[])
 
 
+def test_a_matrix_name_too_long_for_its_longest_family_is_refused_naming_the_limit(two):
+    name = "m" * 59
+    with pytest.raises(plan.ConfigError) as refused:
+        matrix.load_matrix(two.matrix(name=name, families=[{"family": "minimax_h3_image", "reference_job": None}]))
+    assert str(refused.value) == (f"the matrix name {name!r} is 59 characters; each family's comparison is named "
+                                  "<name>-<family>, and with the family 'minimax_h3_image' that passes 64: "
+                                  "give a matrix name of 47 characters or fewer")
+    assert matrix.load_matrix(two.matrix(name="m" * 47, families=[{"family": "minimax_h3_image",
+                                                                    "reference_job": None}])).name == "m" * 47
+
+
 def test_a_shared_key_is_checked_even_when_no_family_has_a_reference_job(two):
     _refused(two, "two or more seeds", seeds=[42], families=[{"family": FAMILY, "reference_job": None}])
 

@@ -184,6 +184,42 @@ def test_the_report_is_written_through_a_fresh_file(world, monkeypatch):
     assert not [p.name for p in c.work_dir.iterdir() if p.name.endswith(".tmp")]
 
 
+SEEDED_ARMS = {"family": {},
+               "seeded": {"noise_sampler": "band_table", "band_table_seed": "family"},
+               "ctrl": {"noise_sampler": "band_table", "band_table_seed": "family", "radc_controller_enabled": True}}
+
+
+def test_a_report_without_a_baseline_has_no_promotion(world):
+    c = _finished(world)
+    _write(world, c)
+    out = json.loads((c.work_dir / "report.json").read_text(encoding="utf-8"))
+    assert out["promotion"] is None
+    assert out["settings"]["baseline"] is None
+    assert "Promotion" not in (c.work_dir / "report.txt").read_text(encoding="utf-8")
+
+
+def test_the_report_names_each_arms_promotion_verdict_and_decisions(world):
+    c = world.comparison(arms=SEEDED_ARMS, baseline="family")
+    world.place_all(c)
+    code, out = _write(world, c)
+    assert code == 0
+    assert set(out["promotion"]["arms"]) == {"seeded", "ctrl"}
+    assert out["settings"]["baseline"] == "family" and out["settings"]["family"] == "moss_image"
+    rows = {row["label"]: row for row in out["runs"]}
+    assert rows["ctrl_s42"]["controller"] == {"actions": {"hold": 4}, "events": 0, "skipped": 0, "last_version": 0}
+    assert rows["seeded_s42"]["controller"] is None and rows["family_s42"]["controller"] is None
+    text = (c.work_dir / "report.txt").read_text(encoding="utf-8").splitlines()
+    start = text.index("Promotion against family (moss_image):")
+    verdicts = {arm: out["promotion"]["arms"][arm] for arm in ("seeded", "ctrl")}
+    assert all(v["verdict"] == "not a candidate" and v["reason"] == vc.WITHIN for v in verdicts.values())
+    assert text[start + 1].startswith(f"  seeded: not a candidate ({vc.WITHIN}")
+    assert text[start + 2].startswith(f"  ctrl: not a candidate ({vc.WITHIN}")
+    ctrl_row = next(i for i, line in enumerate(text) if line.startswith("ctrl_s42"))
+    assert text[ctrl_row + 2] == "    controller: 4 hold; table v0"
+    sampler = next(line for line in text[ctrl_row:] if line.startswith("    sampler: "))
+    assert "from the family's band shares" in sampler
+
+
 def test_the_floor_caveat_is_quoted_from_the_module(world):
     c = _finished(world)
     _write(world, c)

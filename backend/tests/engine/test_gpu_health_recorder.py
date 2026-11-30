@@ -1665,8 +1665,9 @@ def _writer_on(tmp_path: Path, fake: Any) -> JobLogWriter:
 def test_a_stuck_write_holds_another_threads_line_for_one_bound_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(job_log_writer, "LOCK_WAIT_S", 0.5, raising=False)
-    fake = _FileThatStallsOnAReading()
+    waits = _virtual_waits(monkeypatch)
+    monkeypatch.setattr(job_log_writer, "LOCK_WAIT_S", 0.5)
+    fake = _FileThatStallsOnAReading(waits)
     writer = _writer_on(tmp_path, fake)
     stuck = threading.Thread(
         target=writer.emit, args=("gpu_health", {"readable": True}), daemon=True,
@@ -1674,18 +1675,10 @@ def test_a_stuck_write_holds_another_threads_line_for_one_bound_only(
     stuck.start()
     assert fake.in_write.wait(MUST_HAPPEN_S)
     try:
-        results: queue.Queue = queue.Queue()
-
-        def training_thread() -> None:
-            started = time.monotonic()
-            written = [writer.step({"step": n}) for n in range(4)] + [writer.log("next")]
-            results.put((written, time.monotonic() - started))
-
-        threading.Thread(target=training_thread, daemon=True).start()
-        # Waiting on the stuck write for good would leave this queue empty.
-        written, seconds = results.get(timeout=10.0)
+        written = [writer.step({"step": n}) for n in range(4)] + [writer.log("next")]
         assert written == [False] * 5  # each line lost, and each one says so
-        assert seconds < 1.5  # one bound of 0.5 s, and no more waiting while it is stuck
+        assert waits.waited == [0.5]  # one bound, and no more waiting while it is stuck
+        assert waits.unbounded == []
     finally:
         fake.release.set()
     stuck.join(MUST_HAPPEN_S)
@@ -1699,16 +1692,19 @@ def test_a_stuck_write_holds_another_threads_line_for_one_bound_only(
 def test_a_stuck_write_bounds_the_exit_line_and_the_close(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(job_log_writer, "LOCK_WAIT_S", 0.1, raising=False)
-    fake = _FileThatStallsOnAReading()
+    waits = _virtual_waits(monkeypatch)
+    monkeypatch.setattr(job_log_writer, "LOCK_WAIT_S", 0.1)
+    fake = _FileThatStallsOnAReading(waits)
     writer = _writer_on(tmp_path, fake)
     threading.Thread(
         target=writer.emit, args=("gpu_health", {"readable": True}), daemon=True,
     ).start()
     assert fake.in_write.wait(MUST_HAPPEN_S)
     try:
-        assert _returns_within(5.0, lambda: writer.exit(0)) is None
-        assert _returns_within(5.0, writer.close) is None
+        assert writer.exit(0) is None
+        assert writer.close() is None
+        assert waits.waited == [0.1]
+        assert waits.unbounded == []
         assert not any('"exit"' in part for part in fake.parts)
     finally:
         fake.release.set()
@@ -1821,16 +1817,22 @@ def test_on_the_way_out_lines_land_in_order_and_the_exit_line_last(tmp_path: Pat
     assert [json.loads(line)["type"] for line in lines] == ["log", "exit"]
 
 
-def test_on_the_way_out_a_log_from_inside_a_write_does_not_deadlock(tmp_path: Path) -> None:
+def test_on_the_way_out_a_log_from_inside_a_write_does_not_deadlock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    waits = _virtual_waits(monkeypatch)
     writer = JobLogWriter(str(tmp_path))
     atexit.unregister(writer.close)
     writer._file.close()
     fake = _FileThatLogsWhileWriting(writer)
     writer._file = fake
     _on_the_way_out(writer)
-    assert _returns_within(MUST_HAPPEN_S, lambda: writer.emit("log", "outer")) is True
+    assert writer.emit("log", "outer") is True
     assert len(fake.parts) == 2
     assert writer.stuck is False
+    # A deadlock is a wait on itself: it would show as a bound run out.
+    assert waits.waited == []
+    assert waits.unbounded == []
 
 
 class _StallingStream(_Stalls):
@@ -1861,20 +1863,22 @@ def _say(text: str) -> Any:
 def test_on_the_way_out_a_stalled_stderr_cannot_hold_the_stuck_warning(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    waits = _virtual_waits(monkeypatch)
     monkeypatch.setattr(job_log_writer, "LOCK_WAIT_S", 0.3)
-    monkeypatch.setattr(job_log_writer, "NOTE_WAIT_S", 0.3, raising=False)
-    stderr = _StallingStream()
+    monkeypatch.setattr(job_log_writer, "NOTE_WAIT_S", 0.2)
+    stderr = _StallingStream(waits)
     monkeypatch.setattr(sys, "stderr", stderr)
-    fake = _FileThatStallsOn("gpu_health_summary")
+    fake = _FileThatStallsOn("gpu_health_summary", waits)
     writer = _writer_on(tmp_path, fake)
     _on_the_way_out(writer)
     try:
-        started = time.monotonic()
         # The job log stalls, and so does the stderr the warning about it goes to.
-        assert _returns_within(5.0, lambda: writer.log("gpu_health_summary: x")) is False
+        assert writer.log("gpu_health_summary: x") is False
         assert writer.stuck is True
-        assert _returns_within(5.0, lambda: writer.exit(0)) is None
-        assert time.monotonic() - started < 2.5
+        assert writer.exit(0) is None
+        # The write, the warning, the exit line: one bound each.
+        assert waits.waited == [0.3, 0.2, 0.3]
+        assert waits.unbounded == []
     finally:
         fake.release.set()
         stderr.release.set()
@@ -1883,22 +1887,24 @@ def test_on_the_way_out_a_stalled_stderr_cannot_hold_the_stuck_warning(
 def test_a_note_to_a_stalled_stderr_waits_once_for_a_bound_then_not_at_all(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(job_log_writer, "NOTE_WAIT_S", 0.3, raising=False)
-    stderr = _StallingStream()
+    waits = _virtual_waits(monkeypatch)
+    monkeypatch.setattr(job_log_writer, "NOTE_WAIT_S", 0.3)
+    stderr = _StallingStream(waits)
     monkeypatch.setattr(sys, "stderr", stderr)
     try:
-        started = time.monotonic()
-        assert _returns_within(5.0, lambda: _say("first")) is False
-        assert _returns_within(5.0, lambda: _say("second")) is False
-        assert time.monotonic() - started < 1.0  # one bound, then given up at once
+        assert _say("first") is False
+        assert _say("second") is False
+        assert waits.waited == [0.3]  # one bound, then given up at once
         assert stderr.in_write.is_set()
     finally:
         stderr.release.set()
-    # The stalled write has landed: notes get through again, and in order.
-    deadline = time.monotonic() + MUST_HAPPEN_S
-    while stderr.text != ["first\n"] and time.monotonic() < deadline:
-        time.sleep(0.01)
+    # The stream takes the next note once the stalled write's thread has ended.
+    assert stderr.stalled_thread is not None
+    stderr.stalled_thread.join(MUST_HAPPEN_S)
+    assert not stderr.stalled_thread.is_alive()
     assert _say("third") is True
+    assert waits.waited == [0.3]
+    assert waits.unbounded == []
     assert stderr.text == ["first\n", "third\n"]
 
 
@@ -1907,12 +1913,6 @@ def test_a_note_says_what_it_says_when_stderr_is_fine(
 ) -> None:
     assert _say("WARNING: something") in (True, None)
     assert capsys.readouterr().err == "WARNING: something\n"
-
-
-def _returns_within(seconds: float, call: Any) -> Any:
-    results: queue.Queue = queue.Queue()
-    threading.Thread(target=lambda: results.put(call()), daemon=True).start()
-    return results.get(timeout=seconds)
 
 
 def test_a_line_is_written_and_says_so(tmp_path: Path) -> None:

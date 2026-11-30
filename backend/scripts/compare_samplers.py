@@ -11,6 +11,18 @@ and the seed changed, on its own copy of the dataset, database and settings unde
 with a backend of its own on the configured port. ``report.txt`` and ``report.json`` in the work
 folder give the noise floor and every pair's verdict.
 
+Two more arm keys: ``radc_controller_enabled`` (true or false) runs the RADC controller, which
+needs ``noise_sampler`` ``band_table`` in the arm and ``validation.noise_draws`` of 2 or more;
+``band_table_seed`` ``"family"`` (with ``noise_sampler`` ``band_table`` and no ``band_table``)
+starts the band table from the family's own band shares: the band shares of the model's default
+draws at the reference job's ``resolutions``, lifted to the arm's ``band_table_floor``. Every
+run records the resolved table and its recipe, and a retry with either changed is refused.
+
+``baseline`` names the arm that sets no key (the family default). The report then gives every
+other arm ``candidate`` when its pair verdict against the baseline beats the noise floor with a
+lower held-out loss, ``not a candidate`` when it is within the floor or worse, and ``no verdict``
+with the reason when any run was not accepted or the pair has no verdict.
+
 ``--dry-run`` checks everything and starts no backend or trainer; ``--report-only`` writes the
 report over the runs that finished. Exit codes: 0 done, 1 the queue stopped or a check failed
 (the reason is printed), 2 the config can't be used.
@@ -64,6 +76,8 @@ def dry_run(c: plan.Comparison, seams: runner.Seams) -> int:
         problem(busy)
     labels = [plan.label(arm, seed) for arm, seed in plan.queue(c)]
     _say(f"queue ({len(labels)} runs): {', '.join(labels)}")
+    if c.baseline is not None:
+        _say(f"baseline: {c.baseline}")
     try:
         prepared = runner.prepare(c, seams, copy=False)
     except _FAILURES as exc:

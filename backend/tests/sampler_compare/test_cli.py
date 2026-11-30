@@ -106,6 +106,40 @@ def test_a_dry_run_names_finished_runs_it_would_refuse(world, capsys):
     assert "uniform_s42" in out and "config.learning_rate" in out
 
 
+SEEDED = {"noise_sampler": "band_table", "band_table_seed": "family"}
+
+
+def test_the_dry_run_shows_the_seeded_table_and_the_baseline(world, capsys):
+    world.seed_table = [0.1] * 4 + [0.15] * 4
+    path = _config(world, arms={"family": {}, "seeded": SEEDED}, baseline="family")
+    assert cli.main([path, "--dry-run"], seams=_no_children(world)) == 0
+    out = capsys.readouterr().out
+    arm = next(line for line in out.splitlines() if line.startswith("arm seeded:"))
+    assert f"band_table {[0.1] * 4 + [0.15] * 4} from the family's band shares" in arm
+    assert "baseline: family" in out.splitlines()
+
+
+def test_the_dry_run_refuses_a_controller_arm_that_misses_a_setting(world, capsys):
+    from app.core.sampler_compare import facts as facts_module
+
+    def product_facts(definition_id, arms, env, context):  # the product's own checks, as its child runs them
+        try:
+            return facts_module.facts_here(definition_id, arms, context)
+        except ValueError as exc:
+            raise RuntimeError(f"the product facts child exited with 1: {exc}") from None
+
+    ctrl = {"noise_sampler": "band_table", "band_table": [0.125] * 8, "radc_controller_enabled": True}
+    path = _config(world, arms={"family": {}, "ctrl": ctrl}, baseline="family",
+                   validation={"every": 500, "noise_draws": 1, "holdout_fraction": 0.3, "split_seed": 0})
+    seams = _no_children(world)
+    seams.facts = product_facts
+    assert cli.main([path, "--dry-run"], seams=seams) == 1
+    problems = [line for line in capsys.readouterr().out.splitlines() if line.startswith("PROBLEM:")]
+    assert len(problems) == 1
+    assert "radc_controller_enabled needs validation_noise_draws of 2 or more" in problems[0]
+    assert world.backend_starts == 0 and world.trainer_starts == 0
+
+
 def _tree(folder):
     return {p.relative_to(folder).as_posix(): (p.read_bytes() if p.is_file() else None)
             for p in sorted(folder.rglob("*"))}

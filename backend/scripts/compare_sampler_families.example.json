@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "name": "my-family-matrix",
+  "families": [
+    {"family": "moss_image", "reference_job": "replace-with-the-id-of-a-finished-moss_image-job"},
+    {"family": "flux3", "reference_job": "replace-with-the-id-of-a-finished-flux3-job"},
+    {"family": "sdxl", "reference_job": null}
+  ],
+  "arms": {
+    "family_default": {},
+    "band_table": {"noise_sampler": "band_table", "band_table_seed": "family"},
+    "controller": {"noise_sampler": "band_table", "band_table_seed": "family", "radc_controller_enabled": true}
+  },
+  "baseline": "family_default",
+  "seeds": [42, 43],
+  "steps": 2000,
+  "validation": {"every": 500, "noise_draws": 4, "holdout_fraction": 0.3, "split_seed": 0},
+  "port": 8001,
+  "limits": {
+    "temperature_c": 94,
+    "vram_mib": 88000,
+    "free_ram_gib": 10,
+    "stall_minutes": 15,
+    "run_minutes": 120,
+    "idle_vram_mib": 20000,
+    "idle_wait_minutes": 30,
+    "power_limit_w": null
+  },
+  "allow_downloads": false
+}

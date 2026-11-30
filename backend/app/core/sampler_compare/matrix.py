@@ -180,6 +180,45 @@ def lock_problem(m: Matrix) -> str | None:
     return runner.folder_lock_problem(m.work_dir, _busy(m))
 
 
+def dry_run(m: Matrix, seams_for: Callable[[Comparison], Seams], say: Callable[[str], None]) -> int:
+    """Every family's own dry run (``launch.dry_run``), each problem named with its family; starts
+    no backend or trainer and creates nothing."""
+    problems = 0
+
+    def problem(text: str) -> None:
+        nonlocal problems
+        problems += 1
+        say(f"PROBLEM: {text}")
+
+    say(f"family matrix {m.name}: work folder {m.work_dir}")
+    busy = lock_problem(m)
+    if busy:
+        problem(busy)
+    runs, minutes = 0, 0.0
+    for family in m.families:
+        c = family.comparison
+        if c is None:
+            say(f"family {family.name}: {UNSUPPORTED} ({NO_REFERENCE})")
+            continue
+        say(f"family {family.name}: reference job {family.reference_job}")
+        runs += len(plan.queue(c))
+        minutes += len(plan.queue(c)) * c.limits.run_minutes
+
+        def family_say(text: str, name: str = family.name) -> None:
+            if text.startswith("PROBLEM: "):
+                problem(f"family {name}: {text[len('PROBLEM: '):]}")
+            else:
+                say(text)
+
+        try:
+            launch.dry_run(c, seams_for(c), family_say)
+        except Exception as exc:  # noqa: BLE001 - this family's reason; the next family is still checked
+            problem(f"family {family.name}: {type(exc).__name__}: {exc}")
+    say(f"matrix: {runs} runs, up to {minutes:g} minutes by limits.run_minutes")
+    say("matrix dry run: " + ("OK" if not problems else "PROBLEMS above"))
+    return 0 if not problems else 1
+
+
 def run_matrix(m: Matrix, seams_for: Callable[[Comparison], Seams], report_only: bool) -> list[dict]:
     """Every family in config order, one at a time, each through its comparison's own launch:
     -> one row per family. A family that stops is its own ``no verdict`` and the walk goes on;

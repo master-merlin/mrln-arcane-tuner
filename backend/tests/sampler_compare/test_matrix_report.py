@@ -8,8 +8,9 @@ import pytest
 
 from app.core.sampler_compare import isolation, matrix, matrix_report, plan, runner
 
-from .conftest import DEFINITION, DEFINITION_2, FAMILY, FAMILY_2, end, hold_lock
+from .conftest import DEFINITION, DEFINITION_2, FAMILY, FAMILY_2, end, hold_lock, tree
 
+SCRIPT = plan.BACKEND / "scripts" / "compare_sampler_families.py"
 TRY_LOCK = ("import sys; sys.path.insert(0, sys.argv[1])\n"
             "from pathlib import Path\n"
             "from app.core.sampler_compare import runner\n"
@@ -56,11 +57,16 @@ def test_a_second_matrix_started_while_the_report_is_written_is_refused(placed, 
     def wrapped(path, content):
         if path.name == "family_matrix.json":
             tried.append(_try_lock(m.work_dir, world.root))
+            before = tree(m.work_dir)
+            done = subprocess.run([sys.executable, str(SCRIPT), str(world.root / "matrix.json"), "--report-only"],
+                                  cwd=world.root, capture_output=True, text=True, timeout=120)
+            tried.append((done.returncode, "another family matrix is running in" in done.stdout,
+                          tree(m.work_dir) == before))
         write_json(path, content)
 
     monkeypatch.setattr(isolation, "write_json", wrapped)
     assert matrix_report.run_and_write(m, _seams_for(world), report_only=True) == 0
-    assert tried == ["busy"]
+    assert tried == ["busy", (1, True, True)]
     out, text = _read(m)
     assert [row["family"] for row in out["families"]] == [FAMILY, FAMILY_2]
     assert text.startswith("Family matrix cmp: 0 candidate, 2 default kept, 0 no verdict, 0 unsupported")

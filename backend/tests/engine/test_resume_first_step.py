@@ -492,3 +492,62 @@ def test_no_second_start_step_formula():
     bad = "start_step = self.global_step + 1 if self.global_step > 0 else 0\n"
     assert len(_second_formulas(bad)) == 1
 
+
+# ── A resumed run equals the unbroken run ──
+
+
+def _observed(t: _Trainer, upto: int | None = None) -> dict[str, list]:
+    """What a session leaves per step, of the steps before ``upto`` (all when None)."""
+    def kept(step: int) -> bool:
+        return upto is None or step < upto
+
+    return {
+        "logged": [(e["step"], e["lr"]) for e in t.logger_component._loss_history if kept(e["step"] - 1)],
+        "validated": [s for s in t._validated if kept(s)],
+        "sampled": [s for s in t.sampler.calls if kept(s)],
+        "labels": [s for s in t.labels if kept(s)],
+    }
+
+
+def _matching_kwargs(max_steps: int) -> dict:
+    return {
+        "max_steps": max_steps,
+        "validation_every": 3,
+        "sampler": _Sampler(every=2),
+        "logger_component": _logger(max_steps),
+    }
+
+
+def _lora(t: _Trainer) -> dict[str, torch.Tensor]:
+    return {name: p.detach().clone() for name, p in t._model.named_parameters() if p.requires_grad}
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_a_resumed_run_matches_the_unbroken_run(tmp_path, route):
+    extended = route == "finished, then extended"
+    total = 12 if extended else MAX_STEPS
+    unbroken = _Trainer(tmp_path / "unbroken", trained=[], **_matching_kwargs(total))
+    _train(unbroken)
+
+    out = tmp_path / "run"
+    first, _whole, folder = _first_session(out, route, **_matching_kwargs(MAX_STEPS))
+    first_step = len(EXPECTED[route][0])  # the first step the checkpoint holds no work of
+    second = _resumed(out, folder, trained=[], **_matching_kwargs(total))
+    _train(second)
+
+    held = _observed(first, upto=first_step)
+    if extended:
+        # The first run's own end: its pass at its last step, which a longer run doesn't make.
+        held["validated"] = [s for s in held["validated"] if s != MAX_STEPS - 1]
+    resumed = _observed(second)
+    joined = {key: held[key] + resumed[key] for key in held}
+    own = {"soft stop": [4], "rebuild relaunch": [4]}.get(route, [])
+    joined["labels"] = [s for s in joined["labels"] if s not in own]
+
+    assert joined == _observed(unbroken)
+    assert joined["validated"] == ([0, 3, 6, 9, 11] if extended else [0, 3, 6, 7])
+    assert joined["sampled"].count(-1) == 1
+    assert joined["labels"] == ([3, 6, 9] if extended else [3, 6])
+    expected, got = _lora(unbroken), _lora(second)
+    assert expected.keys() == got.keys()
+    assert all(torch.equal(expected[name], got[name]) for name in expected)

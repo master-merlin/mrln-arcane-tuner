@@ -64,6 +64,16 @@ def _resume(out, step, **kwargs):
     return _Run(out, resume_from=out / f"checkpoint-{step:06d}", global_step=step, **kwargs)
 
 
+def _resume_loaded(out, folder, **kwargs):
+    """A resume as ``_resume_if_needed`` leaves it: the checkpoint's step, and the first step its
+    own saved state names, both read through the real ``load_checkpoint``."""
+    path = out / folder
+    state = CheckpointManager(str(out)).load_checkpoint(str(path))
+    run = _Run(out, resume_from=path, global_step=state.global_step, **kwargs)
+    run._resume_next_step = state.next_step
+    return run
+
+
 def _lines(path):
     if not path.exists():
         return []
@@ -262,3 +272,35 @@ def test_every_start_passes_the_trim_before_its_first_pass(tmp_path, monkeypatch
     _start(run)
     assert "trim" in order and "pass" in order
     assert order.index("trim") < order.index("pass")
+
+
+def test_a_resume_from_a_final_checkpoint_records_the_old_end_as_its_first_step(tmp_path):
+    first = _start(_Run(tmp_path, steps=10))
+    second = _start(_resume_loaded(tmp_path, "final", steps=16))
+
+    records = _lines(tmp_path / VALIDATION)
+    assert [r["step"] for r in records] == [0, 3, 6, 9, 12, 15]
+    assert [r["segment"] for r in records] == [first._segment] * 4 + [second._segment] * 2
+    lineage = [[first._segment, 0], [second._segment, 10]]
+    assert [r["lineage"] for r in records if r["segment"] == second._segment] == [lineage] * 2
+
+
+def test_a_soft_stop_after_the_first_step_keeps_the_pass_of_step_0(tmp_path):
+    first = _start(_Run(tmp_path, steps=10), stop_at=1)
+    assert (tmp_path / "checkpoint-000000").is_dir()
+    second = _start(_resume_loaded(tmp_path, "checkpoint-000000", steps=10))
+
+    records = _lines(tmp_path / VALIDATION)
+    assert [r["step"] for r in records] == [0, 3, 6, 9]
+    assert records[0]["segment"] == first._segment
+    assert [r["lineage"] for r in records[1:]] == [[[first._segment, 0], [second._segment, 1]]] * 3
+    assert _set_aside(tmp_path, VALIDATION) == []
+
+
+def test_a_resume_event_of_a_final_checkpoint_survives_the_next_trim(tmp_path):
+    _start(_Run(tmp_path, steps=10))
+    second = _start(_resume_loaded(tmp_path, "final", steps=16, keep=(13,)))
+    _start(_resume_loaded(tmp_path, "checkpoint-000013", steps=16))
+
+    events = [line for line in _lines(tmp_path / CONTROLLER) if "event" in line]
+    assert {"schema": 1, "event": "resume", "step": 10, "segment": second._segment} in events

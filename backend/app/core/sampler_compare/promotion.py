@@ -1,4 +1,4 @@
-"""Whether each arm is a candidate to replace the family default, and what the controller decided.
+"""Whether each arm is a candidate to replace the family default.
 
 The verdict quotes ``validation_compare``'s pair verdict against the baseline arm (the family
 default); the noise floor rule is that module's, never recomputed here. One rule order on every
@@ -7,9 +7,7 @@ within the floor, then the direction of a gap that beats it.
 """
 from __future__ import annotations
 
-from collections import Counter
 from collections.abc import Sequence
-from pathlib import Path
 
 from app.engine.core import validation_compare as vc
 
@@ -17,7 +15,6 @@ CANDIDATE = "candidate"
 NOT_CANDIDATE = "not a candidate"
 NO_VERDICT = "no verdict"
 WORSE = "worse than the family default by more than the noise floor"
-_NO_VERDICT_PREFIX = "no verdict"
 
 
 def _pair(result: dict, baseline: str, arm: str) -> tuple[dict, float] | None:
@@ -43,8 +40,8 @@ def _arm_verdict(result: dict, baseline: str, arm: str) -> dict:
     overall = pair["overall"]
     verdict = str(overall["verdict"])
     gap = None if overall.get("gap") is None else sign * float(overall["gap"])
-    if verdict.startswith(_NO_VERDICT_PREFIX):
-        return _verdict(NO_VERDICT, verdict[len(_NO_VERDICT_PREFIX):].lstrip(": ") or verdict, gap)
+    if verdict.startswith(NO_VERDICT):
+        return _verdict(NO_VERDICT, verdict[len(NO_VERDICT):].lstrip(": ") or verdict, gap)
     if verdict == vc.WITHIN:
         return _verdict(NOT_CANDIDATE, vc.WITHIN, gap)
     if verdict == vc.BEATS:
@@ -71,22 +68,3 @@ def promotion(baseline: str | None, arms: Sequence[str], rows: list[dict], resul
     else:
         verdicts = {arm: _arm_verdict(result, baseline, arm) for arm in others}
     return {"baseline": baseline, "floor": floor, "arms": verdicts}
-
-
-def decisions(folder: Path) -> dict | None:
-    """The controller's decision log summed up: each action's count, the event lines, the lines
-    skipped (cut short, or of another schema) and the last table version; None when it has no line.
-    Reads only ``action``, ``event`` and ``version``, so a log with more fields reads the same."""
-    from app.engine.components.radc_controller.log import read_decisions
-
-    lines, skipped = read_decisions(str(folder))
-    if not lines and not skipped:
-        return None
-    actions = Counter(str(line["action"]) for line in lines if line.get("action") is not None)
-    versions = [line.get("version") for line in lines if line.get("version") is not None]
-    return {
-        "actions": dict(actions),
-        "events": sum(1 for line in lines if line.get("event") is not None),
-        "skipped": skipped,
-        "last_version": int(versions[-1]) if versions else None,
-    }

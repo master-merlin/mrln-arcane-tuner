@@ -72,6 +72,10 @@ NOISE_SAMPLER_SCHEMA_DEFAULTS: dict[str, Any] = {
 # Every run-config key of the opt-in noise samplers.
 NOISE_SAMPLER_KEYS: tuple[str, ...] = tuple(NOISE_SAMPLER_SCHEMA_DEFAULTS)
 
+# The opt-in RADC controller's run-config keys, each a bool: it moves the band-table noise
+# sampler's table, so none of them is a timestep-sampling parameter.
+CONTROLLER_KEYS: tuple[str, ...] = ("radc_controller_enabled",)
+
 
 def noise_sampler_setting(config: Mapping[str, Any], key: str) -> Any:
     """A noise sampler key's value: the config's, else its schema default (no family has one)."""

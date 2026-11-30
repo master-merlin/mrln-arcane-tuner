@@ -22,6 +22,8 @@ from app.engine.strategies.timestep_sampling import (
     validate_fixed_sigmas,
 )
 
+from .conftest import SEEDED
+
 
 @pytest.fixture(scope="module", autouse=True)
 def _registry():
@@ -348,7 +350,6 @@ def test_the_dry_runs_facts_child_refuses_a_definition_it_cannot_compare(tmp_pat
 
 
 CONTEXT = {"resolutions": [1024], "bands": 8, "steps": 64, "noise_draws": 2}
-SEEDED = {"noise_sampler": "band_table", "band_table_seed": "family"}
 
 
 def _family_table(definition_id, **changes):

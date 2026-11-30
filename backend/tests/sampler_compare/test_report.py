@@ -9,7 +9,7 @@ from app.core.sampler_compare import plan, report, runner
 from app.engine.core import validation_compare as vc
 
 from . import fake_trainer
-from .conftest import DEFINITION
+from .conftest import DEFINITION, SEEDED_ARMS
 
 ARMS = {
     "uniform": {"timestep_sampling": "uniform"},
@@ -182,11 +182,6 @@ def test_the_report_is_written_through_a_fresh_file(world, monkeypatch):
     monkeypatch.undo()
     assert (c.work_dir / "report.json").read_bytes() == earlier
     assert not [p.name for p in c.work_dir.iterdir() if p.name.endswith(".tmp")]
-
-
-SEEDED_ARMS = {"family": {},
-               "seeded": {"noise_sampler": "band_table", "band_table_seed": "family"},
-               "ctrl": {"noise_sampler": "band_table", "band_table_seed": "family", "radc_controller_enabled": True}}
 
 
 def test_a_report_without_a_baseline_has_no_promotion(world):

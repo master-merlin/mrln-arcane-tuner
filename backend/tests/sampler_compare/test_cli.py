@@ -10,7 +10,7 @@ import pytest
 from app.core.sampler_compare import isolation, plan, report, runner
 from app.core.sampler_compare.telemetry import Card
 
-from .conftest import fake_facts, write_config
+from .conftest import SEEDED, fake_facts, write_config
 
 SCRIPT = plan.BACKEND / "scripts" / "compare_samplers.py"
 EXAMPLE = plan.BACKEND / "scripts" / "compare_samplers.example.json"
@@ -104,9 +104,6 @@ def test_a_dry_run_names_finished_runs_it_would_refuse(world, capsys):
     assert cli.main([path, "--dry-run"], seams=_no_children(world)) == 1
     out = capsys.readouterr().out
     assert "uniform_s42" in out and "config.learning_rate" in out
-
-
-SEEDED = {"noise_sampler": "band_table", "band_table_seed": "family"}
 
 
 def test_the_dry_run_shows_the_seeded_table_and_the_baseline(world, capsys):

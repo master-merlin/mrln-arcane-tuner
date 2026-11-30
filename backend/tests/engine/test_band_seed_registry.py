@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ast
 import inspect
+import re
 
 import pytest
 import torch
@@ -14,18 +15,24 @@ import torch
 from app.engine.components.radc_controller.constraints import Limits, feasible_base
 from app.engine.components.radc_controller.controller import RadcController
 from app.engine.core import band_seed, noise_map
-from app.engine.core.band_seed import BandSeedUnavailable, family_band_table, seed_limits
+from app.engine.core.band_seed import BandSeedUnavailable, family_band_table
 from app.engine.core.noise_map import MapOptions
 from app.engine.core.pipeline.noise_bands import band_shares, noise_fraction_of
 from app.engine.models.registry import registry
 from app.engine.strategies.band_policy import BandPolicy
 from app.engine.strategies.noise_samplers import make_noise_sampler
 
-pytestmark = [pytest.mark.xdist_group("band_seed_registry"), pytest.mark.usefixtures("initialized_registry")]
+pytestmark = pytest.mark.usefixtures("initialized_registry")
 
 BANDS, STEPS, RESOLUTION, FLOOR = 8, 64, 1024, 0.01
 # A definition with a latent grid whose default draw the seed maps (asserted where it is used).
 SEEDED = "moss-image-base"
+registry.initialize()
+DEFINITION_IDS = registry.list_models()
+# Every registry family name and definition id.
+NAMES = frozenset(DEFINITION_IDS) | {registry.get_definition(i).family for i in DEFINITION_IDS}
+# The map's reason for a definition whose own draws it can't map, in BandSeedUnavailable's sentence.
+_UNMAPPED = re.compile(rf"has no family band table at {RESOLUTION}: \S")
 
 
 def _own_draws_shares(definition) -> list[float]:
@@ -52,41 +59,40 @@ def _own_draws_shares(definition) -> list[float]:
         return band_shares(noise_fraction_of(trainer, torch.cat(draws), like), BANDS)
 
 
-def _difference(definition) -> str | None:
-    """Why the factory's table differs from the shares of the definition's own draws, or None."""
+def _difference(definition, own_shares: list[float]) -> str | None:
+    """Why the factory's table differs from ``own_shares`` (:func:`_own_draws_shares`) lifted to the
+    floor, or None."""
     table = family_band_table(definition, resolutions=[RESOLUTION], bands=BANDS, steps=STEPS, sampler_floor=FLOOR)["table"]
-    expected = feasible_base(_own_draws_shares(definition), Limits(sampler_floor=FLOOR))
+    expected = feasible_base(own_shares, Limits(sampler_floor=FLOOR))
     if len(table) != len(expected) or any(abs(a - b) > 1e-12 for a, b in zip(table, expected, strict=True)):
         return f"{definition.id}: {table} != {list(expected)}"
     return None
 
 
-def test_setup_parity_every_definition_gets_the_shares_of_its_own_draws():
-    ids = registry.list_models()
-    assert len(ids) >= 32
-    seeded, problems = [], []
-    for definition_id in ids:
-        definition = registry.get_definition(definition_id)
-        try:
-            problem = _difference(definition)
-        except BandSeedUnavailable:
-            row = noise_map.map_definition(definition, noise_map.parse_sampler("default"), RESOLUTION,
-                                           steps=STEPS, phases=1, bands=BANDS)
-            if row["status"] != "not_mapped":
-                problems.append(f"{definition_id}: refused, but the map draws it")
-            continue
-        seeded.append(definition_id)
-        if problem:
-            problems.append(problem)
-    assert seeded
-    assert not problems, "\n".join(problems)
+def test_the_registry_has_every_definition():
+    assert len(DEFINITION_IDS) >= 32
 
 
+@pytest.mark.parametrize("definition_id", DEFINITION_IDS)
+def test_setup_parity_every_definition_gets_the_shares_of_its_own_draws(definition_id):
+    definition = registry.get_definition(definition_id)
+    try:
+        table = family_band_table(definition, resolutions=[RESOLUTION], bands=BANDS, steps=STEPS,
+                                  sampler_floor=FLOOR)["table"]
+    except BandSeedUnavailable as exc:
+        # Refused only with the map's own reason for a row it can't draw.
+        assert _UNMAPPED.search(str(exc)), str(exc)
+        return
+    expected = feasible_base(_own_draws_shares(definition), Limits(sampler_floor=FLOOR))
+    assert table == pytest.approx(list(expected), abs=1e-12, rel=0)
+
+
+# The positive control below also proves some definition is seeded (SEEDED's table matches).
 def test_positive_control_a_wrong_share_source_is_reported(monkeypatch):
     definition = registry.get_definition(SEEDED)
     shares = _own_draws_shares(definition)
     assert shares != shares[::-1]  # asymmetric, so a reversal shows
-    assert _difference(definition) is None
+    assert _difference(definition, shares) is None
     real = noise_map.map_definition
 
     def reversed_shares(*args, **kwargs):
@@ -95,17 +101,16 @@ def test_positive_control_a_wrong_share_source_is_reported(monkeypatch):
         return row
 
     monkeypatch.setattr(noise_map, "map_definition", reversed_shares)
-    assert _difference(definition) is not None
+    assert _difference(definition, shares) is not None
 
 
 def _names_found(source: str) -> list[str]:
-    """Every registry family name and definition id ``source`` holds as a string, and
-    ``definition.family`` where the source reads a definition's family."""
-    names = {i for i in registry.list_models()} | {registry.get_definition(i).family for i in registry.list_models()}
+    """Every registry family name and definition id (:data:`NAMES`) ``source`` holds as a string,
+    and ``definition.family`` where the source reads a definition's family."""
     found = []
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            found.extend(name for name in names if name == node.value or f'"{name}"' in node.value
+            found.extend(name for name in NAMES if name == node.value or f'"{name}"' in node.value
                          or f"'{name}'" in node.value)
         elif isinstance(node, ast.Attribute) and node.attr == "family":
             found.append("definition.family")
@@ -125,7 +130,7 @@ def test_positive_control_the_name_scanner_finds_a_family_and_a_definition_id():
 def test_the_seeded_table_is_the_controllers_version_0_and_the_samplers_table():
     definition = registry.get_definition(SEEDED)
     table = family_band_table(definition, resolutions=[RESOLUTION], bands=BANDS, steps=STEPS, sampler_floor=FLOOR)["table"]
-    assert RadcController(table, 100, 0, seed_limits(FLOOR)).policy == BandPolicy(0, tuple(table))
+    assert RadcController(table, 100, 0, Limits(sampler_floor=FLOOR)).policy == BandPolicy(0, tuple(table))
     make_noise_sampler({"noise_sampler": "band_table", "band_table": table}, band_count=BANDS, seed=0)
     assert min(table) >= FLOOR
     assert abs(sum(table) - 1) <= 1e-6

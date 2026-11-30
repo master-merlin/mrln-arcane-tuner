@@ -42,6 +42,7 @@ from app.core.sampler_compare import facts as facts_module
 from app.core.sampler_compare import isolation, plan, telemetry
 from app.core.sampler_compare.plan import BACKEND, Comparison, ConfigError, Limits
 from app.core.sampler_compare.telemetry import Card, Peaks, Sample, TelemetryFile
+from app.engine.components.radc_controller.log import DecisionSummary, summarise_decisions
 from app.engine.core import validation_compare as vc
 
 GIB = 2**30
@@ -502,32 +503,37 @@ def _sampler_and_seed(folder: Path, c: Comparison, label: str, requested: dict) 
 
 
 def finished_run_problem(folder: Path, c: Comparison, label: str, requested: dict, manifest: dict[str, str],
-                         records: list[dict] | None = None, record: bool = True) -> str | None:
+                         records: list[dict] | None = None, record: bool = True,
+                         decisions: DecisionSummary | None = None) -> str | None:
     """Why the run on disk is not a finished run of ``requested``, or None: every pass, the sampler
-    and seed it ran, and its split (recorded as the measurement only with ``record``). Checked after
-    a run, before a reuse and before the report."""
+    and seed it ran, its controller's decisions, and its split (recorded as the measurement only
+    with ``record``). Checked after a run, before a reuse and before the report. ``records`` and
+    ``decisions``: what the caller read from the run already."""
     if not folder.exists():
         return "the run wrote no run folder"
     records = metrics(folder) if records is None else records
     wanted = plan.passes(c.steps, c.validation.every)
     if _steps(records) != wanted:
         return f"incomplete metrics: passes {_steps(records)} of {wanted}"
-    return (_sampler_and_seed(folder, c, label, requested) or _controller_problem(folder, requested)
+    return (_sampler_and_seed(folder, c, label, requested) or _controller_problem(folder, requested, decisions)
             or split_problem(folder, c, requested, manifest, record=record, records=records))
 
 
 NO_DECISION = "its controller log holds no decision: the controller did not run, or its log could not be written"
 
 
-def _controller_problem(folder: Path, requested: dict) -> str | None:
-    """A run asked to run the controller must have logged at least one decision (an event line,
-    such as a resume, is none)."""
-    if requested["effective_sampler"].get("radc_controller_enabled") is not True:
-        return None
-    from app.engine.components.radc_controller.log import read_decisions
+def controller_on(requested: dict) -> bool:
+    """Whether the run asked for is to run the controller."""
+    return requested["effective_sampler"].get("radc_controller_enabled") is True
 
-    lines, _ = read_decisions(str(folder))
-    return None if any("action" in line for line in lines) else NO_DECISION
+
+def _controller_problem(folder: Path, requested: dict, decisions: DecisionSummary | None) -> str | None:
+    """A run asked to run the controller must have logged at least one decision (an event line,
+    such as a resume, is none). ``decisions``: the run's log summed up, when the caller has it."""
+    if not controller_on(requested):
+        return None
+    decisions = summarise_decisions(str(folder)) if decisions is None else decisions
+    return None if decisions.decided else NO_DECISION
 
 
 def _identity_problem(recorded: dict | None, requested: dict) -> str | None:
@@ -547,11 +553,13 @@ def _verdict_problem(c: Comparison, label: str) -> str | None:
 
 
 def reusable(folder: Path, c: Comparison, label: str, requested: dict, manifest: dict[str, str],
-             records: list[dict] | None = None, record: bool = True) -> str | None:
+             records: list[dict] | None = None, record: bool = True,
+             decisions: DecisionSummary | None = None) -> str | None:
     """Why a finished run on disk can't stand for the run asked for now, or None."""
     return (_identity_problem(_read_json(_log(c, label, "identity.json")), requested)
             or _verdict_problem(c, label)
-            or finished_run_problem(folder, c, label, requested, manifest, records, record=record))
+            or finished_run_problem(folder, c, label, requested, manifest, records, record=record,
+                                    decisions=decisions))
 
 
 def move_aside(c: Comparison, label: str, folder: Path) -> list[Path]:

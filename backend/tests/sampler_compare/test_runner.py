@@ -27,7 +27,7 @@ from app.engine.core import validation_compare as vc
 from app.engine.core.pipeline.validation_pass import is_due
 
 from . import fake_backend, fake_trainer
-from .conftest import DEFINITION, GIB, FakeClock, fake_facts, listening_owner, started_pids
+from .conftest import DEFINITION, GIB, SEEDED, SEEDED_ARMS, FakeClock, fake_facts, listening_owner, started_pids
 from .test_isolation import hub_snapshot
 
 QUEUE = ["uniform_s42", "radc_s42", "uniform_s43", "radc_s43"]
@@ -1290,10 +1290,6 @@ def test_the_recorded_measurement_digest_is_unchanged_for_files_already_recorded
 
 # ── Seeded tables and the controller ────────────────────────────────────────
 
-SEEDED_ARMS = {"family": {},
-               "ctrl": {"noise_sampler": "band_table", "band_table_seed": "family", "radc_controller_enabled": True}}
-
-
 def _files(root):
     return {str(p): p.stat().st_mtime_ns for p in root.rglob("*") if p.is_file()}
 
@@ -1312,8 +1308,7 @@ def test_dataset_snapshot_a_retry_with_another_seeded_table_controller_flag_or_r
     if change == "table":
         world.seed_table = [0.125] * 6 + [0.1, 0.15]
     elif change == "flag":
-        c = world.comparison(arms={**SEEDED_ARMS, "ctrl": {"noise_sampler": "band_table",
-                                                           "band_table_seed": "family"}})
+        c = world.comparison(arms={**SEEDED_ARMS, "ctrl": SEEDED})
     else:
         world.seed_resolutions = [512]
     before = _files(c.work_dir)
@@ -1344,11 +1339,12 @@ def test_a_controller_run_without_a_decision_line_is_refused(world):
     prepared = world.prepared(c)
     folder = world.place_finished(c, "ctrl", 42, mode="no_decisions")
     requested = prepared.requested["ctrl_s42"]
-    no_decision = "its controller log holds no decision: the controller did not run, or its log could not be written"
-    assert runner.finished_run_problem(folder, c, "ctrl_s42", requested, prepared.manifest, record=False) == no_decision
+    assert runner.finished_run_problem(folder, c, "ctrl_s42", requested, prepared.manifest,
+                                       record=False) == runner.NO_DECISION
     with open(folder / decision_log.LOG_NAME, "a", encoding="utf-8") as log:
         log.write(json.dumps({"schema": decision_log.LOG_SCHEMA, "event": "resume", "step": 0}) + "\n")
-    assert runner.finished_run_problem(folder, c, "ctrl_s42", requested, prepared.manifest, record=False) == no_decision
+    assert runner.finished_run_problem(folder, c, "ctrl_s42", requested, prepared.manifest,
+                                       record=False) == runner.NO_DECISION
     with open(folder / decision_log.LOG_NAME, "a", encoding="utf-8") as log:
         log.write(json.dumps({"schema": decision_log.LOG_SCHEMA, "step": 500, "action": "hold", "version": 0,
                               "reasons": [], "segment": 1, "lineage": ["a"]}) + "\n")

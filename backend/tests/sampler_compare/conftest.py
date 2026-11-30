@@ -101,6 +101,11 @@ class FakeClock:
 
 
 FAMILY = "moss_image"
+# A family-seeded arm, the same with the controller on, and a comparison of both against the
+# family default.
+SEEDED = {"noise_sampler": "band_table", "band_table_seed": "family"}
+SEEDED_CONTROLLER = {**SEEDED, "radc_controller_enabled": True}
+SEEDED_ARMS = {"family": {}, "seeded": SEEDED, "ctrl": SEEDED_CONTROLLER}
 
 
 def seed_recipe(context: dict | None, resolutions: list[int] | None = None) -> dict:

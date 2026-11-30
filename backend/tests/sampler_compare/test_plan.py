@@ -10,6 +10,8 @@ from app.engine.core.pipeline.validation_pass import is_due
 from app.engine.models.base import BaseTrainingConfig
 from app.engine.strategies.timestep_keys import NOISE_SAMPLER_KEYS, TIMESTEP_KEYS
 
+from .conftest import SEEDED, SEEDED_ARMS, seed_recipe
+
 CONFIG = {
     "version": 1,
     "name": "radc-moss",
@@ -280,22 +282,19 @@ def test_a_run_without_an_identity_differs(tmp_path):
     assert plan.identity_difference(None, _identity(_comparison(tmp_path))) == ["no recorded identity"]
 
 
-SEEDED_ARM = {"noise_sampler": "band_table", "band_table_seed": "family"}
-
-
 @pytest.mark.parametrize(
     ("changes", "expected"),
     [
         ({"arms": {"own": {}, "ctrl": {"radc_controller_enabled": "yes"}}},
          "arm ctrl: radc_controller_enabled must be true or false, not 'yes'"),
-        ({"arms": {"own": {}, "seeded": {**SEEDED_ARM, "band_table_seed": "uniform"}}},
+        ({"arms": {"own": {}, "seeded": {**SEEDED, "band_table_seed": "uniform"}}},
          "arm seeded: band_table_seed must be 'family', not 'uniform'"),
         ({"arms": {"own": {}, "seeded": {"band_table_seed": "family"}}},
          "arm seeded: band_table_seed needs noise_sampler band_table in the arm"),
-        ({"arms": {"own": {}, "seeded": {**SEEDED_ARM, "band_table": [0.125] * 8}}},
+        ({"arms": {"own": {}, "seeded": {**SEEDED, "band_table": [0.125] * 8}}},
          "arm seeded: band_table_seed and band_table are both set; give one"),
         ({"baseline": "nope"}, "baseline 'nope' names no arm"),
-        ({"arms": {"family": {"logit_normal_mu": 0.5}, "seeded": SEEDED_ARM}, "baseline": "family"},
+        ({"arms": {"family": {"logit_normal_mu": 0.5}, "seeded": SEEDED}, "baseline": "family"},
          "the baseline arm 'family' sets logit_normal_mu: it must set no key, since it is the family default"),
     ],
 )
@@ -306,8 +305,7 @@ def test_each_new_arm_key_mistake_is_refused_by_name(tmp_path, changes, expected
 
 
 def test_a_baseline_and_the_new_arm_keys_load(tmp_path):
-    arms = {"family": {}, "seeded": SEEDED_ARM, "ctrl": {**SEEDED_ARM, "radc_controller_enabled": True}}
-    c = _comparison(tmp_path, arms=arms, baseline="family")
+    c = _comparison(tmp_path, arms=SEEDED_ARMS, baseline="family")
     assert c.baseline == "family"
     assert plan.seeded_arms(c) == ("seeded", "ctrl")
     assert _comparison(tmp_path).baseline is None
@@ -321,7 +319,7 @@ def test_the_reference_jobs_controller_never_leaks_into_an_arm(tmp_path):
 
 
 def test_a_seeded_arm_trains_the_resolved_table_and_no_directive(tmp_path):
-    c = _comparison(tmp_path, arms={"own": {}, "seeded": SEEDED_ARM})
+    c = _comparison(tmp_path, arms={"own": {}, "seeded": SEEDED})
     config = plan.run_config(BASE, c, "seeded", 42, tables={"seeded": [0.125] * 8})
     assert config["band_table"] == [0.125] * 8
     assert "band_table_seed" not in config
@@ -337,13 +335,12 @@ def test_the_seed_context_is_the_reference_jobs(tmp_path):
 
 def _seeded_identity(c, table=None, controller=True, resolutions=(1024,)):
     table = table or [0.125] * 8
-    arms = {**c.arms, "ctrl": {**SEEDED_ARM, "radc_controller_enabled": controller}}
+    arms = {**c.arms, "ctrl": {**SEEDED, "radc_controller_enabled": controller}}
     c = dataclasses.replace(c, arms=arms)
     config = plan.run_config(BASE, c, "ctrl", 42, tables={"ctrl": table})
     effective = {"noise_sampler": "band_table", "band_table": table, "radc_controller_enabled": controller}
-    recipe = {"source": "family", "sampler": "default", "resolutions": list(resolutions), "bands": 8, "steps": 2000,
-              "draws_per_step": 4, "seed": 0, "latent_frames": 1, "sampler_floor": 0.01}
-    return plan.identity(c, "moss-image-base", "a", config, effective, _HUB, "m", band_seed=recipe)
+    return plan.identity(c, "moss-image-base", "a", config, effective, _HUB, "m",
+                         band_seed=seed_recipe(None, list(resolutions)))
 
 
 def test_measurement_identity_the_seed_recipe_and_controller_flag_are_in_the_identity(tmp_path):

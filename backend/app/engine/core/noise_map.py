@@ -427,6 +427,12 @@ def map_definition(definition, sampler: SamplerSpec, resolution: int, **options)
     return _map(definition, sampler, resolution, MapOptions(**options), capabilities(definition))
 
 
+def grid_free(definition, **options) -> bool:
+    """Whether :func:`map_definition` draws ``definition`` without a latent grid, so its row is the
+    same at every resolution. ``options`` are the fields of :class:`MapOptions`."""
+    return _downscale(definition, MapOptions(**options), capabilities(definition)) is None
+
+
 # ── The report over the registry ──
 
 

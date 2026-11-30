@@ -10,11 +10,9 @@ from typing import Any
 
 import psutil
 
-from app.engine.strategies.timestep_keys import NOISE_SAMPLER_KEYS, TIMESTEP_KEYS
+from app.engine.strategies.timestep_keys import CONTROLLER_KEYS, NOISE_SAMPLER_KEYS, TIMESTEP_KEYS
 
 BACKEND = Path(__file__).resolve().parents[3]
-# The opt-in controller's run-config keys: each a bool.
-CONTROLLER_KEYS = ("radc_controller_enabled",)
 # What an arm may set, and what no run takes from the reference job: the sampler's keys and the
 # controller's.
 ARM_KEYS = frozenset(TIMESTEP_KEYS) | frozenset(NOISE_SAMPLER_KEYS) | frozenset(CONTROLLER_KEYS)

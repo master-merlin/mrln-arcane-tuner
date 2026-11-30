@@ -17,14 +17,17 @@ from typing import Any
 
 import psutil
 
-from app.core.sampler_compare.plan import BACKEND, CONTROLLER_KEYS, SEED_KEY
+from app.core.sampler_compare.plan import BACKEND, SEED_KEY
+from app.engine.models.base import BaseTrainingConfig
 from app.engine.strategies.timestep_keys import (
+    CONTROLLER_KEYS,
     NOISE_SAMPLER_KEYS,
     NOISE_SAMPLER_SCHEMA_DEFAULTS,
     PARAMETER_ALIASES,
     TIMESTEP_KEYS,
     TIMESTEP_PARAMETERS,
     TIMESTEP_SCHEMA_DEFAULTS,
+    noise_sampler_setting,
 )
 
 MARKER = "SAMPLER-COMPARE-FACTS "
@@ -37,13 +40,12 @@ _TOLERANCE = 1e-9
 
 _TEXT_KEYS = frozenset({"timestep_sampling", "noise_sampler", "band_table_objective"})
 _LIST_KEYS = frozenset({"fixed_sigmas", "band_table"})
-_BOOL_KEYS = frozenset(CONTROLLER_KEYS)
 
 
 def _canonical_value(key: str, value: Any) -> Any:
     if key in _TEXT_KEYS:
         return value
-    if key in _BOOL_KEYS:
+    if key in CONTROLLER_KEYS:
         return value.strip().lower() == "true" if isinstance(value, str) else bool(value)
     if key in _LIST_KEYS:
         return [float(v) for v in value] if isinstance(value, list) else value
@@ -69,8 +71,8 @@ def canonical_sampler(config: dict) -> dict:
 
 
 def _logged_default(key: str) -> Any:
-    if key in _BOOL_KEYS:
-        return False  # the controller is off unless a run config turns it on
+    if key in CONTROLLER_KEYS:  # the run-config schema's: the controller is off unless a run turns it on
+        return BaseTrainingConfig.model_fields[key].default
     if key in NOISE_SAMPLER_SCHEMA_DEFAULTS:
         return NOISE_SAMPLER_SCHEMA_DEFAULTS[key]
     return TIMESTEP_SCHEMA_DEFAULTS.get(key)
@@ -113,7 +115,6 @@ def normalised_context(context: dict | None) -> dict:
     the noise map's band count and steps."""
     from app.engine.core.band_seed import resolved_resolutions
     from app.engine.core.noise_map import DEFAULT_BANDS, MapOptions
-    from app.engine.models.base import BaseTrainingConfig
 
     context = context or {}
     draws = context.get("noise_draws")
@@ -126,25 +127,27 @@ def normalised_context(context: dict | None) -> dict:
     }
 
 
-def _seed_floor(settings: dict) -> float:
-    from app.engine.strategies.timestep_keys import noise_sampler_setting
-
-    return float(noise_sampler_setting(settings, "band_table_floor"))
-
-
 def _seeds(definition: Any, arms: dict[str, dict], context: dict) -> tuple[str | None, dict[str, dict]]:
-    """(why an arm's family-seeded table can't be made, or None; each seeded arm's table and recipe)."""
-    from app.engine.core.band_seed import BandSeedUnavailable, family_band_table
+    """(why an arm's family-seeded table can't be made, or None; each seeded arm's table and recipe).
+    The definition's band shares are mapped once, and lifted once per distinct floor."""
+    from app.engine.core.band_seed import BandSeedUnavailable, lifted_table, mean_shares
 
+    grid = {"resolutions": context["resolutions"], "bands": context["bands"], "steps": context["steps"]}
+    shares: list[float] | None = None
+    by_floor: dict[float, dict] = {}
     out = {}
     for arm, settings in arms.items():
         if SEED_KEY not in settings:
             continue
-        try:
-            out[arm] = family_band_table(definition, resolutions=context["resolutions"], bands=context["bands"],
-                                         steps=context["steps"], sampler_floor=_seed_floor(settings))
-        except BandSeedUnavailable as exc:
-            return f"arm {arm}: {exc}", out
+        floor = float(noise_sampler_setting(settings, "band_table_floor"))
+        if floor not in by_floor:
+            if shares is None:
+                try:
+                    shares = mean_shares(definition, **grid)
+                except BandSeedUnavailable as exc:
+                    return f"arm {arm}: {exc}", out
+            by_floor[floor] = lifted_table(shares, **grid, sampler_floor=floor)
+        out[arm] = by_floor[floor]
     return None, out
 
 
@@ -174,21 +177,17 @@ def _arm_refusal(definition: Any, arms: dict[str, dict], context: dict, seeds: d
     return None
 
 
-def refusal(definition: Any, arms: dict[str, dict], *, own_draw: bool | None = None,
-            context: dict | None = None) -> str | None:
-    """Why no comparison can train ``definition`` with ``arms``, or None: the product's own
-    checks, as its trainer would make them once the weights are loaded. A definition whose trainer
-    draws its own timesteps takes no timestep key (a noise sampler, or no setting, it takes), an
-    arm with a noise sampler on sets no timestep key either, and every arm measures validation loss, which ``validation_split.refusal_reason`` refuses without
-    the trainer's ``validation_timestep_domain``. Then, per arm, the controller's start conditions
-    (training's own sentence), the family-seeded table, and the setup and first draws of a noise
-    sampler. ``own_draw``: :func:`_own_draw`, when the caller has it already; ``context``:
-    :func:`normalised_context`'s input."""
-    return _refusal(definition, arms, own_draw, normalised_context(context))[0]
-
-
-def _refusal(definition: Any, arms: dict[str, dict], own_draw: bool | None,
-             context: dict) -> tuple[str | None, dict[str, dict]]:
+def refusal(definition: Any, arms: dict[str, dict], own_draw: bool | None,
+            context: dict) -> tuple[str | None, dict[str, dict]]:
+    """(why no comparison can train ``definition`` with ``arms``, or None; each seeded arm's table
+    and recipe): the product's own checks, as its trainer would make them once the weights are
+    loaded. A definition whose trainer draws its own timesteps takes no timestep key (a noise
+    sampler, or no setting, it takes), an arm with a noise sampler on sets no timestep key either,
+    and every arm measures validation loss, which ``validation_split.refusal_reason`` refuses
+    without the trainer's ``validation_timestep_domain``. Then, per arm, the controller's start
+    conditions (training's own sentence), the family-seeded table, and the setup and first draws of
+    a noise sampler. ``own_draw``: :func:`_own_draw`, or None to ask it; ``context``:
+    :func:`normalised_context`'s output."""
     reason = _definition_refusal(definition, arms, own_draw)
     if reason:
         return reason, {}
@@ -275,7 +274,7 @@ def facts_here(definition_id: str, arms: dict[str, dict], context: dict | None =
     if definition is None:
         raise ValueError(f"no model definition {definition_id!r}")
     own_draw = _own_draw(definition)
-    reason, seeds = _refusal(definition, arms, own_draw, context)
+    reason, seeds = refusal(definition, arms, own_draw, context)
     if reason:
         raise ValueError(f"the comparison can't train {definition_id}: {reason}")
     resolved = {arm: _effective(definition, settings, own_draw, seeds.get(arm)) for arm, settings in arms.items()}

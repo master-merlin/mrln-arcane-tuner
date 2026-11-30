@@ -22,12 +22,6 @@ class BandSeedUnavailable(ValueError):
     """A definition whose own draws give no band table, with the reason."""
 
 
-def seed_limits(sampler_floor: float) -> constraints.Limits:
-    """The controller's limits for a sampler with ``band_table_floor`` ``sampler_floor``, as
-    training builds them."""
-    return constraints.Limits(sampler_floor=sampler_floor)
-
-
 def resolved_resolutions(resolutions: Sequence[int] | None) -> list[int]:
     """The job's resolutions, distinct and sorted; none given is the run-config schema's default."""
     if not resolutions:
@@ -35,30 +29,37 @@ def resolved_resolutions(resolutions: Sequence[int] | None) -> list[int]:
     return sorted({int(r) for r in resolutions})
 
 
-def family_band_table(definition, *, resolutions: Sequence[int] | None, bands: int, steps: int,
-                      sampler_floor: float) -> dict:
-    """``{"table": [...], "recipe": {...}}``: the equal-weight mean, over ``resolutions``, of the
-    band shares of ``definition``'s default draws in a simulated training of ``steps`` steps,
-    lifted to ``sampler_floor`` as the controller lifts its base. The recipe names every input.
+def mean_shares(definition, *, resolutions: Sequence[int] | None, bands: int, steps: int) -> list[float]:
+    """The equal-weight mean, over ``resolutions``, of the band shares of ``definition``'s default
+    draws in a simulated training of ``steps`` steps. A definition without a latent grid draws the
+    same at every resolution, so it is mapped at the first one only.
 
     A resolution the map can't draw raises :class:`BandSeedUnavailable` with the map's reason."""
     sampler = noise_map.parse_sampler(SAMPLER)
     chosen = resolved_resolutions(resolutions)
+    grid_free = noise_map.grid_free(definition, steps=steps, phases=1, bands=bands)
     rows = []
-    for resolution in chosen:
+    for resolution in chosen[:1] if grid_free else chosen:
         row = noise_map.map_definition(definition, sampler, resolution, steps=steps, phases=1, bands=bands)
         if row["status"] != "mapped":
             raise BandSeedUnavailable(f"{definition.id} has no family band table at {resolution}: {row['reason']}")
         rows.append(row["all"]["shares"])
-    mean = [sum(column) / len(rows) for column in zip(*rows, strict=True)]
-    table = list(constraints.feasible_base(mean, seed_limits(sampler_floor)))
+    if grid_free:
+        rows *= len(chosen)  # the same row at every resolution, averaged as before
+    return [sum(column) / len(rows) for column in zip(*rows, strict=True)]
+
+
+def lifted_table(shares: Sequence[float], *, resolutions: Sequence[int] | None, bands: int, steps: int,
+                 sampler_floor: float) -> dict:
+    """``{"table": [...], "recipe": {...}}``: :func:`mean_shares`' ``shares`` lifted to
+    ``sampler_floor`` as the controller lifts its base. The recipe names every input."""
     opts = noise_map.MapOptions()
     return {
-        "table": table,
+        "table": list(constraints.feasible_base(shares, constraints.Limits(sampler_floor=sampler_floor))),
         "recipe": {
             "source": SOURCE,
             "sampler": SAMPLER,
-            "resolutions": chosen,
+            "resolutions": resolved_resolutions(resolutions),
             "bands": bands,
             "steps": steps,
             "draws_per_step": opts.draws_per_step,
@@ -67,3 +68,11 @@ def family_band_table(definition, *, resolutions: Sequence[int] | None, bands: i
             "sampler_floor": sampler_floor,
         },
     }
+
+
+def family_band_table(definition, *, resolutions: Sequence[int] | None, bands: int, steps: int,
+                      sampler_floor: float) -> dict:
+    """:func:`lifted_table` of :func:`mean_shares`: the definition's own band shares, lifted to
+    ``sampler_floor``."""
+    shares = mean_shares(definition, resolutions=resolutions, bands=bands, steps=steps)
+    return lifted_table(shares, resolutions=resolutions, bands=bands, steps=steps, sampler_floor=sampler_floor)

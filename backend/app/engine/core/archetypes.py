@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, asdict
 
 from app.engine.models.base import BaseTrainingConfig
+from app.engine.strategies.timestep_keys import CONTROLLER_KEYS
 
 
 @dataclass(frozen=True)
@@ -143,7 +144,7 @@ _FLOW_TIMESTEP_NAMES = frozenset({"timestep_sampling", "timestep_uniform_prob", 
 _FLOW_TIMESTEP_PREFIXES = ("radc_", "flux_shift_", "model_shift_", "logit_normal_")
 # Named like the curriculum but no timestep-sampling parameter: it moves the band table of the
 # opt-in noise sampler, which every family's measured clock takes.
-NOT_FLOW_TIMESTEP = frozenset({"radc_controller_enabled"})
+NOT_FLOW_TIMESTEP = frozenset(CONTROLLER_KEYS)
 FLOW_TIMESTEP_FIELDS: tuple[str, ...] = tuple(
     name
     for name in BaseTrainingConfig.model_fields

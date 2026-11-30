@@ -13,13 +13,12 @@ from typing import Any
 
 from app.core.sampler_compare import isolation, plan, promotion, runner
 from app.core.sampler_compare.plan import Comparison
+from app.engine.components.radc_controller.log import ordered_actions, summarise_decisions
 from app.engine.core import validation_compare as vc
 
 REPORT_VERSION = 1
 _SOURCES = {"arm": "from the arm", "family": "from the family", "schema": "from the schema",
             "seed": "from the family's band shares"}
-# The controller's actions in the order the report lists them; any other after them, by name.
-_ACTIONS = ("apply", "accept", "revert", "hold")
 _PEAKS = ("minutes", "peak_temperature_c", "peak_vram_mib", "peak_power_w", "min_available_ram_gib",
           "peak_rss_gib", "mean_step_time_s", "stopped_for")
 
@@ -66,21 +65,23 @@ def _rows(c: Comparison, prepared: runner.Prepared) -> tuple[list[dict], list, l
         folder = runner.run_dir(c, name, prepared.definition_id)
         records = runner.metrics(folder)
         finished = folder.exists() and runner.is_complete(folder, c, records)
+        controller = runner.controller_on(prepared.requested[name])
+        decisions = summarise_decisions(str(folder)) if controller else None  # read once, for both uses
         # The report records no measurement: ``vc.compare`` refuses runs that measure differently.
         why = runner.reusable(folder, c, name, prepared.requested[name], prepared.manifest, records,
-                              record=False) if finished else None
+                              record=False, decisions=decisions) if finished else None
         if finished and why:
             refusals.append(f"{name}: {why}")
         elif finished:
             accepted.append((arm, folder))
         record = last.get(name, {})
-        controller = prepared.requested[name]["effective_sampler"].get("radc_controller_enabled") is True
         rows.append({
             "label": name, "arm": arm, "seed": seed, "finished": finished, "accepted": finished and why is None,
             "refused": why, "run_dir": str(folder) if folder.exists() else None,
             **{key: record.get(key) for key in _PEAKS},
             "sampler": sampler_text(prepared.facts, arm),
-            "controller": promotion.decisions(folder) if controller else None,
+            "controller_on": controller,
+            "controller": None if decisions is None or decisions.empty else decisions.counts(),
         })
     return rows, accepted, refusals
 
@@ -97,9 +98,7 @@ def _cell(value: Any, width: int) -> str:
 def _controller_line(summary: dict | None) -> str:
     if summary is None:
         return "    controller: no decision logged"
-    actions = summary["actions"]
-    order = [*_ACTIONS, *sorted(set(actions) - set(_ACTIONS))]
-    counts = ", ".join(f"{actions[action]} {action}" for action in order if actions.get(action))
+    counts = ", ".join(f"{count} {action}" for action, count in ordered_actions(summary["actions"]))
     version = summary["last_version"]
     return f"    controller: {counts or 'no decision'}; table v{'-' if version is None else version}"
 
@@ -143,7 +142,7 @@ def _text(out: dict) -> str:
                      f"{_cell(row['peak_temperature_c'], 8)}{_cell(row['peak_vram_mib'], 10)}"
                      f"{_cell(row['peak_power_w'], 7)}{_cell(row['min_available_ram_gib'], 13)}  {stop}")
         lines.append("    sampler: " + ", ".join(f"{k} {v}" for k, v in row["sampler"].items()))
-        if out["settings"]["arms"][row["arm"]].get("radc_controller_enabled") is True:
+        if row["controller_on"]:
             lines.append(_controller_line(row["controller"]))
     lines.append("")
     lines += [f"- {note}" for note in out["notes"]]

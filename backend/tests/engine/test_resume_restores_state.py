@@ -512,3 +512,16 @@ def test_every_checkpoint_save_carries_the_controller_state():
     # The positive control: a call without the argument is reported.
     bare = "def f(self):\n    self.checkpoint_manager.save_checkpoint(step=1, components={})\n"
     assert len(_calls_without_the_state(bare)) == 1
+
+
+def _calls_without_a_next_step(source: str) -> list[str]:
+    return [call for call in _save_calls(source) if "next_step=" not in call]
+
+
+def test_every_checkpoint_save_names_its_next_step():
+    source = inspect.getsource(pipeline_train)
+    assert len(_save_calls(source)) == 3  # soft stop, periodic, final
+    assert _calls_without_a_next_step(source) == []
+    # The positive control: a call without the argument is reported.
+    bare = "def f(self):\n    self.checkpoint_manager.save_checkpoint(step=1, components={})\n"
+    assert len(_calls_without_a_next_step(bare)) == 1

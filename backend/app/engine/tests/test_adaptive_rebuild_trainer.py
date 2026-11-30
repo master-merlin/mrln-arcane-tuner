@@ -674,6 +674,24 @@ def test_save_resumable_checkpoint_returns_the_dir_and_persists_the_state(
         assert json.load(fh) == ["unet.a"]
 
 
+def test_a_rebuild_checkpoint_names_the_step_after_it(
+    tmp_path, make_peft_tiny, make_adaptive_controller, train_step
+):
+    """The relaunch trains the step after the one the rebuild saved, as any periodic resume does."""
+    model, ctl, _writer = make_adaptive_controller(**_rebuild_cfg())
+    for step in range(1, 21):
+        train_step(model, ["blocks.0.to_q"])
+        ctl.on_optimizer_step(step)
+
+    host = _TrainHost(tmp_path, make_peft_tiny(2), controller=ctl, names=["unet.a"])
+    path = host._save_resumable_checkpoint(20)
+
+    with open(os.path.join(path, "training_state.json"), encoding="utf-8") as fh:
+        saved = json.load(fh)
+    assert saved["global_step"] == 20
+    assert saved["next_step"] == 21
+
+
 def test_save_resumable_checkpoint_without_the_feature_is_a_plain_checkpoint(
     tmp_path, make_peft_tiny
 ):

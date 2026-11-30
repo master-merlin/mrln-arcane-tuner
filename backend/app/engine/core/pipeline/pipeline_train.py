@@ -666,7 +666,13 @@ class PipelineTrainMixin:
         return lineage[-1][0] if lineage else None
 
     def _start_step(self) -> int:
-        """The first step this start trains: the one after a resumed checkpoint's, else 0."""
+        """The first step this start trains: the one the resumed checkpoint names.
+
+        A start whose state named none (a fresh start, or a trainer given only a
+        ``global_step``) takes the one after that step, else 0."""
+        next_step = getattr(self, "_resume_next_step", None)
+        if next_step is not None:
+            return next_step
         return self.global_step + 1 if self.global_step > 0 else 0
 
     def _begin_run_history(self) -> None:
@@ -959,7 +965,7 @@ class PipelineTrainMixin:
         if (
             self.sampler
             and self.config.get("sample_before_training", True)
-            and self.global_step == 0
+            and self._start_step() == 0
         ):
             self.logger.info("generating_step0_baseline_sample")
             self._emit_status("Sampling")
@@ -1005,10 +1011,10 @@ class PipelineTrainMixin:
             # ── Signal check ──
             signal_action = self.signal_manager.handle_signals()
             if signal_action == "soft_stop":
-                # ``step`` hasn't run: the checkpoint records the last step that did,
-                # as a periodic save after it would, so the resume runs ``step``.
-                # Nothing has run between that step's end and here. A saved 0 means
-                # "start at 0", so a stop with only step 0 done repeats it once.
+                # ``step`` hasn't run: the checkpoint is labelled with the last step
+                # that did, as a periodic save after it would be, and names ``step``
+                # as the one its resume trains first. Nothing has run between that
+                # step's end and here. A stop before step 0 ran is labelled 0 too.
                 completed = max(step - 1, 0)
                 self.global_step = completed
                 self.logger.info("soft_stop_saving_checkpoint", step=completed, next_step=step)
@@ -1030,6 +1036,7 @@ class PipelineTrainMixin:
                     adaptive_state=_ctl.get_state() if _ctl is not None else None,
                     optimizer_param_names=getattr(self, "_optimizer_param_names", None),
                     radc_controller_state=self._radc_checkpoint_state(),
+                    next_step=step,
                 )
                 self.logger.info("soft_stop_checkpoint_saved", step=completed)
                 self._soft_stop_exit = True
@@ -1611,6 +1618,9 @@ class PipelineTrainMixin:
             ),
             optimizer_param_names=getattr(self, "_optimizer_param_names", None),
             radc_controller_state=self._radc_checkpoint_state(),
+            # The index after the last one trained. A loop that trained nothing (a
+            # resume past a lowered max_train_steps) never moves it back.
+            next_step=max(start_step, max_steps),
         )
         self._emit_status("Training")
 
@@ -1670,6 +1680,8 @@ class PipelineTrainMixin:
             adaptive_state=controller.get_state() if controller is not None else None,
             optimizer_param_names=getattr(self, "_optimizer_param_names", None),
             radc_controller_state=self._radc_checkpoint_state(),
+            # Saved after ``step`` trained: the resume trains the one after it.
+            next_step=step + 1,
         )
 
     # ── File-based IPC helpers ────────────────────────────────────────

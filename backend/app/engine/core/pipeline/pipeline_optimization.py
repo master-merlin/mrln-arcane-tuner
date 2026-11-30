@@ -978,6 +978,8 @@ class PipelineOptimizationMixin:
                 optimizer_param_names=getattr(self, "_optimizer_param_names", None),
             )
             self.global_step = checkpoint_state.global_step
+            # The step ``train()`` starts at, read by every per-step state through ``_start_step``.
+            self._resume_next_step = checkpoint_state.next_step
             self.logger_component.elapsed_offset = checkpoint_state.elapsed_time
             self.logger_component.step_offset = checkpoint_state.global_step
             # Apply merged config (checkpoint base + user overrides like

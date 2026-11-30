@@ -118,9 +118,9 @@ def test_a_dry_run_over_finished_runs_writes_nothing_into_the_work_folder(world,
     assert not (c.work_dir / "comparison.json").exists()
     envs = []
 
-    def facts(definition_id, arms, env):
+    def facts(definition_id, arms, env, context):
         envs.append(env)
-        return fake_facts(definition_id, arms, env)
+        return fake_facts(definition_id, arms, env, context)
 
     seams = _no_children(world)
     seams.facts = facts

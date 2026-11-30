@@ -100,18 +100,37 @@ class FakeClock:
         self.now += seconds * self.scale
 
 
-def fake_facts(definition_id: str, arms: dict, env: dict) -> dict:
+FAMILY = "moss_image"
+
+
+def seed_recipe(context: dict | None, resolutions: list[int] | None = None) -> dict:
+    """A family-seeded table's recipe, in the shape ``band_seed.family_band_table`` gives it."""
+    context = context or {}
+    return {"source": "family", "sampler": "default",
+            "resolutions": resolutions or context.get("resolutions") or [1024],
+            "bands": context.get("bands") or 8, "steps": context.get("steps") or 2000, "draws_per_step": 4,
+            "seed": 0, "latent_frames": 1, "sampler_floor": 0.01}
+
+
+def fake_facts(definition_id: str, arms: dict, env: dict, context: dict | None = None,
+               table: list[float] | None = None, resolutions: list[int] | None = None) -> dict:
     """The facts for a definition that declares nothing: the arm's keys over the schema defaults
-    (a noise sampler's over its own)."""
+    (a noise sampler's over its own); a seeded arm's table is ``table`` (uniform when None), its
+    recipe from ``context`` (``resolutions`` in its place when given)."""
     resolved = {}
     for arm, settings in arms.items():
         given = facts_module.canonical_sampler(settings)
         on = given.get("noise_sampler", "off") != "off"
         defaults = NOISE_SAMPLER_SCHEMA_DEFAULTS if on else TIMESTEP_SCHEMA_DEFAULTS
         effective = {**defaults, **given}
-        resolved[arm] = {"effective": effective,
-                         "source": {key: "arm" if key in given else "schema" for key in effective}}
-    return {"api_port": int(env["PORT"]), "arms": resolved, "hub_paths": []}
+        source = {key: "arm" if key in given else "schema" for key in effective}
+        resolved[arm] = {"effective": effective, "source": source}
+        if plan.SEED_KEY in settings:
+            bands = (context or {}).get("bands") or 8
+            effective["band_table"] = list(table) if table is not None else [1.0 / bands] * bands
+            source["band_table"] = "seed"
+            resolved[arm]["band_seed"] = seed_recipe(context, resolutions)
+    return {"api_port": int(env["PORT"]), "family": FAMILY, "arms": resolved, "hub_paths": []}
 
 
 class World:
@@ -136,7 +155,13 @@ class World:
         self.backend_starts = 0
         self.modes: dict[str, str] = {}
         self.default_mode = "ok"
-        self.facts = fake_facts
+        self.seed_table: list[float] | None = None  # a seeded arm's table, uniform when None
+        self.seed_resolutions: list[int] | None = None  # the recipe's, the context's when None
+        self.facts = self.world_facts
+
+    def world_facts(self, definition_id, arms, env, context=None):
+        return fake_facts(definition_id, arms, env, context, table=self.seed_table,
+                          resolutions=self.seed_resolutions)
 
     def write_db(self, extra_jobs: dict | None = None) -> None:
         self._prepared: list[tuple[plan.Comparison, runner.Prepared]] = []  # the reference job may change

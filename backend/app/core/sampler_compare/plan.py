@@ -271,6 +271,11 @@ def dataset_name(config: dict[str, Any]) -> str:
     return entry if isinstance(entry, str) else str(entry.get("dataset_name", ""))
 
 
+def run_dataset(base: dict[str, Any], c: Comparison) -> str:
+    """The dataset every run trains on: the comparison's, else the reference job's."""
+    return c.dataset if c.dataset is not None else dataset_name(base)
+
+
 def recreates_masks(config: dict[str, Any]) -> bool:
     """Whether the trainer makes the dataset's masked pictures again as it trains: the dataset
     entry's ``masking_enabled`` and ``recreate_masks``, as ``pipeline_data`` reads them."""

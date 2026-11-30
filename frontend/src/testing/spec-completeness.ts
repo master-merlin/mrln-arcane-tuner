@@ -3,6 +3,11 @@
  * final state, for example because its worker never started. Without it such a file
  * is simply absent from the summary and the run stays green.
  *
+ * Completion is taken only from the module-end events of the current run: the module
+ * list a run ends with can carry a file's result from an earlier watch run. Under
+ * `--shard` the schedule is narrowed with the run's own sequencer, as vitest's pool
+ * does after `onTestRunStart`.
+ *
  * It imports nothing from Node or vitest: the runner config loads it in Node, and its
  * own spec loads it in the jsdom test environment.
  *
@@ -32,12 +37,27 @@ function failTheRun(message: string): void {
   proc.exitCode = 1;
 }
 
+interface Specification {
+  moduleId: string;
+}
+
+/** The slice of vitest's context the reporter reads: the shard and its sequencer. */
+interface RunContext {
+  config: {
+    shard?: { index: number; count: number } | null;
+    sequence: { sequencer: new (ctx: never) => { shard(specs: Specification[]): Promise<Specification[]> } };
+  };
+}
+
 export class SpecCompletenessReporter {
   /** The root with a trailing slash, lower-cased, or '' when paths stay absolute. */
   private readonly rootPrefix: string;
   private readonly fail: (message: string) => void;
-  /** The scheduled files, slash-normalised and unique. */
+  private ctx: RunContext | undefined;
+  /** This run's scheduled files, slash-normalised and unique. */
   private scheduled = new Set<string>();
+  /** This run's files that reported a finished module end. */
+  private finished = new Set<string>();
 
   constructor(options: { root?: string; fail?: (message: string) => void } = {}) {
     const root = toSlash(options.root ?? '').replace(/\/+$/, '');
@@ -45,22 +65,35 @@ export class SpecCompletenessReporter {
     this.fail = options.fail ?? failTheRun;
   }
 
-  onTestRunStart(specifications: ReadonlyArray<{ moduleId: string }>): void {
-    this.scheduled = new Set(specifications.map(spec => toSlash(spec.moduleId)));
+  onInit(ctx: RunContext): void {
+    this.ctx = ctx;
+  }
+
+  async onTestRunStart(specifications: ReadonlyArray<Specification>): Promise<void> {
+    this.finished = new Set();
+    let specs = [...specifications];
+    const config = this.ctx?.config;
+    if (config?.shard) {
+      const Sequencer = config.sequence.sequencer;
+      specs = await new Sequencer(this.ctx as never).shard(specs);
+    }
+    this.scheduled = new Set(specs.map(spec => toSlash(spec.moduleId)));
+  }
+
+  onTestModuleEnd(testModule: { moduleId: string; state(): string }): void {
+    if (FINISHED_STATES.has(testModule.state())) this.finished.add(toSlash(testModule.moduleId));
   }
 
   onTestRunEnd(
-    testModules: ReadonlyArray<{ moduleId: string; state(): string }>,
+    _testModules: ReadonlyArray<unknown>,
     _unhandledErrors: ReadonlyArray<unknown>,
     reason: string,
   ): void {
-    const scheduled = this.scheduled;
+    const { scheduled, finished } = this;
     this.scheduled = new Set();
+    this.finished = new Set();
     if (reason === 'interrupted') return;
-    const done = new Set(
-      testModules.filter(m => FINISHED_STATES.has(m.state())).map(m => toSlash(m.moduleId)),
-    );
-    const missing = [...scheduled].filter(file => !done.has(file)).sort();
+    const missing = [...scheduled].filter(file => !finished.has(file)).sort();
     if (missing.length === 0) return;
     const lines = missing.map(file => `  ${this.relative(file)}`);
     this.fail([`SPEC FILES NOT RUN (${missing.length} of ${scheduled.size}):`, ...lines].join('\n'));

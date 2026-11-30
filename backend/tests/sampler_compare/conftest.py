@@ -57,6 +57,15 @@ def write_config(folder: Path, **changes) -> Path:
     return path
 
 
+def write_matrix(folder: Path, **changes) -> Path:
+    config = json.loads(json.dumps(MATRIX))
+    config.setdefault("work_dir", str(folder / "matrix"))
+    config.update(changes)
+    path = folder / "matrix.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    return path
+
+
 @pytest.fixture
 def make_comparison(tmp_path):
     def make(**changes) -> plan.Comparison:
@@ -102,13 +111,29 @@ class FakeClock:
 
 
 FAMILY = "moss_image"
-# A second registered family, spelled as its definition's ``family`` spells it (a test checks it).
+# A second registered family and one of its definitions, spelled as the registry spells them (a
+# test checks both against it).
 FAMILY_2 = "flux3"
+DEFINITION_2 = "flux3-image-klein-base"
 # A family-seeded arm, the same with the controller on, and a comparison of both against the
 # family default.
 SEEDED = {"noise_sampler": "band_table", "band_table_seed": "family"}
 SEEDED_CONTROLLER = {**SEEDED, "radc_controller_enabled": True}
 SEEDED_ARMS = {"family": {}, "seeded": SEEDED, "ctrl": SEEDED_CONTROLLER}
+# A family matrix of two families, each with its own reference job (``World.add_job`` adds job-2).
+MATRIX = {
+    "version": 1,
+    "name": "cmp",
+    "families": [{"family": FAMILY, "reference_job": "job-1", "dataset": "Cars"},
+                 {"family": FAMILY_2, "reference_job": "job-2", "dataset": "Cars"}],
+    "arms": SEEDED_ARMS,
+    "baseline": "family",
+    "seeds": [42, 43],
+    "steps": 2000,
+    "validation": CONFIG["validation"],
+    "port": 8001,
+    "limits": CONFIG["limits"],
+}
 
 
 def seed_recipe(context: dict | None, resolutions: list[int] | None = None) -> dict:
@@ -121,7 +146,8 @@ def seed_recipe(context: dict | None, resolutions: list[int] | None = None) -> d
 
 
 def fake_facts(definition_id: str, arms: dict, env: dict, context: dict | None = None,
-               table: list[float] | None = None, resolutions: list[int] | None = None) -> dict:
+               table: list[float] | None = None, resolutions: list[int] | None = None,
+               family: str = FAMILY) -> dict:
     """The facts for a definition that declares nothing: the arm's keys over the schema defaults
     (a noise sampler's over its own); a seeded arm's table is ``table`` (uniform when None), its
     recipe from ``context`` (``resolutions`` in its place when given)."""
@@ -138,7 +164,7 @@ def fake_facts(definition_id: str, arms: dict, env: dict, context: dict | None =
             effective["band_table"] = list(table) if table is not None else [1.0 / bands] * bands
             source["band_table"] = "seed"
             resolved[arm]["band_seed"] = seed_recipe(context, resolutions)
-    return {"api_port": int(env["PORT"]), "family": FAMILY, "arms": resolved, "hub_paths": []}
+    return {"api_port": int(env["PORT"]), "family": family, "arms": resolved, "hub_paths": []}
 
 
 class World:
@@ -155,6 +181,8 @@ class World:
         self.settings = root / "settings.json"
         self.settings.write_text(json.dumps({"application": {"backend_port": 8000}}), encoding="utf-8")
         self.base = json.loads(json.dumps(BASE_JOB))
+        self.families = {DEFINITION: FAMILY}  # each definition's family, as the facts answer it
+        self.jobs: dict[str, tuple[dict, str]] = {}  # job id -> (config, definition id), beside job-1
         self.write_db()
         self.port = free_port()
         self.card = Card(1000, 40.0, 100.0, 500.0)
@@ -169,7 +197,23 @@ class World:
 
     def world_facts(self, definition_id, arms, env, context=None):
         return fake_facts(definition_id, arms, env, context, table=self.seed_table,
-                          resolutions=self.seed_resolutions)
+                          resolutions=self.seed_resolutions, family=self.families[definition_id])
+
+    def add_job(self, job_id: str, definition_id: str, family: str, **base_changes) -> None:
+        """A finished job of ``definition_id`` (of ``family``): the reference job's config with
+        ``base_changes``."""
+        self.families[definition_id] = family
+        self.jobs[job_id] = ({**json.loads(json.dumps(self.base)), **base_changes}, definition_id)
+        self.write_db()
+
+    def remove_job(self, job_id: str) -> None:
+        del self.jobs[job_id]
+        self.write_db()
+
+    def matrix(self, **changes) -> Path:
+        """A matrix config file of job-1's and job-2's families on the world's port."""
+        changes.setdefault("port", self.port)
+        return write_matrix(self.root, **changes)
 
     def write_db(self, extra_jobs: dict | None = None) -> None:
         self._prepared: list[tuple[plan.Comparison, runner.Prepared]] = []  # the reference job may change
@@ -188,6 +232,9 @@ class World:
         db.execute("insert into job_history values ('job-0', 'running', '{}', ?)", (DEFINITION,))
         for job_id, config in (extra_jobs or {}).items():
             db.execute("insert into job_history values (?, 'completed', ?, ?)", (job_id, json.dumps(config), DEFINITION))
+        for job_id, (config, definition_id) in self.jobs.items():
+            db.execute("insert into job_history values (?, 'completed', ?, ?)",
+                       (job_id, json.dumps(config), definition_id))
         db.commit()
         db.close()
 
@@ -264,14 +311,14 @@ class World:
         requested = prepared.requested[name]
         config = {**requested["config"], **plan.run_names(c, arm, seed)}
         folder = c.work_dir / isolation.DATASET_FOLDER
-        fake_trainer.write_run(config, DEFINITION, mode, folder, prepared.dataset)
+        fake_trainer.write_run(config, prepared.definition_id, mode, folder, prepared.dataset)
         logs = c.work_dir / "logs"
         logs.mkdir(parents=True, exist_ok=True)
         (logs / f"{name}.log").write_text(fake_trainer.applied_seed_line(config, mode) + "\n", encoding="utf-8")
         if identity:
             isolation.write_json(logs / f"{name}.identity.json", requested)
         runner.write_verdict(c, name, accepted, stopped_for)
-        return runner.run_dir(c, name, DEFINITION)
+        return runner.run_dir(c, name, prepared.definition_id)
 
 
 @pytest.fixture

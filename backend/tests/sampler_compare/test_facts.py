@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import psutil
 import pytest
@@ -243,6 +244,42 @@ def test_a_child_past_its_time_is_ended_with_everything_it_started(tmp_path):
         time.sleep(0.1)
 
 
+def test_a_child_past_its_time_that_survives_its_kill_raises_children_survived(tmp_path, monkeypatch):
+    real_kill_all = facts.kill_all
+    seen = []
+
+    def survives(processes, wait_s):  # nothing is killed: every process is still running after it
+        seen.extend(processes)
+        return list(processes)
+
+    monkeypatch.setattr(facts, "kill_all", survives)
+    monkeypatch.setattr(facts, "KILL_WAIT_S", 1)
+    try:
+        with pytest.raises(facts.ChildrenSurvived) as survived:
+            facts.run_child([sys.executable, "-c", "import time; time.sleep(120)"], dict(os.environ), timeout_s=3,
+                            what="the test child")
+    finally:
+        real_kill_all(seen, 10)
+    named = ("process " if len(seen) == 1 else "processes ") + ", ".join(str(p.pid) for p in seen)
+    assert str(survived.value) == f"the test child passed its 3 s and {named} survived a kill for 1 s"
+
+
+@pytest.mark.parametrize(
+    "call",
+    [lambda: facts.facts_in_child("moss-image-base", {"a": {}}, {}, sys.executable),
+     lambda: facts.prefetch_in_child("moss-image-base", {}, sys.executable),
+     lambda: facts.rebuild_masks_in_child(Path("x"), 1.0, {}, sys.executable)],
+    ids=["facts", "prefetch", "masks"],
+)
+def test_a_preparation_child_that_survives_its_kill_is_children_survived(monkeypatch, call):
+    def survive(argv, env, timeout_s, what="a child"):
+        raise facts.ChildrenSurvived(f"{what} passed its {timeout_s:g} s and process 7 survived a kill for 30 s")
+
+    monkeypatch.setattr(facts, "run_child", survive)
+    with pytest.raises(facts.ChildrenSurvived, match="process 7 survived a kill"):
+        call()
+
+
 def test_an_unknown_definition_is_an_error_naming_it():
     with pytest.raises(ValueError, match="no-such-model"):
         facts.facts_here("no-such-model", {"a": {}})
@@ -359,7 +396,7 @@ def test_the_dry_runs_facts_child_refuses_a_definition_it_cannot_compare(tmp_pat
 def test_a_crashed_facts_child_reports_its_code_and_a_tail_cut_at_a_line(monkeypatch):
     lines = [f"W1130 warning line {i} about something deprecated" for i in range(80)]
     stderr = "\n".join([*lines, "Traceback (most recent call last):", "KeyError: 'boom'"]) + "\n"
-    monkeypatch.setattr(facts, "run_child", lambda argv, env, timeout_s: (1, "", stderr))
+    monkeypatch.setattr(facts, "run_child", lambda argv, env, timeout_s, what="": (1, "", stderr))
     with pytest.raises(RuntimeError) as crashed:
         facts.facts_in_child("moss-image-base", {"a": {}}, {}, sys.executable)
     text = str(crashed.value)

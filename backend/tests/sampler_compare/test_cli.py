@@ -186,6 +186,24 @@ def test_a_failure_past_the_checks_exits_one_with_the_reason(world, capsys, monk
         assert str(error) in json.loads((c.work_dir / "report.json").read_text(encoding="utf-8"))["queue_stop"]
 
 
+SURVIVOR = "process 7 survived a kill for 30 s"
+
+
+@pytest.mark.parametrize("where", ["a-run-whose-record-cant-be-written", "a-preparation-child"])
+def test_a_survivor_exits_one_naming_it(world, capsys, monkeypatch, where):
+    seams = world.seams()
+    if where == "a-preparation-child":
+        seams.facts = _raises(runner.ChildrenSurvived(SURVIVOR))
+    else:
+        monkeypatch.setattr(runner, "run_one", _raises(runner.ChildrenSurvived(SURVIVOR)))
+        monkeypatch.setattr(runner, "_append", _raises(PermissionError(13, "runs.jsonl is locked")))
+    assert cli.main([_config(world)], seams=seams) == 1
+    out = capsys.readouterr().out
+    assert SURVIVOR in out
+    if where != "a-preparation-child":
+        assert "runs.jsonl is locked" in out
+
+
 def test_a_bad_config_exits_two_with_the_reason(world, capsys):
     bad = world.root / "bad.json"
     bad.write_text(json.dumps({"version": 1}), encoding="utf-8")

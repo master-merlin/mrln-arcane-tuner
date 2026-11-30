@@ -2,10 +2,12 @@
 each family's report folds into."""
 import json
 import subprocess
+import sys
 
 import psutil
 import pytest
 
+from app.core.sampler_compare import facts as facts_module
 from app.core.sampler_compare import launch, matrix, plan, promotion, runner
 
 from .conftest import (DEFINITION, DEFINITION_2, FAMILY, FAMILY_2, MATRIX, SEEDED_ARMS, end, hold_lock,
@@ -286,6 +288,110 @@ def test_a_child_that_outlives_its_kill_ends_the_walk(two, monkeypatch):
     assert "survived a kill" in rows[0]["reason"]
     assert rows[1]["reason"].startswith("not started: process ") and "survived a kill" in rows[1]["reason"]
     assert not (m.work_dir / matrix.FAMILIES_FOLDER / FAMILY_2).exists()
+
+
+def _locked_status_write(real):
+    def write(self, **fields):
+        if "queue_stop" in fields:  # the queue's last write, after its runs
+            raise PermissionError(13, "status.json is locked")
+        real(self, **fields)
+
+    return write
+
+
+@pytest.mark.parametrize(
+    ("target", "broken", "error"),
+    [("_append", lambda real: _raises(PermissionError(13, "runs.jsonl is locked")), "runs.jsonl is locked"),
+     ("write", _locked_status_write, "status.json is locked")],
+    ids=["runs-record", "status"],
+)
+def test_a_survivor_whose_record_cant_be_written_still_ends_the_walk(two, monkeypatch, target, broken, error):
+    real_stop = runner._Children.stop
+
+    def stop_then_survive(self):
+        real_stop(self)
+        raise runner.ChildrenSurvived("process 7 survived a kill for 30 s")
+
+    monkeypatch.setattr(runner._Children, "stop", stop_then_survive)
+    owner = runner if target == "_append" else runner._Status
+    monkeypatch.setattr(owner, target, broken(getattr(owner, target)))
+    m = matrix.load_matrix(two.matrix())
+    rows = matrix.run_matrix(m, _seams_for(two), report_only=False)
+    assert two.backend_starts == 1 and two.trainer_starts == 1
+    assert _verdicts(rows) == ["no verdict", "no verdict"]
+    assert "survived a kill" in rows[0]["reason"] and error in rows[0]["reason"]
+    assert rows[1]["reason"].startswith("not started: process 7 survived a kill")
+    assert not (m.work_dir / matrix.FAMILIES_FOLDER / FAMILY_2).exists()
+
+
+def _raises(error):
+    def fail(*args, **kwargs):
+        raise error
+
+    return fail
+
+
+_PREPARATION_CHILD = "app.core.sampler_compare.facts"
+
+
+def _preparation_child_times_out(monkeypatch, survives):
+    """Every preparation child (the facts, download and mask children) passes its time; with
+    ``survives`` its pipes stay held past its kill, as a process that outlived the kill holds them."""
+    real = subprocess.Popen.communicate
+    calls = []
+
+    def communicate(self, input=None, timeout=None):
+        if _PREPARATION_CHILD not in self.args:
+            return real(self, input, timeout)
+        calls.append(self.args)
+        if not getattr(self, "_timed_out", False):
+            self._timed_out = True
+            raise subprocess.TimeoutExpired(self.args, timeout)
+        out = real(self, input, timeout)  # the killed child ends; a survivor is only pretended
+        if survives:
+            raise subprocess.TimeoutExpired(self.args, timeout)
+        return out
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", communicate)
+    return calls
+
+
+def _first_family_prepares_in_a_child(world, which):
+    """The first family's facts (or its weight download) asked of the product's own child."""
+    def seams_for(c):
+        world.modes = {}
+        if c.family != FAMILY:
+            return world.seams()
+        if which == "facts":
+            return world.seams(facts=lambda definition_id, arms, env, context: facts_module.facts_in_child(
+                definition_id, arms, env, sys.executable, context))
+        return world.seams(prefetch=lambda definition_id, env: facts_module.prefetch_in_child(
+            definition_id, env, sys.executable))
+
+    return seams_for
+
+
+@pytest.mark.parametrize("which", ["facts", "prefetch"])
+def test_a_preparation_child_that_survives_its_kill_ends_the_walk(two, monkeypatch, which):
+    calls = _preparation_child_times_out(monkeypatch, survives=True)
+    m = matrix.load_matrix(two.matrix(allow_downloads=True))
+    rows = matrix.run_matrix(m, _first_family_prepares_in_a_child(two, which), report_only=False)
+    assert len(calls) == 2  # one child, asked twice: past its time, then after its kill
+    assert two.backend_starts == 0 and two.trainer_starts == 0
+    assert _verdicts(rows) == ["no verdict", "no verdict"]
+    assert "survived a kill" in rows[0]["reason"]
+    assert rows[1]["reason"].startswith("not started: ") and "survived a kill" in rows[1]["reason"]
+    assert not (m.work_dir / matrix.FAMILIES_FOLDER / FAMILY_2).exists()
+
+
+@pytest.mark.parametrize("which", ["facts", "prefetch"])
+def test_a_preparation_child_that_times_out_and_is_killed_stops_only_its_family(two, monkeypatch, which):
+    _preparation_child_times_out(monkeypatch, survives=False)
+    m = matrix.load_matrix(two.matrix(allow_downloads=True))
+    rows = matrix.run_matrix(m, _first_family_prepares_in_a_child(two, which), report_only=False)
+    assert _verdicts(rows) == ["no verdict", "default kept"], [row["reason"] for row in rows]
+    assert "did not" in rows[0]["reason"] and "survived" not in rows[0]["reason"]
+    assert two.backend_starts == 6 and two.trainer_starts == 6
 
 
 def _records(c):

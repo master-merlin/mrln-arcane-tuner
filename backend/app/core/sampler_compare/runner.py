@@ -691,11 +691,7 @@ def _pinned(affinity: tuple[int, ...] | None):
         me.cpu_affinity(before)
 
 
-class ChildrenSurvived(RuntimeError):
-    """A backend or trainer outlived its kill: nothing more may start beside it on this machine.
-    ``stop`` is the queue's stop once the queue has recorded the run."""
-
-    stop: str | None = None
+ChildrenSurvived = facts_module.ChildrenSurvived  # one signal for a run's children and a preparation child
 
 
 class _Children:
@@ -1004,7 +1000,8 @@ def run_queue(c: Comparison, seams: Seams, prepared: Prepared | None = None) -> 
     """Run the queue to its end or its first stop, holding the work folder (``work_lock``);
     -> the stop's reason, or None. A work folder another process holds is left untouched. A run
     whose child outlived its kill is recorded and stops the queue, which then raises
-    ``ChildrenSurvived`` (its ``stop`` set): nothing more may start beside that child."""
+    ``ChildrenSurvived`` (its ``stop`` set), also when recording it fails (that error is in its
+    ``stop``): nothing more may start beside that child."""
     try:
         with work_lock(c):
             return _run_queue(c, seams, prepared)
@@ -1018,6 +1015,11 @@ def _run_queue(c: Comparison, seams: Seams, prepared: Prepared | None) -> str | 
     status = _Status(c, seams)
     try:
         prepared = prepared or prepare(c, seams, copy=True)
+    except ChildrenSurvived as exc:
+        exc.stop = str(exc)
+        with contextlib.suppress(OSError):
+            status.write(running=None, queue_stop=exc.stop)
+        raise
     except (ConfigError, RuntimeError, OSError, sqlite3.Error) as exc:
         status.write(running=None, queue_stop=str(exc))
         return str(exc)
@@ -1025,37 +1027,43 @@ def _run_queue(c: Comparison, seams: Seams, prepared: Prepared | None) -> str | 
     survived: ChildrenSurvived | None = None
     if stop is None:  # the settings the identities were resolved from, and no others
         isolation.write_settings(prepared.settings, c.work_dir / isolation.ISOLATED_PATHS["MRLN_SETTINGS_PATH"])
-    for arm, seed in plan.queue(c) if stop is None else ():
-        label = plan.label(arm, seed)
-        folder = run_dir(c, label, prepared.definition_id)
-        requested = prepared.requested[label]
-        state, why = existing_run(c, label, folder, requested, prepared.manifest)
-        if state == "refuse":
-            stop = f"{label} (run earlier): {why}"
-            break
-        if state == "reuse":
-            _append(c, _record(arm, seed, reused=True, complete=True, run_dir=str(folder)))
-            continue
-        if state == "partial":
-            if seams.port_taken(c.port):  # a run of this folder may still be serving there: move nothing
-                why = f"before the run: port {c.port} is already taken: refusing to use or touch that process"
-                _append(c, _record(arm, seed, stopped_for=why))
-                stop = f"{label}: {why}"
+    try:
+        for arm, seed in plan.queue(c) if stop is None else ():
+            label = plan.label(arm, seed)
+            folder = run_dir(c, label, prepared.definition_id)
+            requested = prepared.requested[label]
+            state, why = existing_run(c, label, folder, requested, prepared.manifest)
+            if state == "refuse":
+                stop = f"{label} (run earlier): {why}"
                 break
-            move_aside(c, label, folder)
-        try:
-            record = run_one(c, arm, seed, requested, prepared.manifest, seams, status)
-        except Exception as exc:  # noqa: BLE001 - the queue still ends with a verdict, a record and a status
-            record = _failed_run(c, arm, seed, exc)
-            if isinstance(exc, ChildrenSurvived):
-                survived = exc
-        _append(c, record)
-        if record["stopped_for"]:
-            stop = f"{label}: {record['stopped_for']}"
-            break
-    status.write(running=None, queue_stop=stop)
+            if state == "reuse":
+                _append(c, _record(arm, seed, reused=True, complete=True, run_dir=str(folder)))
+                continue
+            if state == "partial":
+                if seams.port_taken(c.port):  # a run of this folder may still be serving there: move nothing
+                    why = f"before the run: port {c.port} is already taken: refusing to use or touch that process"
+                    _append(c, _record(arm, seed, stopped_for=why))
+                    stop = f"{label}: {why}"
+                    break
+                move_aside(c, label, folder)
+            try:
+                record = run_one(c, arm, seed, requested, prepared.manifest, seams, status)
+            except Exception as exc:  # noqa: BLE001 - the queue still ends with a verdict, a record and a status
+                record = _failed_run(c, arm, seed, exc)
+                if isinstance(exc, ChildrenSurvived):
+                    survived = exc
+                    survived.stop = f"{label}: {record['stopped_for']}"
+            _append(c, record)
+            if record["stopped_for"]:
+                stop = f"{label}: {record['stopped_for']}"
+                break
+        status.write(running=None, queue_stop=stop)
+    except Exception as exc:  # recording a survivor failed: the survivor still stops everything after it
+        if survived is None:
+            raise
+        survived.stop = f"{survived.stop}; recording it failed: {type(exc).__name__}: {exc}"
+        raise survived from exc
     if survived is not None:
-        survived.stop = stop
         raise survived
     return stop
 

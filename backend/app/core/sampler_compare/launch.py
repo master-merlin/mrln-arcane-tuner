@@ -80,8 +80,9 @@ def dry_run(c: Comparison, seams: Seams, say: Callable[[str], None],
 @dataclass(frozen=True)
 class Outcome:
     """How a launch ended: the one line it says, the queue's (or the launch's) stop, the report it
-    wrote in this launch (None when it wrote none), the exit code, and, when a child of a run
-    outlived its kill (``runner.ChildrenSurvived``), that error: nothing more may start beside it."""
+    wrote in this launch (None when it wrote none), the exit code, and, when a child of a run or a
+    preparation child outlived its kill (``runner.ChildrenSurvived``), that error: nothing more may
+    start beside it."""
 
     line: str
     stop: str | None
@@ -108,6 +109,8 @@ def run(c: Comparison, seams: Seams, report_only: bool) -> Outcome:
 def _launch(c: Comparison, seams: Seams, report_only: bool) -> Outcome:
     try:
         prepared = runner.prepare(c, seams, copy=not report_only)
+    except runner.ChildrenSurvived as exc:  # a preparation child outlived its kill
+        return Outcome.stopped(str(exc), str(exc))
     except FAILURES as exc:
         return Outcome.stopped(str(exc))
     survived = None

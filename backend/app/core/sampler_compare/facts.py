@@ -304,14 +304,21 @@ def facts_here(definition_id: str, arms: dict[str, dict], context: dict | None =
             "hub_paths": hub_paths(definition), "local_hub_paths": loader_hub_paths(definition)}
 
 
-def kill_all(processes: list[psutil.Process], wait_s: float) -> None:
-    """Kill every process given and wait up to ``wait_s`` for them to end."""
+class ChildrenSurvived(RuntimeError):
+    """A child (a backend, a trainer, or a preparation child) outlived its kill: nothing more may
+    start beside it on this machine. ``stop`` is the queue's stop once the queue has recorded the run."""
+
+    stop: str | None = None
+
+
+def kill_all(processes: list[psutil.Process], wait_s: float) -> list[psutil.Process]:
+    """Kill every process given and wait up to ``wait_s`` for them to end; -> those still running."""
     for p in processes:
         try:
             p.kill()
         except psutil.Error:
             pass  # gone already
-    psutil.wait_procs(processes, timeout=wait_s)
+    return psutil.wait_procs(processes, timeout=wait_s)[1]
 
 
 def tree(pid: int) -> list[psutil.Process]:
@@ -323,19 +330,25 @@ def tree(pid: int) -> list[psutil.Process]:
         return []
 
 
-def run_child(argv: list[str], env: dict[str, str], timeout_s: float) -> tuple[int, str, str]:
+def run_child(argv: list[str], env: dict[str, str], timeout_s: float,
+              what: str = "a child") -> tuple[int, str, str]:
     """(exit code, stdout, stderr) of ``argv``; past ``timeout_s`` it and every process under it
-    are killed and ``subprocess.TimeoutExpired`` raises."""
+    are killed and ``subprocess.TimeoutExpired`` raises, or, when one of them outlives the kill
+    (still running, or still holding the pipes), ``ChildrenSurvived`` naming ``what``."""
     proc = subprocess.Popen(argv, cwd=BACKEND, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, encoding="utf-8", errors="replace")
     try:
         out, err = proc.communicate(timeout=timeout_s)
     except subprocess.TimeoutExpired as expired:
-        kill_all(tree(proc.pid), KILL_WAIT_S)
+        alive = kill_all(tree(proc.pid), KILL_WAIT_S)
         try:
             proc.communicate(timeout=KILL_WAIT_S)
         except subprocess.TimeoutExpired:
-            pass  # a survivor still holds the pipes: the timeout is the answer either way
+            alive = alive or [proc]  # something under it still holds the pipes
+        if alive:
+            pids = ("process " if len(alive) == 1 else "processes ") + ", ".join(str(p.pid) for p in alive)
+            raise ChildrenSurvived(f"{what} passed its {timeout_s:g} s and {pids} survived a kill "
+                                   f"for {KILL_WAIT_S:g} s") from None
         raise expired from None
     return proc.returncode, out, err
 
@@ -364,7 +377,7 @@ def facts_in_child(definition_id: str, arms: dict[str, dict], env: dict[str, str
     if context is not None:
         argv.append(json.dumps(context))
     try:
-        code, stdout, stderr = run_child(argv, env, CHILD_TIMEOUT_S)
+        code, stdout, stderr = run_child(argv, env, CHILD_TIMEOUT_S, what="the product facts child")
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"the product facts child did not answer within {CHILD_TIMEOUT_S} s") from None
     if code != 0:
@@ -447,7 +460,7 @@ def prefetch_in_child(definition_id: str, env: dict[str, str], python: str) -> N
     """``prefetch_here`` in a child of ``python`` under ``env``, bounded by ``DOWNLOAD_TIMEOUT_S``."""
     argv = [python, "-m", "app.core.sampler_compare.facts", "--prefetch", definition_id]
     try:
-        code, _, stderr = run_child(argv, env, DOWNLOAD_TIMEOUT_S)
+        code, _, stderr = run_child(argv, env, DOWNLOAD_TIMEOUT_S, what="the weight download")
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"the weight download did not finish within {DOWNLOAD_TIMEOUT_S / 3600:g} h") from None
     if code != 0:
@@ -479,7 +492,7 @@ def rebuild_masks_in_child(dataset: Path, opacity: float, env: dict[str, str], p
     raises naming every mask whose picture could not be rebuilt."""
     argv = [python, "-m", "app.core.sampler_compare.facts", "--masks", str(dataset), repr(float(opacity))]
     try:
-        code, stdout, stderr = run_child(argv, env, MASKS_TIMEOUT_S)
+        code, stdout, stderr = run_child(argv, env, MASKS_TIMEOUT_S, what="rebuilding the masked pictures")
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"rebuilding the masked pictures did not finish within {MASKS_TIMEOUT_S} s") from None
     if code != 0:

@@ -211,7 +211,7 @@ def dry_run(m: Matrix, seams_for: Callable[[Comparison], Seams], say: Callable[[
 def walk(m: Matrix, seams_for: Callable[[Comparison], Seams], report_only: bool) -> list[dict]:
     """Every family in config order, one at a time, each through its comparison's own launch:
     -> one row per family. A family that stops is its own ``no verdict`` and the walk goes on,
-    unless a child of its runs outlived its kill: then every family after it is ``no verdict``
+    unless a child of its runs or of its preparation outlived its kill: then every family after it is ``no verdict``
     with that reason and starts nothing. The caller holds the matrix's lock (``matrix_lock``)."""
     rows, survived = [], None
     for family in m.families:

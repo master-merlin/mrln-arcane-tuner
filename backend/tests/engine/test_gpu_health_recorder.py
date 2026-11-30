@@ -504,10 +504,26 @@ def hanging_init(monkeypatch: pytest.MonkeyPatch) -> Any:
 
 
 def _returns_soon(call: Any) -> Any:
-    """``call``'s result, from the side, so that a hang fails the test."""
+    """``call``'s result, from the side, so that a hang fails the test by name.
+
+    What ``call`` raises is raised here.
+    """
     results: queue.Queue = queue.Queue()
-    threading.Thread(target=lambda: results.put(call()), daemon=True).start()
-    return results.get(timeout=MUST_HAPPEN_S)
+
+    def run() -> None:
+        try:
+            results.put((True, call()))
+        except BaseException as error:  # noqa: BLE001 - handed to the test thread
+            results.put((False, error))
+
+    threading.Thread(target=run, daemon=True).start()
+    try:
+        returned, value = results.get(timeout=MUST_HAPPEN_S)
+    except queue.Empty:
+        pytest.fail(f"{getattr(call, '__name__', call)} did not return in {MUST_HAPPEN_S} s")
+    if not returned:
+        raise value
+    return value
 
 
 def test_a_hanging_init_runs_on_the_recorders_thread_and_holds_up_nothing(
@@ -1266,7 +1282,7 @@ def _hammer(writer: JobLogWriter, threads: int, lines: int) -> list[bool]:
     returned: list[bool] = []
 
     def emit_all(thread: int) -> None:
-        start.wait()  # no timeout: a slow host can't break it
+        start.wait(MUST_HAPPEN_S)  # a thread that never started breaks it, not a hang
         for line in range(lines):
             # Lengths on both sides of the buffer's size, so flushes land anywhere.
             returned.append(
@@ -1416,11 +1432,18 @@ class _VirtualRLock:
         return True
 
     def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        # The same refusals as threading.RLock's.
+        if not blocking and timeout != -1:
+            raise ValueError("can't specify a timeout for a non-blocking call")
+        if timeout < 0 and timeout != -1:
+            raise ValueError("timeout value must be a non-negative number")
         bound = None if blocking and timeout == -1 else (timeout if blocking else 0.0)
         return self._waits._wait(lambda: self._owner, bound, self._take)
 
     def release(self) -> None:
         with self._waits._cond:
+            if self._owner is not threading.current_thread():
+                raise RuntimeError("cannot release un-acquired lock")
             self._count -= 1
             if self._count == 0:
                 self._owner = None
@@ -1490,7 +1513,7 @@ def test_a_line_given_up_at_the_bound_is_missing_whole_and_emit_says_so(
     assert fake.in_write.wait(MUST_HAPPEN_S)
     try:
         # One after another: two waiters at once would each spend a bound.
-        written = [writer.step({"step": n}) for n in range(6)]
+        written = _returns_soon(lambda: [writer.step({"step": n}) for n in range(6)])
         assert written == [False] * 6
         assert fake.parts == []
         assert waits.waited == [0.3]
@@ -1555,13 +1578,16 @@ class _FileThatWritesInTwoParts:
         self.closed = True
 
 
-def test_emit_holds_its_lock_across_the_whole_write(tmp_path: Path) -> None:
+def test_emit_holds_its_lock_across_the_whole_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(job_log_writer, "LOCK_WAIT_S", threading.TIMEOUT_MAX)
     writer = JobLogWriter(str(tmp_path))
     writer._file.close()
     fake = _FileThatWritesInTwoParts()
     writer._file = fake
 
-    _hammer(writer, threads=8, lines=3)
+    assert _hammer(writer, threads=8, lines=3) == [True] * 24
 
     assert not fake.overlapped.is_set()
     lines = "".join(fake.parts).splitlines()
@@ -1682,7 +1708,9 @@ def test_a_stuck_write_holds_another_threads_line_for_one_bound_only(
     stuck.start()
     assert fake.in_write.wait(MUST_HAPPEN_S)
     try:
-        written = [writer.step({"step": n}) for n in range(4)] + [writer.log("next")]
+        written = _returns_soon(
+            lambda: [writer.step({"step": n}) for n in range(4)] + [writer.log("next")],
+        )
         assert written == [False] * 5  # each line lost, and each one says so
         assert waits.waited == [0.5]  # one bound, and no more waiting while it is stuck
     finally:
@@ -1706,8 +1734,8 @@ def test_a_stuck_write_bounds_the_exit_line_and_the_close(
     ).start()
     assert fake.in_write.wait(MUST_HAPPEN_S)
     try:
-        assert writer.exit(0) is None
-        assert writer.close() is None
+        assert _returns_soon(lambda: writer.exit(0)) is None
+        assert _returns_soon(writer.close) is None
         assert waits.waited == [0.1]
         assert not any('"exit"' in part for part in fake.parts)
     finally:
@@ -1729,14 +1757,14 @@ def test_on_the_way_out_a_write_stuck_on_the_disk_holds_the_job_for_a_bound_only
     _on_the_way_out(writer)
     try:
         # The lock is free: it is the write itself that doesn't return.
-        assert writer.log("gpu_health_summary: x") is False
+        assert _returns_soon(lambda: writer.log("gpu_health_summary: x")) is False
         assert waits.waited == [0.3]
         assert writer.stuck is True
-        assert writer.log("a traceback line") is False
+        assert _returns_soon(lambda: writer.log("a traceback line")) is False
         assert waits.waited == [0.3]  # a stuck log is waited on no more
-        assert writer.exit(1, error="broke") is None
+        assert _returns_soon(lambda: writer.exit(1, error="broke")) is None
         assert waits.waited == [0.3, 0.3]  # the exit line waits its full bound once more
-        assert writer.close() is None
+        assert _returns_soon(writer.close) is None
         assert waits.waited == [0.3, 0.3]
         assert not any('"exit"' in part for part in fake.parts)
     finally:
@@ -1779,10 +1807,10 @@ def test_every_way_a_line_is_written_gives_up_after_one_bound(
     assert fake.in_write.wait(MUST_HAPPEN_S)
     call = getattr(_Call, way)
     try:
-        call(writer)
+        _returns_soon(lambda: call(writer))
         assert waits.waited == [0.3]
         assert fake.parts == []
-        call(writer)  # the log is stuck now: no second bound
+        _returns_soon(lambda: call(writer))  # the log is stuck now: no second bound
         assert waits.waited == [0.3]
         assert fake.parts == []
     finally:
@@ -1857,9 +1885,9 @@ def test_on_the_way_out_a_stalled_stderr_cannot_hold_the_stuck_warning(
     _on_the_way_out(writer)
     try:
         # The job log stalls, and so does the stderr the warning about it goes to.
-        assert writer.log("gpu_health_summary: x") is False
+        assert _returns_soon(lambda: writer.log("gpu_health_summary: x")) is False
         assert writer.stuck is True
-        assert writer.exit(0) is None
+        assert _returns_soon(lambda: writer.exit(0)) is None
         # The write, the warning, the exit line: one bound each.
         assert waits.waited == [0.3, 0.2, 0.3]
     finally:
@@ -1874,8 +1902,8 @@ def test_a_note_to_a_stalled_stderr_waits_once_for_a_bound_then_not_at_all(
     stderr = _StallingStream(waits)
     monkeypatch.setattr(sys, "stderr", stderr)
     try:
-        assert _say("first") is False
-        assert _say("second") is False
+        assert _returns_soon(lambda: _say("first")) is False
+        assert _returns_soon(lambda: _say("second")) is False
         assert waits.waited == [0.3]  # one bound, then given up at once
         assert stderr.in_write.is_set()
     finally:

@@ -1,0 +1,2 @@
+inclusionAI/Ming-Image@041945f5c36d20cbf0fc6debc0a810a747e19644 diffusion/transformer.py diffusion/padding.py
+inclusionAI/Ming-Image-0.2-Design@0d203f806e99f4979d26ea3d19f60a7bd4f2292b (weights; transformer/config.json names DiffusionTransformer)

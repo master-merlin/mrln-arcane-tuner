@@ -165,6 +165,14 @@ def test_ming_image_uses_shared_timestep_factory(tmp_path, monkeypatch):
     assert got_latents is latents
 
 
+def test_the_trainer_wires_the_drivers_inverted_target(tmp_path):
+    """``latents - noise``, the opposite sign of the shared default, on the training path."""
+    assert "compute_target" in MingImageTrainer.__dict__
+    t = _trainer(tmp_path, with_encoder=False)
+    latents, noise = torch.full((1, 16, 2, 2), 3.0), torch.full((1, 16, 2, 2), 1.0)
+    assert torch.equal(t.compute_target(latents, noise, torch.tensor([500.0])), latents - noise)
+
+
 def test_ming_image_latents_go_through_the_shared_latent_manager(tmp_path):
     from app.engine.components.latents import LatentManager
     from app.engine.core.pipeline.pipeline_data import PipelineDataMixin

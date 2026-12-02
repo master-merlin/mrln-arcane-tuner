@@ -111,6 +111,13 @@ class MingImageTrainer(GenericTrainingPipeline):
         super()._assign_components()
         self.model = self.components.get("unet")
 
+    def compute_target(
+        self, latents: torch.Tensor, noise: torch.Tensor, timesteps: torch.Tensor,
+    ) -> torch.Tensor:
+        """The driver's ``latents - noise`` (inverted time), wired here: the base default is the
+        opposite sign, ``noise - latents``."""
+        return self.driver.compute_target(latents, noise, timesteps)
+
     def _update_primary_model(self, new_model: torch.nn.Module) -> None:
         self.model = new_model
         self.components["unet"] = new_model

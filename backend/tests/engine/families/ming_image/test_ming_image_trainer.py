@@ -12,6 +12,7 @@ import importlib
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -26,14 +27,24 @@ from tests.engine.families.ming_image._fixtures import (
     TINY_DIT,
     TINY_MLP,
     _assert_both_streams_cached,
-    encoder_parts,
     ming_definition,
+    projector_state,
+    reference_connector,
+    reference_llm,
     tiny_tokenizer,
+    write_mllm_dir,
+    write_mlp_dir,
 )
 from tests.support.structlog_capture import capture_structlog
 
 TAG = "ming-q256-L1-2-3"  # the tiny projector's layer set
 SENTINEL = torch.device("cuda", 7)  # never touched: the parts' .to records it instead of moving
+
+
+@pytest.fixture(autouse=True)
+def _source_hash_memo(tmp_path, monkeypatch):
+    """The source-hash memo of these runs lives in the test's own directory."""
+    monkeypatch.setattr(trainer_module, "_SOURCE_HASH_MEMO", tmp_path / "source_hashes.json", raising=False)
 
 
 def _definition():
@@ -43,14 +54,34 @@ def _definition():
     })
 
 
-def _parts(tmp_path: Path, with_encoder: bool) -> dict:
+def _write_encoder_source(root: Path) -> None:
+    """The checkpoint's three encoder folders (tiny weights), as the loader reads them."""
+    write_mllm_dir(root / "mllm", reference_llm().state_dict())
+    tiny_tokenizer().save_pretrained(root / "mllm")
+    reference_connector().save_pretrained(root / "connector")
+    write_mlp_dir(root / "mlp", projector_state())
+
+
+def _load_encoder_source(root: Path) -> dict:
+    from transformers import PreTrainedTokenizerFast, Qwen2Model
+
+    from app.engine.models.families.ming_image.encoder import MingCaptionProjector
+    from app.engine.models.families.ming_image.vendor.bailing_moe_v2 import BailingMoeV2Encoder
+
+    return {
+        "tokenizer": PreTrainedTokenizerFast.from_pretrained(root / "mllm"),
+        "text_encoder": BailingMoeV2Encoder.from_pretrained(root / "mllm", torch_dtype=torch.float32),
+        "connector": Qwen2Model.from_pretrained(root / "connector", torch_dtype=torch.float32).eval(),
+        "caption_projector": MingCaptionProjector.from_pretrained(root / "mlp", torch_dtype=torch.float32),
+    }
+
+
+def _parts(root: Path, with_encoder: bool) -> dict:
     parts = {"vae": torch.nn.Linear(1, 1), "unet": torch.nn.Linear(1, 1)}
     if with_encoder:
-        llm, connector, projector = encoder_parts(tmp_path / "parts")
-        parts.update({
-            "tokenizer": tiny_tokenizer(), "text_encoder": llm, "connector": connector,
-            "caption_projector": projector,
-        })
+        if not root.exists():
+            _write_encoder_source(root)
+        parts.update(_load_encoder_source(root))
     return parts
 
 
@@ -74,7 +105,9 @@ def _trainer(tmp_path: Path, device=torch.device("cpu"), with_encoder: bool = Tr
     t.global_step = 3
     t.max_train_steps = 12
     t._setup_family()
-    t.components = _parts(tmp_path, with_encoder)
+    root = tmp_path / "parts"
+    t.components = _parts(root, with_encoder)
+    t.loader._root_path = str(root)  # where the loader resolved the checkpoint
     t._assign_components()
     t.inventory = [_item(tmp_path, "ds", f"img{i}.png", c) for i, c in enumerate(CAPTIONS)]
     return t
@@ -219,6 +252,36 @@ def test_two_datasets_each_get_their_own_streams(tmp_path, encode_spy):
         assert TextEmbeddingCache.load(other, str(te1), "ming") is None, dataset
 
 
+def _tag(t) -> str:
+    """The stream directory name the trainer would read and write."""
+    return Path(t._te_dirs(str(Path("base")))[0]).name
+
+
+def test_a_one_value_weight_edit_changes_the_cache_tag(tmp_path):
+    from safetensors.torch import load_file, save_file
+
+    tag = _tag(_trainer(tmp_path))
+    shard = tmp_path / "parts" / "mlp" / "model.safetensors"
+    state = load_file(str(shard))
+    state["query_tokens_dict.16x16"][0, 1] += 1.0  # one value of one row: no sampling stride hits it
+    save_file(state, str(shard))
+    assert _tag(_trainer(tmp_path)) != tag
+
+
+def test_a_tokenizer_change_with_the_same_vocab_changes_the_cache_tag(tmp_path):
+    import json
+
+    first = _trainer(tmp_path)
+    tag, vocab = _tag(first), first.driver.tokenizer.get_vocab()
+    path = tmp_path / "parts" / "mllm" / "tokenizer.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["normalizer"] = {"type": "Lowercase"}  # other token ids for "SALE", the same vocabulary
+    path.write_text(json.dumps(data), encoding="utf-8")
+    second = _trainer(tmp_path)
+    assert second.driver.tokenizer.get_vocab() == vocab
+    assert _tag(second) != tag
+
+
 def test_encoder_is_unloaded_after_precache(tmp_path):
     t = _trainer(tmp_path, unload_text_encoder=False)
     t._pre_cache_text_embeddings()
@@ -346,18 +409,22 @@ def quantize_spy(monkeypatch):
     unquantized module to the training device first) records each call instead."""
     from app.engine.factories.quantization import QuantizationFactory
 
-    calls: list[object] = []
-    monkeypatch.setattr(
-        QuantizationFactory, "validate_and_fallback",
-        staticmethod(lambda scheme, backend: (backend, scheme)),
-    )
+    calls: list[str] = []
+    available = {"int8", "fp8"}
+
+    def validate_and_fallback(scheme, backend):
+        if scheme in available:
+            return backend, scheme
+        return (backend, "int8") if "int8" in available else ("auto", "none")
+
+    monkeypatch.setattr(QuantizationFactory, "validate_and_fallback", staticmethod(validate_and_fallback))
 
     def quantize(module, scheme, backend_name=None, **kwargs):
-        calls.append(module)
+        calls.append(scheme)
         return module
 
     monkeypatch.setattr(QuantizationFactory, "quantize", staticmethod(quantize))
-    return calls
+    return SimpleNamespace(calls=calls, available=available)
 
 
 QUANTIZED = {"te_quantization": "int8", "te_quantization_backend": "torchao", "store_quantized_version": False}
@@ -368,7 +435,7 @@ def test_te_phase_with_quantization_keeps_the_encoder_on_cpu_when_it_does_not_fi
 ):
     t = _trainer(tmp_path, device=SENTINEL, **QUANTIZED)
     moves = _drive_te_phase(run_trainer_module, t, monkeypatch, free_mb=0.0)
-    assert quantize_spy == []  # quantizing would put the whole encoder on the card first
+    assert quantize_spy.calls == []  # quantizing would put the whole encoder on the card first
     assert not [m for m in moves if m[1] == SENTINEL], moves
     assert encode_spy and all(c["llm_device"].type == "cpu" for c in encode_spy)
     # Unquantized streams are stored as such, never under the skipped int8 key.
@@ -384,7 +451,7 @@ def test_te_phase_with_quantization_and_a_complete_cache_never_touches_the_encod
     encode_spy.clear()
     t = _trainer(tmp_path, device=SENTINEL, **QUANTIZED)
     moves = _drive_te_phase(run_trainer_module, t, monkeypatch, free_mb=1e6)
-    assert quantize_spy == []
+    assert quantize_spy.calls == []
     assert not [m for m in moves if m[1] == SENTINEL], moves
     assert encode_spy == []
 
@@ -394,7 +461,39 @@ def test_te_phase_with_quantization_quantizes_when_the_encoder_fits(
 ):
     t = _trainer(tmp_path, device=SENTINEL, **QUANTIZED)
     _drive_te_phase(run_trainer_module, t, monkeypatch, free_mb=1e6)
-    assert len(quantize_spy) == len(ENCODER_KEYS)
+    assert quantize_spy.calls == ["int8"] * len(ENCODER_KEYS)
+
+
+def _embeddings(tmp_path: Path, quant: str) -> Path:
+    return tmp_path / "ds" / ".cache" / "ming-image-0.2-design" / "v1" / "embeddings" / quant
+
+
+def test_a_quantization_fallback_keys_the_cache_by_the_scheme_that_ran(
+    tmp_path, monkeypatch, run_trainer_module, encode_spy, quantize_spy,
+):
+    """Requested fp8 falls back to int8: the streams are quantized, stored and read as int8. Once
+    fp8 is available, nothing of the int8 cache is reused or mixed in."""
+    quantize_spy.available.discard("fp8")
+    t = _trainer(tmp_path, device=SENTINEL, **{**QUANTIZED, "te_quantization": "fp8"})
+    _drive_te_phase(run_trainer_module, t, monkeypatch, free_mb=1e6)
+    assert set(quantize_spy.calls) == {"int8"}
+    assert not _embeddings(tmp_path, "fp8").exists()
+    int8_files = sorted(p.name for p in _embeddings(tmp_path, "int8").rglob("*.safetensors"))
+    assert len(int8_files) == 2 * EXPECTED_HINTS
+
+    # A partial fp8 cache: one caption already there; the rest must be encoded, not read from int8.
+    quantize_spy.available.add("fp8")
+    quantize_spy.calls.clear()
+    encode_spy.clear()
+    partial = _trainer(tmp_path, **{**QUANTIZED, "te_quantization": "fp8"})
+    partial.inventory = partial.inventory[:1]
+    partial._pre_cache_text_embeddings()
+    encode_spy.clear()
+    full = _trainer(tmp_path, device=SENTINEL, **{**QUANTIZED, "te_quantization": "fp8"})
+    _drive_te_phase(run_trainer_module, full, monkeypatch, free_mb=1e6)
+    assert set(quantize_spy.calls) == {"fp8"}
+    assert [c["caption"] for c in encode_spy] == [CAPTIONS[1]]  # only the one fp8 lacks
+    assert sorted(p.name for p in _embeddings(tmp_path, "int8").rglob("*.safetensors")) == int8_files
 
 
 def test_te_phase_never_moves_the_encoder_when_every_caption_is_on_disk(

@@ -93,29 +93,9 @@ def test_driver_lora_targets_and_topology_come_from_the_definition():
     assert BLOCK_VRAM_MB == definition.block_topology[0]["approx_vram_mb"]
 
 
-def test_te_cache_tag_names_the_query_count_and_layers():
-    assert _driver().te_cache_tag().startswith("ming-q256-L5-12-20-w")
-
-
-def test_te_cache_tag_changes_with_the_encoder_weights():
-    """Another revision or local checkpoint of any encoder part (same shapes, same layers) must
-    not reuse the streams the previous weights cached."""
-    keys = ("text_encoder", "connector", "caption_projector")
-
-    def copy_of(drv, changed: str | None = None):
-        other = _driver()
-        for key in keys:
-            getattr(other, key).load_state_dict(getattr(drv, key).state_dict())
-        if changed is not None:
-            with torch.no_grad():
-                getattr(other, changed).weight.add_(0.5)
-        return other
-
-    drv = _driver()
-    tag = drv.te_cache_tag()
-    assert copy_of(drv).te_cache_tag() == tag  # the same weights: the same tag
-    for key in keys:
-        assert copy_of(drv, changed=key).te_cache_tag() != tag, key
+def test_te_cache_tag_names_the_query_count_layers_and_encoder_source():
+    # The source identity's own contracts: test_ming_image_source_identity.py and the trainer's.
+    assert _driver().te_cache_tag("0123abcd") == "ming-q256-L5-12-20-w0123abcd"
 
 
 def test_projector_layer_set_must_match_the_definition():

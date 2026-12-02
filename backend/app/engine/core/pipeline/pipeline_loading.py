@@ -178,6 +178,21 @@ class PipelineLoadingMixin:
 
     # ── Quantization ─────────────────────────────────────────────────────
 
+    def _resolve_te_quantization(self) -> tuple[str, str]:
+        """``(backend, scheme)`` the text encoders are quantized with: the configured pair after
+        the hardware fallback (``validate_and_fallback``), resolved once per run so quantization
+        and anything keyed by the scheme (a family's caption cache) see the same answer."""
+        resolved = getattr(self, "_te_quantization_resolved", None)
+        if resolved is None:
+            from app.engine.factories.quantization import QuantizationFactory
+
+            resolved = QuantizationFactory.validate_and_fallback(
+                self.config.get("te_quantization", "none"),
+                self.config.get("te_quantization_backend", "auto"),
+            )
+            self._te_quantization_resolved = resolved
+        return resolved
+
     def _quantize_text_encoders(self) -> None:
         """Quantize frozen text encoders (standalone, called before TE caching).
 
@@ -196,14 +211,13 @@ class PipelineLoadingMixin:
         from app.engine.utils.vram_estimator import quantized_te_report
 
         te_quant = self.config.get("te_quantization", "none")
-        te_backend = self.config.get("te_quantization_backend", "auto")
         train_te = self.config.get("train_text_encoder", False)
         store = self.config.get("store_quantized_version", True)
         definition_id = self.definition.id if hasattr(self, "definition") else None
         root_path = getattr(self.loader, "_root_path", None) if hasattr(self, "loader") else None
 
         if te_quant != "none" and not train_te:
-            te_backend, te_quant = QuantizationFactory.validate_and_fallback(te_quant, te_backend)
+            te_backend, te_quant = self._resolve_te_quantization()
             if te_quant == "none":
                 original = self.config.get("te_quantization", "none")
                 if getattr(self, "_log_writer", None):

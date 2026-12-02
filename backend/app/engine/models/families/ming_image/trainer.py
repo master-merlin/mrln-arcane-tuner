@@ -20,6 +20,7 @@ All shared logic (optimizer, EMA, timestep sampling, latents, checkpointing, log
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 import structlog
 import torch
@@ -30,6 +31,7 @@ from app.engine.core.pipeline.pipeline_loading import _module_bytes
 from .driver import MingConditioning, MingImageDriver
 from .loader import ENCODER_KEYS, MingImageLoader
 from .saver import MingImageSaver
+from .source_identity import encoder_source_id
 
 logger = structlog.get_logger(__name__)
 
@@ -37,6 +39,10 @@ _CPU = torch.device("cpu")
 # The disk filename's fixed source part: an entry's identity is the caption (hashed in the
 # filename) and the layer set (the directory's tag), never the image that first carried it.
 _TE_CACHE_HINT = "ming"
+# The checkpoint folders the encoder parts and the tokenizer load (the cache tag hashes all of
+# them), and the memo that keeps each file's hash per (path, size, mtime) across runs.
+_ENCODER_SOURCE_FOLDERS = ("mllm", "connector", "mlp")
+_SOURCE_HASH_MEMO = Path(__file__).resolve().parents[5] / "models" / ".source_hashes" / "ming_image.json"
 
 
 def _free_vram_mb(device: torch.device) -> float:
@@ -92,6 +98,7 @@ class MingImageTrainer(GenericTrainingPipeline):
         self._encoder_target: torch.device | None = None
         # Whether any caption needs the encoder, decided once before the parts would move.
         self._encode_needed: bool | None = None
+        self._source_id: str | None = None
 
     def _create_sampler(self):
         if int(self.config.get("sample_every_n_steps", 0)) > 0:
@@ -161,16 +168,27 @@ class MingImageTrainer(GenericTrainingPipeline):
     # -- Caption cache --
 
     def _te_quant(self) -> str:
-        """The encoder quantization the streams are made with: the configured one, or ``none``
-        when the encoder falls back to the CPU (quantization is skipped there)."""
-        if self._encoder_falls_back():
+        """The encoder quantization the streams are made with: ``none`` when nothing is configured
+        or the encoder falls back to the CPU (quantization is skipped there), else the scheme the
+        shared quantization resolves to on this host (``_resolve_te_quantization``), the same one
+        it then quantizes with."""
+        if self.config.get("te_quantization", "none") == "none" or self._encoder_falls_back():
             return "none"
-        return self.config.get("te_quantization", "none")
+        return self._resolve_te_quantization()[1]
+
+    def _encoder_source_id(self) -> str:
+        """The full content identity of the encoder's source files, computed once per run."""
+        if self._source_id is None:
+            root = getattr(self.loader, "_root_path", None)
+            if not root:
+                raise RuntimeError("Ming-Image caption cache needs the resolved checkpoint folder")
+            self._source_id = encoder_source_id(root, _ENCODER_SOURCE_FOLDERS, _SOURCE_HASH_MEMO)
+        return self._source_id
 
     def _te_dirs(self, base_dir: str) -> tuple[str, str]:
         """The two stream dirs under one dataset's cache base: ``embeddings/<quant>/te{1,2}/<tag>``."""
         root = os.path.join(base_dir, "embeddings", self._te_quant())
-        tag = self.driver.te_cache_tag()
+        tag = self.driver.te_cache_tag(self._encoder_source_id())
         return os.path.join(root, "te1", tag), os.path.join(root, "te2", tag)
 
     def _with_inventory(self, items: list[dict], fn):

@@ -53,7 +53,6 @@ class MingImageDriver(IModelDriver):
         self.connector: nn.Module | None = None
         self.caption_projector: nn.Module | None = None
         self._components: dict[str, Any] = {}
-        self._weights_id: str | None = None
 
     # --- Loading & component access ---
 
@@ -146,26 +145,11 @@ class MingImageDriver(IModelDriver):
         arch = getattr(self.definition, "architecture_params", {}) or {}
         return [int(i) for i in arch["te.selected_hidden_states_layers"]]
 
-    def te_cache_tag(self) -> str:
+    def te_cache_tag(self, source_id: str) -> str:
         """The disk-cache key of the two streams: the query count, the layer set and the encoder
-        weights' identity (``encoder.weights_fingerprint``)."""
+        source's identity (``source_identity.encoder_source_id``)."""
         layers = "-".join(str(i) for i in self.selected_layers())
-        return f"ming-q{NUM_QUERY_TOKENS}-L{layers}-w{self.weights_id()}"
-
-    def weights_id(self) -> str:
-        """The encoder weights' fingerprint, read once from the parts as loaded (before any
-        quantization or move) and kept for the run."""
-        if self._weights_id is None:
-            from .encoder import weights_fingerprint
-
-            parts = {key: getattr(self, key) for key in ENCODER_KEYS}
-            missing = [key for key, part in parts.items() if part is None]
-            if missing:
-                raise RuntimeError(
-                    f"Ming-Image caption cache tag needs the loaded encoder parts; missing {missing}",
-                )
-            self._weights_id = weights_fingerprint(self.tokenizer, parts)
-        return self._weights_id
+        return f"ming-q{NUM_QUERY_TOKENS}-L{layers}-w{source_id}"
 
     def encode_caption(self, caption: str) -> tuple[torch.Tensor, torch.Tensor]:
         """``(query, direct)`` for one caption through the loaded encoder parts."""

@@ -489,6 +489,19 @@ def _derive_block_topology(family: str, arch: dict) -> list[dict]:
             "approx_vram_mb": 240,
         }]
 
+    if family == "ming_image":
+        # The vendored Ming-Image DiffusionTransformer keeps its 30 main blocks in the ``layers``
+        # ModuleList (config ``n_layers``); one bf16 block is about 340 MiB.
+        num_layers = arch.get("transformer.n_layers")
+        if not num_layers:
+            return []
+        return [{
+            "name": "layers",
+            "attr_path": "layers",
+            "count": int(num_layers),
+            "approx_vram_mb": 340,
+        }]
+
     if family == "minimax_h3_image":
         # The vendored MiniMaxH3ImageTransformer2DModel keeps 50 main blocks in
         # ``transformer_blocks`` and 2 refiner blocks NESTED under ``token_refiner.refiner_blocks``

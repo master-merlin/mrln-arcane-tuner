@@ -415,6 +415,13 @@ def _ace_condition_encoder():
                                                  null_condition_emb=torch.zeros(1, 1, 32))}
 
 
+def _ming_text():
+    from app.engine.models.families.ming_image.driver import MingConditioning
+
+    return MingConditioning(query=[_rand(4, 32, seed=2), _rand(4, 32, seed=3)],
+                            direct=[_rand(3, 32, seed=4), _rand(5, 32, seed=5)])
+
+
 def _k5_text():
     emb, _ = _pair()
     return TextEncoderOutput(embeddings=emb.reshape(1, 8, 32), attention_mask=torch.tensor([0, 4, 8], dtype=torch.int32),
@@ -439,6 +446,8 @@ _PROFILES: dict[str, _Profile] = {
     "kandinsky5": _Profile(latents=(2, 16, 3, 8, 8), text=_k5_text, keep=lambda p: p[..., :16]),
     "krea2": _Profile(model_config={"patch_size": 2}),
     "ltx2": _Profile(latents=(2, 128, 3, 8, 8), text=lambda: _pair()[0]),
+    # the two caption streams, per sample: query [Q, D] first, direct [Li, D] second
+    "ming_image": _Profile(text=lambda: _ming_text(), hidden_key="x", timestep_key="t"),
     "microsoft_lens": _Profile(latents=(2, 32, 8, 8), text=lambda: _rand(2, 3, 4, 32, seed=2), returns="tensor"),
     # a video-only step (no audio latents in the batch): the audio stream is off, as for a silent clip
     "minimax_h3": _Profile(latents=(2, 16, 3, 8, 8), setup=_setup_minimax, config={"train_audio": False}),

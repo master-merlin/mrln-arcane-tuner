@@ -181,6 +181,14 @@ _FAMILY_PARAMS: dict[str, dict[str, float]] = {
         "text_encoder": 8.39,
         "vae": 0.08,
     },
+    "ming_image": {
+        # From the pinned shard indexes (bf16, bytes / 2): DiT 11740 MiB => ~6.15 B; the caption
+        # encoder 33473 MiB (BailingMoeV2 LLM 30410 + Qwen2 connector 2944 + projector 119)
+        # => ~17.55 B; the RGBA Qwen-Image VAE 242 MiB => ~0.127 B. Measured at UAT: pending.
+        "transformer": 6.15,
+        "text_encoder": 17.55,
+        "vae": 0.127,
+    },
     "dreamlite": {
         # Meta-instantiated DreamLiteUNetModel with the REAL checkpoint
         # unet/config.json (block_out 256/512/896, tlpb 1/2/4, ff_mult 3,

@@ -10,23 +10,15 @@ from __future__ import annotations
 import pytest
 import torch
 
-from tests.engine.families.ming_image._fixtures import TINY_LLM, reference_llm, write_mllm_dir
+from app.engine.models.families.ming_image.vendor import bailing_moe_v2 as port_module
+from tests.engine.families.ming_image._fixtures import TINY_LLM, load_port, reference_llm
+from tests.engine.families.ming_image.vendor.reference import (
+    modeling_bailing_moe_v2 as reference_module,
+)
 
 ATOL = RTOL = 1e-5
 QUERY_GRID = (1, 2, 512)  # the reference's image_grid_thw row for the one 16x16 query scale
 N_QUERY = 256
-
-
-def _port():
-    from app.engine.models.families.ming_image.vendor import bailing_moe_v2
-
-    return bailing_moe_v2
-
-
-def _reference_module():
-    from tests.engine.families.ming_image.vendor.reference import modeling_bailing_moe_v2
-
-    return modeling_bailing_moe_v2
 
 
 def test_reference_copy_imports():
@@ -55,11 +47,6 @@ def _llm_batch(seed: int = 3):
     return ids, mask, embeds, image_mask
 
 
-def _load_port(tmp_path, ref):
-    mllm = write_mllm_dir(tmp_path / "mllm", ref.state_dict())
-    return _port().BailingMoeV2Encoder.from_pretrained(mllm, torch_dtype=torch.float32).eval()
-
-
 def _reference_states(ref, ids, mask, embeds, image_mask):
     with torch.no_grad():
         out = ref(
@@ -67,7 +54,7 @@ def _reference_states(ref, ids, mask, embeds, image_mask):
             output_hidden_states=True, use_cache=False, return_dict=True,
         )
     # The positions the reference itself used (text-only rows: no grid metadata).
-    positions, _ = _reference_module().get_t_scale_rope_index(
+    positions, _ = reference_module.get_t_scale_rope_index(
         ref.config, ids, None, None, mask, scale_factor=2.0,
     )
     return out, positions
@@ -80,7 +67,7 @@ def _assert_valid_close(a, b, mask, what):
 
 def test_llm_matches_the_pinned_reference(tmp_path):
     ref = reference_llm()
-    port = _load_port(tmp_path, ref)
+    port = load_port(tmp_path, ref.state_dict())
     ids, mask, embeds, image_mask = _llm_batch()
     out, positions = _reference_states(ref, ids, mask, embeds, image_mask)
 
@@ -97,7 +84,7 @@ def test_llm_matches_the_pinned_reference(tmp_path):
 def test_text_gate_for_query_slots_breaks_parity(tmp_path):
     """Routing the image-masked rows through the text gate must not match the reference."""
     ref = reference_llm()
-    port = _load_port(tmp_path, ref)
+    port = load_port(tmp_path, ref.state_dict())
     ids, mask, embeds, image_mask = _llm_batch()
     out, positions = _reference_states(ref, ids, mask, embeds, image_mask)
     with torch.no_grad():
@@ -131,10 +118,10 @@ def test_position_ids_match_the_pinned_reference():
     ref = reference_llm()
     ids, mask = _query_prompt_ids([5, 3])
     grid = torch.tensor([QUERY_GRID, QUERY_GRID])
-    expected, _ = _reference_module().get_t_scale_rope_index(
+    expected, _ = reference_module.get_t_scale_rope_index(
         ref.config, ids, grid, None, mask, scale_factor=2.0,
     )
-    got = _port().text_position_ids(mask, query_grid=QUERY_GRID)
+    got = port_module.text_position_ids(mask, query_grid=QUERY_GRID)
     assert got.dtype == expected.dtype
     assert torch.equal(got, expected)
 
@@ -142,4 +129,4 @@ def test_position_ids_match_the_pinned_reference():
 def test_position_ids_refuse_a_row_too_short_for_the_query_block():
     mask = torch.ones(1, 10, dtype=torch.long)
     with pytest.raises(ValueError, match="query"):
-        _port().text_position_ids(mask, query_grid=QUERY_GRID)
+        port_module.text_position_ids(mask, query_grid=QUERY_GRID)

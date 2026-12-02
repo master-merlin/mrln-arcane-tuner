@@ -21,6 +21,12 @@ from pathlib import Path
 import pytest
 import torch
 
+from app.engine.models.families.ming_image.vendor.transformer_ming_image import (
+    DiffusionTransformer,
+)
+from tests.engine.families.ming_image._fixtures import TINY_DIT
+from tests.engine.families.ming_image._fixtures import tiny_dit as _tiny_dit
+
 VENDOR_PKG = "app.engine.models.families.ming_image.vendor"
 VENDOR_DIR = (
     Path(__file__).resolve().parents[4]
@@ -28,41 +34,12 @@ VENDOR_DIR = (
 )
 UPSTREAM_COMMIT = "041945f5c36d20cbf0fc6debc0a810a747e19644"
 
-# Head width 32 / 2 = 16 = sum(axes_dims). Everything else is the checkpoint's value.
-TINY = {
-    "dim": 32,
-    "n_layers": 2,
-    "n_refiner_layers": 1,
-    "n_heads": 2,
-    "n_kv_heads": 2,
-    "cap_feat_dim": 24,
-    "axes_dims": [4, 6, 6],
-    "axes_lens": [64, 32, 32],
-    "in_channels": 16,
-    "alignment_padding_mode": "zero_masked",
-    "multi_frame_output": False,
-}
-
-
-def _dit_class():
-    return importlib.import_module(VENDOR_PKG).DiffusionTransformer
-
-
-def _tiny_dit(seed: int = 0):
-    torch.manual_seed(seed)
-    model = _dit_class()(**TINY)
-    # Fresh nn.Linear weights are fine; make every parameter non-trivial so outputs move.
-    with torch.no_grad():
-        for p in model.parameters():
-            p.add_(torch.randn_like(p) * 0.05)
-    return model.eval()
-
 
 def _inputs(seed: int = 1, n_query: int = 5, n_direct: int = 7):
     g = torch.Generator().manual_seed(seed)
     x = [torch.randn(16, 1, 8, 8, generator=g)]
-    query = [torch.randn(n_query, TINY["cap_feat_dim"], generator=g)]
-    direct = [torch.randn(n_direct, TINY["dim"], generator=g)]
+    query = [torch.randn(n_query, TINY_DIT["cap_feat_dim"], generator=g)]
+    direct = [torch.randn(n_direct, TINY_DIT["dim"], generator=g)]
     return x, query, direct
 
 
@@ -71,7 +48,7 @@ def test_dit_loads_with_zero_missing_and_unexpected_keys(tmp_path):
     assert model.x_pad_token is None
     assert model.cap_pad_token is None
     model.save_pretrained(tmp_path)
-    reloaded, info = _dit_class().from_pretrained(
+    reloaded, info = DiffusionTransformer.from_pretrained(
         tmp_path, output_loading_info=True, torch_dtype=torch.float32,
     )
     assert info["missing_keys"] == []
@@ -91,7 +68,7 @@ def test_second_stream_changes_the_output_and_is_not_embedded():
     assert out_a.shape == (16, 1, 8, 8)
     assert not torch.allclose(out_a, out_b)
 
-    wrong_width = [torch.randn(7, TINY["cap_feat_dim"])]
+    wrong_width = [torch.randn(7, TINY_DIT["cap_feat_dim"])]
     with torch.no_grad(), pytest.raises(RuntimeError):
         model(x, t, query, cap_feats_2=wrong_width, return_dict=False)
 
@@ -110,10 +87,6 @@ def test_dit_embedder_sees_t_times_1000():
 def test_vendor_package_reexports_lazily_and_names_its_revision():
     pkg = importlib.import_module(VENDOR_PKG)
     assert "DiffusionTransformer" in pkg.__all__
-    from app.engine.models.families.ming_image.vendor.transformer_ming_image import (
-        DiffusionTransformer,
-    )
-
     assert pkg.DiffusionTransformer is DiffusionTransformer
     with pytest.raises(AttributeError):
         pkg.NoSuchThing  # noqa: B018

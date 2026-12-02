@@ -13,19 +13,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-import structlog
 import torch
 import torch.nn as nn
 
 from app.engine.core.definitions import ModelDefinition
 from app.engine.core.interfaces import IModelDriver
 
+from .encoder import NUM_QUERY_TOKENS
 from .loader import ENCODER_KEYS
 
-logger = structlog.get_logger(__name__)
-
-_DEFAULT_LAYERS = (5, 12, 20)
-_NUM_QUERY = 256
+# One bf16 main DiT block, in MiB (the definition's block_topology declares the same value).
+BLOCK_VRAM_MB = 340
 
 
 @dataclass
@@ -48,7 +46,6 @@ class MingImageDriver(IModelDriver):
     def __init__(self, definition: ModelDefinition, device: torch.device):
         self.definition = definition
         self.device = device
-        self.logger = structlog.get_logger(self.__class__.__name__)
         self.model: nn.Module | None = None
         self.vae: nn.Module | None = None
         self.tokenizer: Any = None
@@ -66,6 +63,17 @@ class MingImageDriver(IModelDriver):
         self.tokenizer = components.get("tokenizer", self.tokenizer)
         for key in ENCODER_KEYS:
             setattr(self, key, components.get(key, getattr(self, key)))
+        if self.caption_projector is not None:
+            self._check_selected_layers(self.caption_projector.selected_layers)
+
+    def _check_selected_layers(self, loaded: list[int]) -> None:
+        """The cache tag names the definition's layer set: it must be the one the projector uses."""
+        declared = self.selected_layers()
+        if declared != list(loaded):
+            raise ValueError(
+                f"{self.definition.id}: te.selected_hidden_states_layers {declared} differs from "
+                f"the caption projector's selected_hidden_states_layers {list(loaded)}",
+            )
 
     def get_components(self) -> dict[str, Any]:
         return self._components
@@ -120,11 +128,11 @@ class MingImageDriver(IModelDriver):
 
     def selected_layers(self) -> list[int]:
         arch = getattr(self.definition, "architecture_params", {}) or {}
-        return [int(i) for i in arch.get("te.selected_hidden_states_layers", _DEFAULT_LAYERS)]
+        return [int(i) for i in arch["te.selected_hidden_states_layers"]]
 
     def te_cache_tag(self) -> str:
         """The disk-cache key of the two streams: the query count and the layer set."""
-        return f"ming-q{_NUM_QUERY}-L" + "-".join(str(i) for i in self.selected_layers())
+        return f"ming-q{NUM_QUERY_TOKENS}-L" + "-".join(str(i) for i in self.selected_layers())
 
     def encode_caption(self, caption: str) -> tuple[torch.Tensor, torch.Tensor]:
         """``(query, direct)`` for one caption through the loaded encoder parts."""
@@ -184,4 +192,4 @@ class MingImageDriver(IModelDriver):
         layers = getattr(self.get_primary_model(), "layers", None)
         if layers is None:
             return []
-        return [{"name": "layers", "attr_path": "layers", "count": len(layers), "approx_vram_mb": 340}]
+        return [{"name": "layers", "attr_path": "layers", "count": len(layers), "approx_vram_mb": BLOCK_VRAM_MB}]

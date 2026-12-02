@@ -10,19 +10,18 @@ from __future__ import annotations
 import pytest
 import torch
 
-from tests.engine.families.ming_image._fixtures import TINY_LLM, reference_llm, write_mllm_dir
-
-
-def _port():
-    from app.engine.models.families.ming_image.vendor import bailing_moe_v2
-
-    return bailing_moe_v2
+from app.engine.models.families.ming_image.vendor import bailing_moe_v2 as port_module
+from tests.engine.families.ming_image._fixtures import (
+    TINY_LLM,
+    load_port,
+    reference_llm,
+    write_mllm_dir,
+)
 
 
 def _load(tmp_path):
     ref = reference_llm()
-    mllm = write_mllm_dir(tmp_path / "mllm", ref.state_dict())
-    return ref, _port().BailingMoeV2Encoder.from_pretrained(mllm, torch_dtype=torch.float32).eval()
+    return ref, load_port(tmp_path, ref.state_dict())
 
 
 def _positions(batch: int, length: int) -> torch.Tensor:
@@ -47,7 +46,7 @@ def test_llm_load_refuses_a_missing_llm_key(tmp_path):
     state.pop("layers.2.attention.dense.weight")
     mllm = write_mllm_dir(tmp_path / "mllm", state)
     with pytest.raises(RuntimeError, match="layers.2.attention.dense.weight"):
-        _port().BailingMoeV2Encoder.from_pretrained(mllm, torch_dtype=torch.float32)
+        port_module.BailingMoeV2Encoder.from_pretrained(mllm, torch_dtype=torch.float32)
 
 
 def test_capture_returns_the_requested_layers(tmp_path):
@@ -79,8 +78,8 @@ def test_llm_is_causal(tmp_path):
 
 
 def test_router_keeps_top_k_of_kept_groups():
-    config = _port().BailingMoeV2Config.from_llm_config(TINY_LLM)
-    gate = _port().BailingMoeV2Gate(config)
+    config = port_module.BailingMoeV2Config.from_llm_config(TINY_LLM)
+    gate = port_module.BailingMoeV2Gate(config)
     with torch.no_grad():
         gate.weight.copy_(torch.randn(gate.weight.shape, generator=torch.Generator().manual_seed(1)))
         gate.expert_bias.zero_()
@@ -102,4 +101,4 @@ def test_router_keeps_top_k_of_kept_groups():
 def test_config_refuses_a_rotary_width_the_fixed_sections_do_not_cover():
     bad = {**TINY_LLM, "partial_rotary_factor": 1.0}
     with pytest.raises(ValueError, match="rotary"):
-        _port().BailingMoeV2Config.from_llm_config(bad)
+        port_module.BailingMoeV2Config.from_llm_config(bad)

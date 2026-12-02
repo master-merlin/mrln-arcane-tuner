@@ -6,6 +6,58 @@ import json
 from pathlib import Path
 
 import torch
+import yaml
+
+from app.engine.core.definitions import ModelDefinition
+
+DEFINITION = (
+    Path(__file__).resolve().parents[4]
+    / "app" / "engine" / "models" / "families" / "ming_image" / "definitions" / "design_0_2.yaml"
+)
+
+# The one tiny DiT (head 16 = sum(axes_dims)); everything else is the checkpoint's value.
+TINY_DIT = {
+    "dim": 32, "n_layers": 2, "n_refiner_layers": 1, "n_heads": 2, "n_kv_heads": 2,
+    "cap_feat_dim": 24, "axes_dims": [4, 6, 6], "axes_lens": [64, 32, 32], "in_channels": 16,
+    "alignment_padding_mode": "zero_masked", "multi_frame_output": False,
+}
+
+# scheduler/scheduler_config.json of inclusionAI/Ming-Image-0.2-Design @ 0d203f80, verbatim.
+PINNED_SCHEDULER_CONFIG = {
+    "_class_name": "FlowMatchEulerDiscreteScheduler",
+    "_diffusers_version": "0.37.0.dev0",
+    "num_train_timesteps": 1000,
+    "use_dynamic_shifting": False,
+    "shift": 6.0,
+}
+
+
+def ming_definition(**arch_overrides) -> ModelDefinition:
+    """The shipped definition, with ``architecture_params`` entries replaced by ``arch_overrides``."""
+    data = yaml.safe_load(DEFINITION.read_text(encoding="utf-8"))
+    data["architecture_params"].update(arch_overrides)
+    return ModelDefinition(**data)
+
+
+def tiny_dit(seed: int = 0, dtype: torch.dtype = torch.float32):
+    """The vendored DiT on TINY_DIT, every parameter nudged off its init so outputs move."""
+    from app.engine.models.families.ming_image.vendor import DiffusionTransformer
+
+    torch.manual_seed(seed)
+    model = DiffusionTransformer(**TINY_DIT).eval()
+    with torch.no_grad():
+        for p in model.parameters():
+            p.add_(torch.randn_like(p) * 0.05)
+    return model.to(dtype)
+
+
+def write_scheduler(root: Path) -> Path:
+    """``root/scheduler/scheduler_config.json`` with the pinned config; returns ``root``."""
+    (root / "scheduler").mkdir(parents=True, exist_ok=True)
+    (root / "scheduler" / "scheduler_config.json").write_text(
+        json.dumps(PINNED_SCHEDULER_CONFIG), encoding="utf-8",
+    )
+    return root
 
 # The checkpoint's LLM shape, shrunk. head_dim 128 x partial_rotary_factor 0.5 keeps the 64-wide
 # rotary block the reference's fixed mrope section [8, 12, 12] needs; MultiRouter, video_rope and
@@ -205,3 +257,35 @@ def write_mllm_dir(
         encoding="utf-8",
     )
     return path
+
+
+def load_port(tmp_path: Path, state_dict: dict[str, torch.Tensor]):
+    """The LLM port loaded from ``state_dict`` written as a checkpoint-shaped ``mllm/``."""
+    from app.engine.models.families.ming_image.vendor.bailing_moe_v2 import BailingMoeV2Encoder
+
+    mllm = write_mllm_dir(tmp_path / "mllm", state_dict)
+    return BailingMoeV2Encoder.from_pretrained(mllm, torch_dtype=torch.float32).eval()
+
+
+def encoder_parts(tmp_path: Path, connector_lm=None, llm_state: dict | None = None):
+    """``(llm, connector, projector)``, the product's three encoder parts on the tiny weights.
+    ``connector_lm`` is the reference connector to copy (built here when not given); ``llm_state``
+    the LLM weights (``reference_llm()``'s when not given)."""
+    from transformers import Qwen2Model
+
+    from app.engine.models.families.ming_image.encoder import MingCaptionProjector
+
+    llm = load_port(tmp_path, llm_state if llm_state is not None else reference_llm().state_dict())
+    connector_lm = connector_lm if connector_lm is not None else reference_connector()
+    connector = Qwen2Model(connector_lm.config).eval()
+    connector.load_state_dict(connector_lm.model.state_dict())
+    projector = MingCaptionProjector.from_pretrained(
+        write_mlp_dir(tmp_path / "mlp", projector_state()), torch_dtype=torch.float32,
+    )
+    return llm, connector, projector
+
+
+def _assert_both_streams_cached(te1: Path, te2: Path, count: int) -> None:
+    """``count`` cache files in each stream's directory."""
+    assert len(list(te1.glob("*.safetensors"))) == count
+    assert len(list(te2.glob("*.safetensors"))) == count

@@ -10,33 +10,26 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 from pathlib import Path
 
 import pytest
 import torch
-import yaml
 
-from app.engine.core.definitions import ModelDefinition
 from tests.engine.families.ming_image._fixtures import (
     TINY_CONNECTOR,
+    TINY_DIT,
+    ming_definition,
     projector_state,
     reference_connector,
     reference_llm,
     tiny_tokenizer,
     write_mllm_dir,
     write_mlp_dir,
+    write_scheduler,
 )
 
 SHA = "0d203f806e99f4979d26ea3d19f60a7bd4f2292b"
-DEFINITION = (
-    Path(__file__).resolve().parents[4]
-    / "app" / "engine" / "models" / "families" / "ming_image" / "definitions" / "design_0_2.yaml"
-)
-TINY_DIT = {
-    "dim": 32, "n_layers": 2, "n_refiner_layers": 1, "n_heads": 2, "n_kv_heads": 2,
-    "cap_feat_dim": 24, "axes_dims": [4, 6, 6], "axes_lens": [64, 32, 32], "in_channels": 16,
-    "alignment_padding_mode": "zero_masked", "multi_frame_output": False,
-}
 TINY_VAE = {
     "base_dim": 8, "z_dim": 16, "dim_mult": [1, 2, 4, 4], "num_res_blocks": 1, "attn_scales": [],
     "temperal_downsample": [False, True, True], "dropout": 0.0, "input_channels": 4,
@@ -65,18 +58,19 @@ def _write_fake_checkpoint(snapshot: Path) -> None:
     _write_vae(snapshot / "vae")
     torch.manual_seed(0)
     DiffusionTransformer(**TINY_DIT).save_pretrained(snapshot / "transformer")
-    (snapshot / "scheduler").mkdir()
-    (snapshot / "scheduler" / "scheduler_config.json").write_text(
-        json.dumps({
-            "_class_name": "FlowMatchEulerDiscreteScheduler", "num_train_timesteps": 1000,
-            "use_dynamic_shifting": False, "shift": 6.0,
-        }),
-        encoding="utf-8",
-    )
+    write_scheduler(snapshot)
+
+
+@pytest.fixture(scope="module")
+def fake_checkpoint(tmp_path_factory) -> Path:
+    """The fake checkpoint, written once per module; each test copies it into its own cache."""
+    snapshot = tmp_path_factory.mktemp("ming-checkpoint")
+    _write_fake_checkpoint(snapshot)
+    return snapshot
 
 
 @pytest.fixture
-def cached_checkpoint(empty_hub_cache, monkeypatch):
+def cached_checkpoint(fake_checkpoint, empty_hub_cache, monkeypatch):
     from app.core.schemas.model_overrides import ModelSourceType
     from app.engine.utils.model_override_manager import ModelOverrideManager
 
@@ -87,15 +81,10 @@ def cached_checkpoint(empty_hub_cache, monkeypatch):
     )
     repo = empty_hub_cache / "models--inclusionAI--Ming-Image-0.2-Design"
     snapshot = repo / "snapshots" / SHA
-    snapshot.mkdir(parents=True)
+    shutil.copytree(fake_checkpoint, snapshot)
     (repo / "refs").mkdir()
     (repo / "refs" / "main").write_text(SHA, encoding="utf-8")
-    _write_fake_checkpoint(snapshot)
     return snapshot
-
-
-def _definition() -> ModelDefinition:
-    return ModelDefinition(**yaml.safe_load(DEFINITION.read_text(encoding="utf-8")))
 
 
 def _load(definition):
@@ -113,7 +102,7 @@ def test_loader_resolves_every_component_offline(cached_checkpoint):
     from app.engine.models.families.ming_image.vendor.bailing_moe_v2 import BailingMoeV2Encoder
 
     assert os.environ["HF_HUB_OFFLINE"] == "1"
-    components = _load(_definition())
+    components = _load(ming_definition())
     assert set(components) == {
         "tokenizer", "text_encoder", "connector", "caption_projector", "vae", "unet",
     }

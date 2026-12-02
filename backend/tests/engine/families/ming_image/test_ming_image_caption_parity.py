@@ -15,29 +15,23 @@ import pytest
 import torch
 from torch import nn
 
+from app.engine.models.families.ming_image import encoder as enc
 from tests.engine.families.ming_image._fixtures import (
     TINY_CONNECTOR,
     TINY_LLM,
     TINY_MLP,
+    encoder_parts,
     projector_state,
     reference_connector,
     reference_llm,
     tiny_tokenizer,
-    write_mllm_dir,
-    write_mlp_dir,
 )
 
 ATOL = RTOL = 1e-5
 CAPTIONS = ["a cat", "a red poster with the word SALE"]
 
 
-def _encoder():
-    from app.engine.models.families.ming_image import encoder
-
-    return encoder
-
-
-def _reference_side():
+def _reference_side(base):
     from diffusers.models.normalization import RMSNorm
 
     from tests.engine.families.ming_image.vendor.reference.modeling_bailing_moe_v2 import (
@@ -47,7 +41,6 @@ def _reference_side():
         ReferenceConditioner,
     )
 
-    base = reference_llm()
     lm = BailingMoeV2ForCausalLM(base.config).eval()
     lm.model.load_state_dict(base.state_dict())
     state = projector_state()
@@ -75,20 +68,16 @@ def _reference_side():
     return conditioner, connector
 
 
-def _product_side(tmp_path, connector_lm):
-    from transformers import Qwen2Model
-
-    from app.engine.models.families.ming_image.vendor.bailing_moe_v2 import BailingMoeV2Encoder
-
-    llm = BailingMoeV2Encoder.from_pretrained(
-        write_mllm_dir(tmp_path / "mllm", reference_llm().state_dict()), torch_dtype=torch.float32,
+@pytest.fixture(scope="module")
+def sides(tmp_path_factory):
+    """``(reference conditioner, (llm, connector, projector))`` on the same tiny weights, built
+    once: one ``reference_llm`` feeds both sides."""
+    base = reference_llm()
+    reference, connector_lm = _reference_side(base)
+    parts = encoder_parts(
+        tmp_path_factory.mktemp("ming-parity"), connector_lm=connector_lm, llm_state=base.state_dict(),
     )
-    connector = Qwen2Model(connector_lm.config).eval()
-    connector.load_state_dict(connector_lm.model.state_dict())
-    projector = _encoder().MingCaptionProjector.from_pretrained(
-        write_mlp_dir(tmp_path / "mlp", projector_state()), torch_dtype=torch.float32,
-    )
-    return llm, connector, projector
+    return reference, parts
 
 
 def _record_embeds(module, sink):
@@ -99,11 +88,9 @@ def _record_embeds(module, sink):
 
 
 @pytest.mark.parametrize("caption", CAPTIONS)
-def test_caption_streams_match_the_pinned_reference(tmp_path, caption):
-    enc = _encoder()
+def test_caption_streams_match_the_pinned_reference(sides, caption):
     tokenizer = tiny_tokenizer()
-    reference, connector_lm = _reference_side()
-    llm, connector, projector = _product_side(tmp_path, connector_lm)
+    reference, (llm, connector, projector) = sides
 
     text = enc.build_prompt(caption, tokenizer.eos_token)
     text_only = text[: text.index("<image>")]

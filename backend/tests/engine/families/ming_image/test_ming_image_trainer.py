@@ -17,66 +17,47 @@ from unittest.mock import patch
 import pytest
 import structlog
 import torch
-import yaml
 
-from app.engine.core.definitions import ModelDefinition
+from app.engine.models.families.ming_image import encoder
+from app.engine.models.families.ming_image import trainer as trainer_module
+from app.engine.models.families.ming_image.loader import ENCODER_KEYS
+from app.engine.models.families.ming_image.trainer import MingImageTrainer
 from tests.engine.families.ming_image._fixtures import (
+    TINY_DIT,
     TINY_MLP,
-    projector_state,
-    reference_connector,
-    reference_llm,
+    _assert_both_streams_cached,
+    encoder_parts,
+    ming_definition,
     tiny_tokenizer,
-    write_mllm_dir,
-    write_mlp_dir,
 )
 from tests.support.structlog_capture import capture_structlog
 
-DEFINITION = (
-    Path(__file__).resolve().parents[4]
-    / "app" / "engine" / "models" / "families" / "ming_image" / "definitions" / "design_0_2.yaml"
-)
 TAG = "ming-q256-L1-2-3"  # the tiny projector's layer set
-ENCODER_KEYS = ("text_encoder", "connector", "caption_projector")
 SENTINEL = torch.device("cuda", 7)  # never touched: the parts' .to records it instead of moving
 
 
-def _definition() -> ModelDefinition:
-    data = yaml.safe_load(DEFINITION.read_text(encoding="utf-8"))
+def _definition():
     # The tiny LLM has 3 layers: select 1, 2, 3 as the tiny projector does.
-    data["architecture_params"]["te.selected_hidden_states_layers"] = TINY_MLP[
-        "selected_hidden_states_layers"
-    ]
-    return ModelDefinition(**data)
+    return ming_definition(**{
+        "te.selected_hidden_states_layers": TINY_MLP["selected_hidden_states_layers"],
+    })
 
 
-def _parts(tmp_path: Path) -> dict:
-    from transformers import Qwen2Model
-
-    from app.engine.models.families.ming_image.encoder import MingCaptionProjector
-    from app.engine.models.families.ming_image.vendor.bailing_moe_v2 import BailingMoeV2Encoder
-
-    llm = BailingMoeV2Encoder.from_pretrained(
-        write_mllm_dir(tmp_path / "parts" / "mllm", reference_llm().state_dict()),
-        torch_dtype=torch.float32,
-    )
-    connector_lm = reference_connector()
-    connector = Qwen2Model(connector_lm.config).eval()
-    connector.load_state_dict(connector_lm.model.state_dict())
-    projector = MingCaptionProjector.from_pretrained(
-        write_mlp_dir(tmp_path / "parts" / "mlp", projector_state()), torch_dtype=torch.float32,
-    )
-    return {
-        "tokenizer": tiny_tokenizer(), "text_encoder": llm, "connector": connector,
-        "caption_projector": projector, "vae": torch.nn.Linear(1, 1), "unet": torch.nn.Linear(1, 1),
-    }
+def _parts(tmp_path: Path, with_encoder: bool) -> dict:
+    parts = {"vae": torch.nn.Linear(1, 1), "unet": torch.nn.Linear(1, 1)}
+    if with_encoder:
+        llm, connector, projector = encoder_parts(tmp_path / "parts")
+        parts.update({
+            "tokenizer": tiny_tokenizer(), "text_encoder": llm, "connector": connector,
+            "caption_projector": projector,
+        })
+    return parts
 
 
 CAPTIONS = ["a cat", "a red poster"]
 
 
-def _trainer(tmp_path: Path, device=torch.device("cpu"), **config):
-    from app.engine.models.families.ming_image.trainer import MingImageTrainer
-
+def _trainer(tmp_path: Path, device=torch.device("cpu"), with_encoder: bool = True, **config):
     t = object.__new__(MingImageTrainer)
     t.definition = _definition()
     t.config = {
@@ -88,12 +69,12 @@ def _trainer(tmp_path: Path, device=torch.device("cpu"), **config):
     }
     t.device = device
     t.logger = structlog.get_logger("ming-test")
-    t.components = _parts(tmp_path)
     t.text_cache = {}
     t._te_unloaded = False
     t.global_step = 3
     t.max_train_steps = 12
     t._setup_family()
+    t.components = _parts(tmp_path, with_encoder)
     t._assign_components()
     cache_dir = tmp_path / "ds" / ".cache" / "ming-image-0.2-design" / "v1" / "latents" / "original" / "1024"
     t.inventory = [
@@ -113,8 +94,6 @@ EXPECTED_HINTS = 1 + len(CAPTIONS) + 1  # "", the captions, the sample prompt
 
 @pytest.fixture
 def encode_spy(monkeypatch):
-    from app.engine.models.families.ming_image import encoder
-
     calls: list[dict] = []
     real = encoder.encode_caption
 
@@ -139,7 +118,7 @@ def test_ming_image_uses_shared_timestep_factory(tmp_path, monkeypatch):
         return torch.tensor([100.0, 400.0, 600.0, 900.0])
 
     monkeypatch.setattr(TimestepSampler, "sample_scaled", staticmethod(recorder))
-    t = _trainer(tmp_path)
+    t = _trainer(tmp_path, with_encoder=False)
     latents = torch.zeros(4, 16, 2, 2)
     out = t.sample_timesteps(4, latents)
     assert out.tolist() == [100.0, 400.0, 600.0, 900.0]
@@ -152,7 +131,6 @@ def test_ming_image_uses_shared_timestep_factory(tmp_path, monkeypatch):
 def test_ming_image_latents_go_through_the_shared_latent_manager(tmp_path):
     from app.engine.components.latents import LatentManager
     from app.engine.core.pipeline.pipeline_data import PipelineDataMixin
-    from app.engine.models.families.ming_image.trainer import MingImageTrainer
 
     # The trainer never builds its own: prepare_data's shared LatentManager is the one it uses.
     for name in ("prepare_data", "_configure_managers", "_pre_cache_latents", "latent_manager"):
@@ -173,11 +151,7 @@ def test_ming_image_kept_dtypes_survive_resume(tmp_path):
 
     assert not DiffusionTransformer._keep_in_fp32_modules
     assert DiffusionTransformer._skip_layerwise_casting_patterns == ["t_embedder", "cap_embedder"]
-    tiny = {
-        "dim": 32, "n_layers": 2, "n_refiner_layers": 1, "n_heads": 2, "n_kv_heads": 2,
-        "cap_feat_dim": 24, "axes_dims": [4, 6, 6], "axes_lens": [64, 32, 32],
-        "alignment_padding_mode": "zero_masked", "multi_frame_output": False,
-    }
+    tiny = {k: v for k, v in TINY_DIT.items() if k != "in_channels"}  # the class's own default
     DiffusionTransformer(**tiny).save_pretrained(tmp_path / "dit")
     reloaded = DiffusionTransformer.from_pretrained(tmp_path / "dit", torch_dtype=torch.bfloat16)
     assert {p.dtype for p in reloaded.parameters()} == {torch.bfloat16}
@@ -189,9 +163,7 @@ def test_ming_image_kept_dtypes_survive_resume(tmp_path):
 def test_precache_writes_both_streams_and_reads_them_back(tmp_path, encode_spy):
     t = _trainer(tmp_path)
     t._pre_cache_text_embeddings()
-    te1, te2 = _te_dirs(tmp_path)
-    assert len(list(te1.glob("*.safetensors"))) == EXPECTED_HINTS
-    assert len(list(te2.glob("*.safetensors"))) == EXPECTED_HINTS
+    _assert_both_streams_cached(*_te_dirs(tmp_path), EXPECTED_HINTS)
     assert len(encode_spy) == EXPECTED_HINTS
     query, direct = t.text_cache["a cat"]
     assert query.shape == (256, TINY_MLP["diffusion_c_input_dim"])
@@ -236,8 +208,7 @@ def test_cache_off_is_refused_by_name(tmp_path):
 
 
 def test_encoder_device_rule():
-    from app.engine.models.families.ming_image.trainer import encoder_device
-
+    encoder_device = trainer_module.encoder_device
     device = torch.device("cuda", 0)
     assert encoder_device(free_mb=35200, need_mb=32000, device=device) == device
     with capture_structlog() as logs:
@@ -272,8 +243,6 @@ class _EndOfTePhase(Exception):
 
 def _drive_te_phase(module, trainer, monkeypatch, free_mb: float) -> list[tuple[str, object]]:
     """Run the real ``run_async_trainer`` up to its VAE move, which ends the run."""
-    from app.engine.models.families.ming_image import trainer as trainer_module
-
     monkeypatch.setattr(trainer_module, "_free_vram_mb", lambda _device: free_mb)
     moves: list[tuple[str, object]] = []
     for key in ENCODER_KEYS:
@@ -316,9 +285,7 @@ def test_te_phase_keeps_the_encoder_on_cpu_when_it_does_not_fit(
         moves = _drive_te_phase(run_trainer_module, t, monkeypatch, free_mb=0.0)
     assert moves and not [m for m in moves if m[1] == SENTINEL], moves
     assert encode_spy and all(c["llm_device"].type == "cpu" for c in encode_spy)
-    te1, te2 = _te_dirs(tmp_path)
-    assert len(list(te1.glob("*.safetensors"))) == EXPECTED_HINTS
-    assert len(list(te2.glob("*.safetensors"))) == EXPECTED_HINTS
+    _assert_both_streams_cached(*_te_dirs(tmp_path), EXPECTED_HINTS)
     for key in ENCODER_KEYS:
         assert key not in t.components and getattr(t.driver, key) is None
     assert [e["event"] for e in logs].count("encoder_kept_on_cpu") == 1
@@ -331,6 +298,4 @@ def test_te_phase_moves_all_three_parts_when_they_fit(
     moves = _drive_te_phase(run_trainer_module, t, monkeypatch, free_mb=1e6)
     to_device = [key for key, target in moves if target == SENTINEL]
     assert to_device == list(ENCODER_KEYS)
-    te1, te2 = _te_dirs(tmp_path)
-    assert len(list(te1.glob("*.safetensors"))) == EXPECTED_HINTS
-    assert len(list(te2.glob("*.safetensors"))) == EXPECTED_HINTS
+    _assert_both_streams_cached(*_te_dirs(tmp_path), EXPECTED_HINTS)

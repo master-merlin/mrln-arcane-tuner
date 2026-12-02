@@ -18,7 +18,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-import structlog
 import torch
 from PIL import Image
 from torch import Tensor
@@ -29,8 +28,6 @@ from .driver import MingConditioning
 
 if TYPE_CHECKING:
     from .trainer import MingImageTrainer
-
-logger = structlog.get_logger(__name__)
 
 _DEFAULT_RESOLUTION = 1024
 _DEFAULT_STEPS = 12
@@ -70,14 +67,14 @@ class MingImageSampler(GenericSamplingPipeline):
             self._scheduler = FlowMatchEulerDiscreteScheduler(
                 num_train_timesteps=int(arch.get("scheduler.num_train_timesteps", 1000)),
                 shift=float(arch.get("scheduler.shift", 6.0)),
-                use_dynamic_shifting=False,
+                use_dynamic_shifting=bool(arch.get("scheduler.use_dynamic_shifting", False)),
             )
+            self._scheduler.sigma_min = 0.0
         return self._scheduler
 
     def timesteps(self, num_steps: int) -> Tensor:
         """Set the scheduler for ``num_steps`` and return its timesteps (first 1000, last sigma 0)."""
         scheduler = self._get_scheduler()
-        scheduler.sigma_min = 0.0
         scheduler.set_timesteps(num_steps, device=self.device)
         return scheduler.timesteps
 
@@ -136,9 +133,9 @@ class MingImageSampler(GenericSamplingPipeline):
 
     def decode_latents(self, latents: Any) -> Image.Image:
         vae = self.pipeline.vae
-        arch = self._arch()
-        scaling = float(arch.get("vae_scaling_factor", 1.0))
-        shift = float(arch.get("vae.shift_factor", 0.0) or 0.0)
+        # The encode's sources (LatentManager): the definition's scaling, the VAE config's shift.
+        scaling = float(self._arch()["vae_scaling_factor"])
+        shift = float(getattr(vae.config, "shift_factor", None) or 0.0)
         z = latents.to(device=self.device, dtype=next(vae.parameters()).dtype)
         if getattr(vae.config, "temperal_downsample", None) is not None:
             z = z.unsqueeze(2)

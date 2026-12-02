@@ -1,8 +1,7 @@
 """The surfaces that ENUMERATE families know ``ming_image``.
 
-Registry block topology (derived from the YAML), the driver's runtime topology, and the VRAM
-estimator's fallback table. Each assertion reads the observable output; the mutant for the
-registry branch is "the ``ming_image`` branch removed from ``_derive_block_topology``".
+Registry block topology (declared by the YAML), the driver's runtime topology, and the VRAM
+estimator's fallback table. Each assertion reads the observable output.
 """
 
 from __future__ import annotations
@@ -12,7 +11,7 @@ import math
 import pytest
 import torch
 
-from app.engine.models.registry import _derive_block_topology, registry
+from app.engine.models.registry import registry
 from app.engine.utils.vram_estimator import (
     _FAMILY_PARAMS,
     VRAMEstimator,
@@ -31,17 +30,13 @@ def _loaded_registry():
     return registry
 
 
-def test_registry_derives_ming_image_block_topology():
+def test_registry_has_the_ming_image_block_topology():
     defn = registry.get_definition(DEF_ID)
     assert defn is not None and defn.family == "ming_image"
-    groups = {g["name"]: g for g in _derive_block_topology(defn.family, defn.architecture_params)}
     # The 30 main DiT blocks live in the vendored model's ``layers`` ModuleList.
-    assert groups == {"layers": {"name": "layers", "attr_path": "layers", "count": 30, "approx_vram_mb": 340}}
-
-
-def test_derive_block_topology_ming_image_direct():
-    assert [g["count"] for g in _derive_block_topology("ming_image", {"transformer.n_layers": 30})] == [30]
-    assert _derive_block_topology("ming_image", {}) == []
+    assert defn.block_topology == [
+        {"name": "layers", "attr_path": "layers", "count": 30, "approx_vram_mb": 340},
+    ]
 
 
 def test_driver_topology_matches_the_real_model():

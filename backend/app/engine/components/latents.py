@@ -466,10 +466,6 @@ class LatentManager:
             if isinstance(encoded, torch.Tensor):
                 # Flux/BFL VAE returns a raw tensor, already scaled internally
                 latents = encoded
-            elif hasattr(encoded, "latent_dist") and self._latent_sampling == "mode":
-                # Declared by the definition: the posterior's mode, then the scalar scaling.
-                shift = getattr(self.vae.config, "shift_factor", None) or 0.0
-                latents = self.scaling_factor * (encoded.latent_dist.mode() - shift)
             elif hasattr(encoded, "latent_dist"):
                 # AutoencoderKLFlux2 uses BatchNorm normalization (applied
                 # in the trainer after patchify), NOT a scalar scaling_factor.
@@ -493,7 +489,10 @@ class LatentManager:
                     #   z = scaling_factor * (sample - shift_factor)
                     # When shift_factor is 0/None this reduces to the original
                     # formula: z = sample * scaling_factor.
-                    latents = encoded.latent_dist.sample()
+                    # A definition declaring vae.latent_sampling: mode takes the
+                    # posterior's mode instead of a draw (Ming-Image).
+                    dist = encoded.latent_dist
+                    latents = dist.mode() if self._latent_sampling == "mode" else dist.sample()
                     shift = getattr(self.vae.config, "shift_factor", None) or 0.0
                     latents = self.scaling_factor * (latents - shift)
             elif hasattr(encoded, "latents"):

@@ -208,11 +208,11 @@ class BailingMoeV2SparseMoeBlock(nn.Module):
         self.gate = BailingMoeV2Gate(config)
         if self.router_type == "MultiRouter":
             self.image_gate = BailingMoeV2Gate(config)
-        if config.num_shared_experts is not None:
-            self.shared_experts = BailingMoeV2MLP(
-                config, config.moe_intermediate_size * config.num_shared_experts,
-            )
-        self._has_shared = config.num_shared_experts is not None
+        self.shared_experts = (
+            BailingMoeV2MLP(config, config.moe_intermediate_size * config.num_shared_experts)
+            if config.num_shared_experts is not None
+            else None
+        )
 
     def forward(self, hidden_states: torch.Tensor, image_mask: torch.Tensor | None = None) -> torch.Tensor:
         bsz, seq_len, hidden = hidden_states.shape
@@ -226,15 +226,24 @@ class BailingMoeV2SparseMoeBlock(nn.Module):
             topk_weight = torch.where(pick, image_weight, topk_weight)
 
         flat = hidden_states.reshape(-1, hidden)
-        out = torch.zeros(flat.shape[0], topk_idx.shape[1], hidden, dtype=flat.dtype, device=flat.device)
-        for e, expert in enumerate(self.experts):
-            token, slot = torch.nonzero(topk_idx == e, as_tuple=True)
-            if token.numel() == 0:
+        n_tokens, top_k = topk_idx.shape
+        # Sort the (token, slot) pairs by expert; a stable sort keeps each expert's tokens in
+        # token order, so every expert sees the same rows in the same order as a per-expert scan.
+        flat_idx = topk_idx.reshape(-1)
+        order = torch.argsort(flat_idx, stable=True)
+        counts = torch.bincount(flat_idx, minlength=len(self.experts)).tolist()
+        out = torch.zeros(n_tokens * top_k, hidden, dtype=flat.dtype, device=flat.device)
+        start = 0
+        for e, count in enumerate(counts):
+            if count == 0:
                 continue
-            out[token, slot] = expert(flat[token])
+            pairs = order[start:start + count]
+            out[pairs] = self.experts[e](flat[pairs // top_k])
+            start += count
+        out = out.view(n_tokens, top_k, hidden)
         y = (out.to(topk_weight.dtype) * topk_weight.unsqueeze(-1)).sum(dim=1).to(flat.dtype)
         y = y.view(bsz, seq_len, hidden)
-        if self._has_shared:
+        if self.shared_experts is not None:
             y = y + self.shared_experts(hidden_states)
         return y
 
@@ -245,23 +254,19 @@ def _rotate_half(x: torch.Tensor) -> torch.Tensor:
     return torch.cat((-x2, x1), dim=-1)
 
 
-def _video_rope_layout() -> tuple[list[int], list[int]]:
-    """(source row, source channel) of each rotary channel, the reference's video_rope order:
+def _video_rope_rows() -> list[int]:
+    """Source row (t 0, h 1, w 2) of each rotary channel, the reference's video_rope order:
     sections reversed to (24, 8, 24, 8); the 24-wide ones alternate the h and w rows one channel at
-    a time, the 8-wide ones take the t row."""
+    a time, the 8-wide ones take the t row. Channel ``c`` reads channel ``c`` of its row."""
     section = [MROPE_SECTION[0], MROPE_SECTION[1] + MROPE_SECTION[2]] * 2
-    rows: list[int] = []
-    cols: list[int] = []
-    index = 0
-    for i, width in enumerate(section[::-1]):
-        for j in range(width):
-            rows.append((1 if j % 2 == 0 else 2) if i % 2 == 0 else 0)
-            cols.append(index)
-            index += 1
-    return rows, cols
+    return [
+        (1 if j % 2 == 0 else 2) if i % 2 == 0 else 0
+        for i, width in enumerate(section[::-1])
+        for j in range(width)
+    ]
 
 
-_ROPE_ROWS, _ROPE_COLS = _video_rope_layout()
+_ROPE_ROWS = _video_rope_rows()
 
 
 def _video_rope_cos_sin(
@@ -278,7 +283,7 @@ def _video_rope_cos_sin(
     emb = torch.cat((freqs, freqs), dim=-1)
     cos, sin = emb.cos().to(dtype), emb.sin().to(dtype)
     rows = torch.tensor(_ROPE_ROWS, device=device)
-    cols = torch.tensor(_ROPE_COLS, device=device)
+    cols = torch.arange(len(_ROPE_ROWS), device=device)
     return cos[rows, ..., cols].permute(1, 2, 0).unsqueeze(1), sin[rows, ..., cols].permute(1, 2, 0).unsqueeze(1)
 
 
@@ -428,7 +433,6 @@ class BailingMoeV2Encoder(nn.Module):
         if index.is_file():
             weight_map = json.loads(index.read_text(encoding="utf-8"))["weight_map"]
         else:
-            weight_map = {}
             single = mllm_dir / "model.safetensors"
             with safe_open(str(single), framework="pt") as f:
                 weight_map = {k: single.name for k in f.keys()}
@@ -456,7 +460,7 @@ class BailingMoeV2Encoder(nn.Module):
 
 
 def text_position_ids(
-    attention_mask: torch.Tensor, query_grid: tuple[int, int, int] = (1, 2, 512),
+    attention_mask: torch.Tensor, query_grid: tuple[int, int, int],
 ) -> torch.Tensor:
     """``[3, B, L]`` video_rope position ids for rows laid out as text, ``<image>``, the query
     block of ``query_grid`` (t, h, w before the 2x2 merge) and ``</image>``, as the reference's

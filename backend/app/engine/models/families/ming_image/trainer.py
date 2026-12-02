@@ -21,6 +21,7 @@ import structlog
 import torch
 
 from app.engine.core.pipeline import GenericTrainingPipeline
+from app.engine.core.pipeline.pipeline_loading import _module_bytes
 
 from .driver import MingConditioning, MingImageDriver
 from .loader import ENCODER_KEYS, MingImageLoader
@@ -52,11 +53,14 @@ def encoder_device(free_mb: float, need_mb: float, device: torch.device) -> torc
 
 
 def _module_mb(module: torch.nn.Module) -> float:
-    return sum(p.numel() * p.element_size() for p in module.parameters()) / 2**20
+    return _module_bytes(module) / 2**20
 
 
 class MingImageTrainer(GenericTrainingPipeline):
     """inclusionAI Ming-Image 0.2 Design LoRA trainer."""
+
+    # Every caption is cached before training: the encoder parts are never needed again.
+    always_unload_text_encoder = True
 
     # -- Setup --
 
@@ -157,13 +161,8 @@ class MingImageTrainer(GenericTrainingPipeline):
         return entry
 
     def _offload_text_encoders(self) -> None:
-        """Always unload the encoder parts (and the tokenizer): every caption is cached."""
-        asked = self.config.get("unload_text_encoder", False)
-        self.config["unload_text_encoder"] = True
-        try:
-            super()._offload_text_encoders()
-        finally:
-            self.config["unload_text_encoder"] = asked
+        """The shared unload (``always_unload_text_encoder``), and the tokenizer with it."""
+        super()._offload_text_encoders()
         self.components.pop("tokenizer", None)
         self.tokenizer = None
 
@@ -180,7 +179,5 @@ class MingImageTrainer(GenericTrainingPipeline):
             for caption in dict.fromkeys(missing):
                 self._encode_one(caption)
         entries = [self.text_cache[c] for c in captions]
-        return MingConditioning(
-            query=[q.to(self.device, dtype=dtype) for q, _ in entries],
-            direct=[d.to(self.device, dtype=dtype) for _, d in entries],
-        )
+        cond = MingConditioning(query=[q for q, _ in entries], direct=[d for _, d in entries])
+        return cond.to(self.device, dtype)

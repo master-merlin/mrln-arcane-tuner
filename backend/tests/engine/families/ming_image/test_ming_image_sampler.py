@@ -8,50 +8,23 @@ channels. No weights, no GPU.
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
-import yaml
 from PIL import Image
 
-from app.engine.core.definitions import ModelDefinition
-
-DEFINITION = (
-    Path(__file__).resolve().parents[4]
-    / "app" / "engine" / "models" / "families" / "ming_image" / "definitions" / "design_0_2.yaml"
+from app.engine.models.families.ming_image.driver import MingConditioning, MingImageDriver
+from app.engine.models.families.ming_image.sampler import MingImageSampler
+from tests.engine.families.ming_image._fixtures import (
+    TINY_DIT,
+    ming_definition,
+    tiny_dit,
+    write_scheduler,
 )
-TINY_DIT = {
-    "dim": 32, "n_layers": 2, "n_refiner_layers": 1, "n_heads": 2, "n_kv_heads": 2,
-    "cap_feat_dim": 24, "axes_dims": [4, 6, 6], "axes_lens": [64, 32, 32], "in_channels": 16,
-    "alignment_padding_mode": "zero_masked", "multi_frame_output": False,
-}
-# scheduler/scheduler_config.json of inclusionAI/Ming-Image-0.2-Design @ 0d203f80, verbatim.
-PINNED_SCHEDULER_CONFIG = {
-    "_class_name": "FlowMatchEulerDiscreteScheduler",
-    "_diffusers_version": "0.37.0.dev0",
-    "num_train_timesteps": 1000,
-    "use_dynamic_shifting": False,
-    "shift": 6.0,
-}
+
 SCALING = 8.0064
-
-
-def _definition() -> ModelDefinition:
-    return ModelDefinition(**yaml.safe_load(DEFINITION.read_text(encoding="utf-8")))
-
-
-def _tiny_dit(seed: int = 0, dtype: torch.dtype = torch.float32):
-    from app.engine.models.families.ming_image.vendor import DiffusionTransformer
-
-    torch.manual_seed(seed)
-    model = DiffusionTransformer(**TINY_DIT).eval()
-    with torch.no_grad():
-        for p in model.parameters():
-            p.add_(torch.randn_like(p) * 0.05)
-    return model.to(dtype)
 
 
 def _tiny_vae(seed: int = 0):
@@ -76,10 +49,7 @@ def _streams(seed: int = 3, n_query: int = 20, n_direct: int = 6):
 
 
 def _sampler(model, vae, query, direct, **config):
-    from app.engine.models.families.ming_image.driver import MingConditioning, MingImageDriver
-    from app.engine.models.families.ming_image.sampler import MingImageSampler
-
-    definition = _definition()
+    definition = ming_definition()
     driver = MingImageDriver(definition, torch.device("cpu"))
     driver.assign_components({"unet": model, "vae": vae})
 
@@ -116,9 +86,9 @@ def _reference_timesteps(tmp_path, num_steps: int, image_seq_len: int) -> torch.
 
     from tests.engine.families.ming_image.vendor.reference.pipeline import calculate_shift
 
-    (tmp_path / "scheduler").mkdir(exist_ok=True)
-    (tmp_path / "scheduler" / "scheduler_config.json").write_text(json.dumps(PINNED_SCHEDULER_CONFIG))
-    scheduler = FlowMatchEulerDiscreteScheduler.from_pretrained(tmp_path, subfolder="scheduler")
+    scheduler = FlowMatchEulerDiscreteScheduler.from_pretrained(
+        write_scheduler(tmp_path), subfolder="scheduler",
+    )
     scheduler.config["use_dynamic_shifting"] = True
     if image_seq_len >= 4096:
         scheduler.config["max_image_seq_len"] = image_seq_len
@@ -141,7 +111,7 @@ def _reference_timesteps(tmp_path, num_steps: int, image_seq_len: int) -> torch.
 @pytest.mark.parametrize("image_seq_len", [1024, 4096, 16384])
 def test_schedule_matches_the_reference_scheduler_as_executed(tmp_path, image_seq_len):
     """Whatever ``mu`` the reference computes for the image size, its schedule is ours."""
-    sampler = _sampler(_tiny_dit(), _tiny_vae(), *_streams())
+    sampler = _sampler(_DitDouble(), None, *_streams())
     ours = sampler.timesteps(12)
     assert torch.equal(ours, _reference_timesteps(tmp_path, 12, image_seq_len))
 
@@ -149,7 +119,7 @@ def test_schedule_matches_the_reference_scheduler_as_executed(tmp_path, image_se
 def test_schedule_at_1024_is_the_static_shift_of_six():
     """The reference's forced ``use_dynamic_shifting`` lands in the config dict only, never in
     ``config.use_dynamic_shifting``: the executed schedule is the checkpoint's static shift 6.0."""
-    sampler = _sampler(_tiny_dit(), _tiny_vae(), *_streams())
+    sampler = _sampler(_DitDouble(), None, *_streams())
     timesteps = sampler.timesteps(12)
     sigmas = sampler._get_scheduler().sigmas
     assert len(timesteps) == 12
@@ -231,7 +201,7 @@ def test_decode_drops_alpha():
             return (rgba,)
 
     vae = _Vae()
-    sampler = _sampler(_tiny_dit(), vae, *_streams())
+    sampler = _sampler(_DitDouble(), vae, *_streams())
     z = torch.randn(1, 16, 1, 1)
     image = sampler.decode_latents(z)
     assert isinstance(image, Image.Image)
@@ -247,10 +217,8 @@ def test_decode_drops_alpha():
 def _reference_decode_input(tmp_path, model, vae, query, direct, steps, cfg, seed, size):
     from tests.engine.families.ming_image.vendor.reference.reference_sample import ReferenceGenerator
 
-    (tmp_path / "scheduler").mkdir(exist_ok=True)
-    (tmp_path / "scheduler" / "scheduler_config.json").write_text(json.dumps(PINNED_SCHEDULER_CONFIG))
     generator = ReferenceGenerator(
-        transformer=model, vae=vae, scheduler_path=str(tmp_path), vision_dim=TINY_DIT["cap_feat_dim"],
+        transformer=model, vae=vae, scheduler_path=str(write_scheduler(tmp_path)), vision_dim=TINY_DIT["cap_feat_dim"],
         use_identity_mlp=True, text_encoder_norm=False, mlp_state_dict={}, device="cpu",
     )
     seen = _record_decode(vae)
@@ -268,10 +236,10 @@ def test_cfg_matches_the_reference_with_zeroed_streams(tmp_path, guidance):
     query, direct = _streams()
     size, steps, seed = 32, 4, 7
     reference = _reference_decode_input(
-        tmp_path, _tiny_dit(), _tiny_vae(), query, direct, steps, guidance, seed, size,
+        tmp_path, tiny_dit(), _tiny_vae(), query, direct, steps, guidance, seed, size,
     )
     vae = _tiny_vae()
-    sampler = _sampler(_tiny_dit(), vae, query, direct)
+    sampler = _sampler(tiny_dit(), vae, query, direct)
     seen = _record_decode(vae)
     sampler._sample_single(
         {"prompt": "p", "seed": seed, "width": size, "height": size,
@@ -283,13 +251,12 @@ def test_cfg_matches_the_reference_with_zeroed_streams(tmp_path, guidance):
 
 
 def test_short_run_writes_a_preview(tmp_path, monkeypatch):
-    from app.engine.models.families.ming_image.sampler import MingImageSampler
     from app.engine.models.families.ming_image.trainer import MingImageTrainer
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     query, direct = _streams()
     trainer = object.__new__(MingImageTrainer)
-    trainer.definition = _definition()
+    trainer.definition = ming_definition()
     trainer.device = torch.device("cpu")
     trainer.config = {
         "sample_every_n_steps": 1, "sampling_min_free_vram_fraction": 0,
@@ -297,7 +264,7 @@ def test_short_run_writes_a_preview(tmp_path, monkeypatch):
         "sample_prompts": [{"prompt": "a poster", "width": 32, "height": 32,
                             "num_inference_steps": 2, "seed": 1}],
     }
-    trainer.components = {"unet": _tiny_dit(), "vae": _tiny_vae()}
+    trainer.components = {"unet": tiny_dit(), "vae": _tiny_vae()}
     trainer._setup_family()
     trainer._assign_components()
     trainer.text_cache = {"a poster": (query, direct)}

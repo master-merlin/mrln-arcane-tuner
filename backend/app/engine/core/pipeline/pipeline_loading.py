@@ -72,6 +72,10 @@ def offload_module_to_cpu(module, *, name: str = "module", log=None) -> None:
 class PipelineLoadingMixin:
     """Model loading, quantization, and component lifecycle management."""
 
+    # A family whose captions are all cached and never re-encoded sets this: its text encoders
+    # are unloaded after the precache whatever ``unload_text_encoder`` says.
+    always_unload_text_encoder: bool = False
+
     # ── Load Model (Phase A — all to CPU) ────────────────────────────────
 
     async def load_model(self):
@@ -391,8 +395,9 @@ class PipelineLoadingMixin:
             return
 
         cache_count = len(getattr(self, "text_cache", {}))
+        unload = self.always_unload_text_encoder or self.config.get("unload_text_encoder", False)
 
-        if self.config.get("unload_text_encoder", False):
+        if unload:
             self.logger.info(
                 "unloading_text_encoders",
                 encoders=list(te_dict.keys()),
@@ -441,7 +446,7 @@ class PipelineLoadingMixin:
         torch.cuda.empty_cache()
         self.logger.info("text_encoder_offload_step", step="gc_collect")
         gc.collect()
-        if not self.config.get("unload_text_encoder", False):
+        if not unload:
             # Emitted AFTER the moves it names (it used to precede them).
             self.logger.info(
                 "text_encoders_offloaded_to_cpu",

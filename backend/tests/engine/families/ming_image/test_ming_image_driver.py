@@ -2,56 +2,35 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 import torch
-import yaml
 
-from app.engine.core.definitions import ModelDefinition
-
-DEFINITION = (
-    Path(__file__).resolve().parents[4]
-    / "app" / "engine" / "models" / "families" / "ming_image" / "definitions" / "design_0_2.yaml"
+from app.engine.models.families.ming_image.driver import (
+    BLOCK_VRAM_MB,
+    MingConditioning,
+    MingImageDriver,
 )
-# The one tiny DiT fixture (head 16 = sum(axes_dims)).
-TINY_DIT = {
-    "dim": 32, "n_layers": 2, "n_refiner_layers": 1, "n_heads": 2, "n_kv_heads": 2,
-    "cap_feat_dim": 24, "axes_dims": [4, 6, 6], "axes_lens": [64, 32, 32], "in_channels": 16,
-    "alignment_padding_mode": "zero_masked", "multi_frame_output": False,
-}
+from tests.engine.families.ming_image._fixtures import TINY_DIT, ming_definition, tiny_dit
 
 
-def _definition() -> ModelDefinition:
-    return ModelDefinition(**yaml.safe_load(DEFINITION.read_text(encoding="utf-8")))
+def _projector(layers=(5, 12, 20)) -> torch.nn.Module:
+    """A stand-in caption projector carrying only the layer set the real one reads from mlp/."""
+    projector = torch.nn.Linear(1, 1)
+    projector.selected_layers = list(layers)
+    return projector
 
 
-def _driver(model=None):
-    from app.engine.models.families.ming_image.driver import MingImageDriver
-
-    drv = MingImageDriver(_definition(), torch.device("cpu"))
+def _driver(model=None, projector=None):
+    drv = MingImageDriver(ming_definition(), torch.device("cpu"))
     drv.assign_components({
         "unet": model, "vae": None, "tokenizer": object(), "text_encoder": torch.nn.Linear(1, 1),
-        "connector": torch.nn.Linear(1, 1), "caption_projector": torch.nn.Linear(1, 1),
+        "connector": torch.nn.Linear(1, 1), "caption_projector": projector if projector is not None else _projector(),
     })
     return drv
 
 
-def _tiny_dit(seed=0):
-    from app.engine.models.families.ming_image.vendor import DiffusionTransformer
-
-    torch.manual_seed(seed)
-    model = DiffusionTransformer(**TINY_DIT).eval()
-    with torch.no_grad():
-        for p in model.parameters():
-            p.add_(torch.randn_like(p) * 0.05)
-    return model
-
-
 def _conditioning(batch=2, n_query=5, n_direct=(7, 4)):
-    from app.engine.models.families.ming_image.driver import MingConditioning
-
-    g = torch.Generator().manual_seed(4)
+    g =torch.Generator().manual_seed(4)
     return MingConditioning(
         query=[torch.randn(n_query, TINY_DIT["cap_feat_dim"], generator=g) for _ in range(batch)],
         direct=[torch.randn(n, TINY_DIT["dim"], generator=g) for n in n_direct[:batch]],
@@ -78,9 +57,7 @@ def test_dit_time_input_is_exact():
 
 
 def test_forward_passes_query_first_and_direct_second():
-    from app.engine.models.families.ming_image.driver import MingConditioning
-
-    drv = _driver(_tiny_dit())
+    drv = _driver(tiny_dit())
     noisy = torch.randn(2, 16, 8, 8)
     cond = _conditioning()
     with torch.no_grad():
@@ -106,23 +83,31 @@ def test_driver_reports_three_encoder_parts_and_releases_them():
 
 
 def test_driver_lora_targets_and_topology_come_from_the_definition():
-    drv = _driver(_tiny_dit())
-    assert drv.get_lora_targets() == _definition().lora_targetable_modules
+    drv = _driver(tiny_dit())
+    definition = ming_definition()
+    assert drv.get_lora_targets() == definition.lora_targetable_modules
     assert drv.get_block_topology() == [
-        {"name": "layers", "attr_path": "layers", "count": TINY_DIT["n_layers"], "approx_vram_mb": 340},
+        {"name": "layers", "attr_path": "layers", "count": TINY_DIT["n_layers"],
+         "approx_vram_mb": BLOCK_VRAM_MB},
     ]
+    assert BLOCK_VRAM_MB == definition.block_topology[0]["approx_vram_mb"]
 
 
 def test_te_cache_tag_names_the_query_count_and_layers():
     assert _driver().te_cache_tag() == "ming-q256-L5-12-20"
 
 
+def test_projector_layer_set_must_match_the_definition():
+    with pytest.raises(ValueError, match=r"\[5, 12, 20\].*\[1, 2, 3\]"):
+        _driver(projector=_projector((1, 2, 3)))
+
+
 def test_saved_lora_uses_the_comfy_key_layout(tmp_path):
     from peft import LoraConfig, get_peft_model
     from safetensors import safe_open
 
-    model = _tiny_dit()
-    targets = [t for t in _definition().lora_targetable_modules if t.startswith(("layers.0.", "layers.1.", "noise_refiner.0.", "context_refiner.0."))]
+    model = tiny_dit()
+    targets = [t for t in ming_definition().lora_targetable_modules if t.startswith(("layers.0.", "layers.1.", "noise_refiner.0.", "context_refiner.0."))]
     peft_model = get_peft_model(model, LoraConfig(r=4, lora_alpha=4, target_modules=targets))
     drv = _driver(peft_model)
     path = tmp_path / "lora.safetensors"

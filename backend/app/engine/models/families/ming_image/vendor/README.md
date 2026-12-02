@@ -40,3 +40,20 @@ stream; this class has zero-masked padding and a second, already projected capti
 | `__init__.py` | lazy re-export of `DiffusionTransformer` (never raises at import) |
 | `transformer_ming_image.py` | searched: no `DiffusionTransformer` with `cap_feats_2` / `alignment_padding_mode` in the 0.41.0 wheel; its nearest, `ZImageTransformer2DModel`, differs as above. Retire when a diffusers release ships the Ming-Image transformer |
 | `padding.py` | its only consumer is `transformer_ming_image.py`; retire with it |
+| `bailing_moe_v2.py` | the caption LLM; transformers 5.14.1 ships no BailingMoeV2. Retire when a transformers release ships it with video_rope and the MultiRouter |
+
+## The LLM port (`bailing_moe_v2.py`)
+
+A first-party, prefill-only port of `modeling_bailing_moe_v2.py` @ `041945f5` (that file's
+Apache-2.0 header, Antgroup and The HuggingFace Inc. team, is kept at the top with a "Modified"
+note). It keeps the checkpoint's module names, so `model.model.*` of `mllm/` loads strict with only
+the prefix stripped; the `audio_gate` tensors are skipped by name, and `vision.*`,
+`linear_proj.*` and `model.lm_head.*` are never read. Kept: video_rope on the first
+`head_dim * partial_rotary_factor` channels with the reference's fixed section `[8, 12, 12]`, the
+grouped sigmoid top-k MoE with shared experts, and the MultiRouter: query (`<imagePatch>`) slots
+route through `image_gate`, every other token through `gate`. Dropped: KV cache, generation,
+`lm_head`, the audio router, flash-attention and the vision tower. Attention is
+`scaled_dot_product_attention` with the reference's additive causal + padding mask.
+`text_position_ids` reproduces `get_t_scale_rope_index(..., scale_factor=2.0)` for a text prompt
+followed by the 16x16 query block. A test-only verbatim copy of the reference
+(`backend/tests/engine/families/ming_image/vendor/reference/`) checks the port numerically.

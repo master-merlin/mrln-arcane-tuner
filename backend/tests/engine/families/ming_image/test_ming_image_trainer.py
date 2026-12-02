@@ -86,8 +86,11 @@ def _item(tmp_path: Path, dataset: str, image: str, caption: str) -> dict:
 
 
 def _te_dirs(tmp_path: Path, dataset: str = "ds") -> tuple[Path, Path]:
+    """The two stream dirs of the one tag written: the tiny layer set and a weights identity."""
     base = tmp_path / dataset / ".cache" / "ming-image-0.2-design" / "v1" / "embeddings" / "none"
-    return base / "te1" / TAG, base / "te2" / TAG
+    tags = [p.name for p in (base / "te1").iterdir()]
+    assert len(tags) == 1 and tags[0].startswith(TAG + "-w"), tags
+    return base / "te1" / tags[0], base / "te2" / tags[0]
 
 
 EXPECTED_HINTS = 1 + len(CAPTIONS) + 1  # "", the captions, the sample prompt
@@ -335,6 +338,63 @@ def test_te_phase_moves_all_three_parts_when_they_fit(
     to_device = [key for key, target in moves if target == SENTINEL]
     assert to_device == list(ENCODER_KEYS)
     _assert_both_streams_cached(*_te_dirs(tmp_path), EXPECTED_HINTS)
+
+
+@pytest.fixture
+def quantize_spy(monkeypatch):
+    """TE quantization made available on any host; the backend's quantize (which moves the whole
+    unquantized module to the training device first) records each call instead."""
+    from app.engine.factories.quantization import QuantizationFactory
+
+    calls: list[object] = []
+    monkeypatch.setattr(
+        QuantizationFactory, "validate_and_fallback",
+        staticmethod(lambda scheme, backend: (backend, scheme)),
+    )
+
+    def quantize(module, scheme, backend_name=None, **kwargs):
+        calls.append(module)
+        return module
+
+    monkeypatch.setattr(QuantizationFactory, "quantize", staticmethod(quantize))
+    return calls
+
+
+QUANTIZED = {"te_quantization": "int8", "te_quantization_backend": "torchao", "store_quantized_version": False}
+
+
+def test_te_phase_with_quantization_keeps_the_encoder_on_cpu_when_it_does_not_fit(
+    tmp_path, monkeypatch, run_trainer_module, encode_spy, quantize_spy,
+):
+    t = _trainer(tmp_path, device=SENTINEL, **QUANTIZED)
+    moves = _drive_te_phase(run_trainer_module, t, monkeypatch, free_mb=0.0)
+    assert quantize_spy == []  # quantizing would put the whole encoder on the card first
+    assert not [m for m in moves if m[1] == SENTINEL], moves
+    assert encode_spy and all(c["llm_device"].type == "cpu" for c in encode_spy)
+    # Unquantized streams are stored as such, never under the skipped int8 key.
+    _assert_both_streams_cached(*_te_dirs(tmp_path), EXPECTED_HINTS)
+    int8 = tmp_path / "ds" / ".cache" / "ming-image-0.2-design" / "v1" / "embeddings" / "int8"
+    assert not int8.exists()
+
+
+def test_te_phase_with_quantization_and_a_complete_cache_never_touches_the_encoder(
+    tmp_path, monkeypatch, run_trainer_module, encode_spy, quantize_spy,
+):
+    _trainer(tmp_path, **QUANTIZED)._pre_cache_text_embeddings()  # the int8 streams, on disk
+    encode_spy.clear()
+    t = _trainer(tmp_path, device=SENTINEL, **QUANTIZED)
+    moves = _drive_te_phase(run_trainer_module, t, monkeypatch, free_mb=1e6)
+    assert quantize_spy == []
+    assert not [m for m in moves if m[1] == SENTINEL], moves
+    assert encode_spy == []
+
+
+def test_te_phase_with_quantization_quantizes_when_the_encoder_fits(
+    tmp_path, monkeypatch, run_trainer_module, encode_spy, quantize_spy,
+):
+    t = _trainer(tmp_path, device=SENTINEL, **QUANTIZED)
+    _drive_te_phase(run_trainer_module, t, monkeypatch, free_mb=1e6)
+    assert len(quantize_spy) == len(ENCODER_KEYS)
 
 
 def test_te_phase_never_moves_the_encoder_when_every_caption_is_on_disk(

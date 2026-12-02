@@ -9,8 +9,10 @@ All shared logic (optimizer, EMA, timestep sampling, latents, checkpointing, log
   stay on the CPU and encode there, with a WARNING naming both numbers.
 * Each caption caches two streams: the 256-token query stream (``te1/<tag>``) and the per-token
   direct stream (``te2/<tag>``) of every dataset that uses it, keyed by the caption alone;
-  ``text_cache`` holds ``(query, direct)`` tuples on the CPU. When every caption is already
-  cached, the encoder parts are never moved to the training device.
+  ``text_cache`` holds ``(query, direct)`` tuples on the CPU. The tag names the encoder weights'
+  identity and the directory the quantization actually used. When every caption is already
+  cached, or the encoder falls back to the CPU, no pre-cache step (quantization included) puts
+  the encoder parts on the training device.
 * Text-embedding caching is required and the encoder is always unloaded after the precache:
   a caption missing from the cache afterwards is an error naming it.
 """
@@ -120,24 +122,54 @@ class MingImageTrainer(GenericTrainingPipeline):
                 self._encoder_target = encoder_device(_free_vram_mb(device), need_mb, device)
         return self._encoder_target
 
+    def _encoder_falls_back(self) -> bool:
+        """True when training runs on CUDA but the placement rule keeps the encoder on the CPU."""
+        return torch.device(self.device).type == "cuda" and self._encoder_device() == _CPU
+
+    def _encoder_stays_put(self) -> str | None:
+        """Why the encoder parts must not reach the training device, or None when they may.
+
+        The one gate for every pre-cache step that would put them there (quantization moves the
+        whole unquantized module first; the TE move itself): the placement rule chose the CPU, or
+        nothing needs encoding.
+        """
+        if self._encoder_falls_back():
+            return "the encoder does not fit on the training device"
+        if self._encode_needed is None:
+            self._encode_needed = bool(self._captions_to_encode())
+        if not self._encode_needed:
+            return "every caption is cached"
+        return None
+
+    def _quantize_text_encoders(self) -> None:
+        reason = self._encoder_stays_put()
+        if reason is not None:
+            logger.info("encoder_quantization_skipped", reason=reason)
+            self._te_quantization_applied = True
+            return
+        super()._quantize_text_encoders()
+
     def _move_component_to_gpu(self, *names: str) -> None:
         for name in names:
             if name in ENCODER_KEYS:
-                if self._encode_needed is None:
-                    self._encode_needed = bool(self._captions_to_encode())
-                if not self._encode_needed:
-                    logger.info("encoder_part_not_moved", name=name, reason="every caption is cached")
-                    continue
-                if self._encoder_device() == _CPU:
-                    logger.info("encoder_part_stays_on_cpu", name=name)
+                reason = self._encoder_stays_put()
+                if reason is not None:
+                    logger.info("encoder_part_not_moved", name=name, reason=reason)
                     continue
             super()._move_component_to_gpu(name)
 
     # -- Caption cache --
 
+    def _te_quant(self) -> str:
+        """The encoder quantization the streams are made with: the configured one, or ``none``
+        when the encoder falls back to the CPU (quantization is skipped there)."""
+        if self._encoder_falls_back():
+            return "none"
+        return self.config.get("te_quantization", "none")
+
     def _te_dirs(self, base_dir: str) -> tuple[str, str]:
         """The two stream dirs under one dataset's cache base: ``embeddings/<quant>/te{1,2}/<tag>``."""
-        root = os.path.join(base_dir, "embeddings", self.config.get("te_quantization", "none"))
+        root = os.path.join(base_dir, "embeddings", self._te_quant())
         tag = self.driver.te_cache_tag()
         return os.path.join(root, "te1", tag), os.path.join(root, "te2", tag)
 

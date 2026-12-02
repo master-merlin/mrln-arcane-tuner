@@ -21,6 +21,7 @@ beyond torch itself; the loader builds these classes on first use.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -127,6 +128,28 @@ def run_connector(connector: nn.Module, hidden: torch.Tensor) -> torch.Tensor:
     bsz, length, _ = hidden.shape
     mask = torch.ones(bsz, 1, length, length, device=hidden.device)
     return connector(inputs_embeds=hidden, attention_mask=mask).last_hidden_state
+
+
+_FINGERPRINT_SAMPLES = 1024  # values read per tensor: a strided sample across the whole tensor
+
+
+def weights_fingerprint(tokenizer, parts: dict[str, nn.Module]) -> str:
+    """A short identity of the encoder weights: every tensor's name, shape and dtype and a strided
+    sample of its values, plus the tokenizer's vocabulary. Another revision or checkpoint of any
+    part (even with the same shapes) gives another value; reading it costs seconds, not a pass
+    over the 33 GB of weights."""
+    digest = hashlib.sha256()
+    if hasattr(tokenizer, "get_vocab"):
+        vocab = sorted(tokenizer.get_vocab().items())
+        digest.update(json.dumps(vocab, ensure_ascii=False).encode("utf-8"))
+    for key, module in parts.items():
+        for name, tensor in module.state_dict().items():
+            flat = tensor.detach().reshape(-1)
+            step = max(1, flat.numel() // _FINGERPRINT_SAMPLES)
+            sample = flat[::step][:_FINGERPRINT_SAMPLES].to("cpu", torch.float32)
+            digest.update(f"{key}.{name}:{tuple(tensor.shape)}:{tensor.dtype};".encode())
+            digest.update(sample.numpy().tobytes())
+    return digest.hexdigest()[:16]
 
 
 def _param_device_dtype(module: nn.Module) -> tuple[torch.device, torch.dtype]:

@@ -76,16 +76,17 @@ def _trainer(tmp_path: Path, device=torch.device("cpu"), with_encoder: bool = Tr
     t._setup_family()
     t.components = _parts(tmp_path, with_encoder)
     t._assign_components()
-    cache_dir = tmp_path / "ds" / ".cache" / "ming-image-0.2-design" / "v1" / "latents" / "original" / "1024"
-    t.inventory = [
-        {"caption": c, "path": str(tmp_path / "ds" / f"img{i}.png"), "cache_dir": str(cache_dir)}
-        for i, c in enumerate(CAPTIONS)
-    ]
+    t.inventory = [_item(tmp_path, "ds", f"img{i}.png", c) for i, c in enumerate(CAPTIONS)]
     return t
 
 
-def _te_dirs(tmp_path: Path) -> tuple[Path, Path]:
-    base = tmp_path / "ds" / ".cache" / "ming-image-0.2-design" / "v1" / "embeddings" / "none"
+def _item(tmp_path: Path, dataset: str, image: str, caption: str) -> dict:
+    cache_dir = tmp_path / dataset / ".cache" / "ming-image-0.2-design" / "v1" / "latents" / "original" / "1024"
+    return {"caption": caption, "path": str(tmp_path / dataset / image), "cache_dir": str(cache_dir)}
+
+
+def _te_dirs(tmp_path: Path, dataset: str = "ds") -> tuple[Path, Path]:
+    base = tmp_path / dataset / ".cache" / "ming-image-0.2-design" / "v1" / "embeddings" / "none"
     return base / "te1" / TAG, base / "te2" / TAG
 
 
@@ -178,6 +179,41 @@ def test_precache_writes_both_streams_and_reads_them_back(tmp_path, encode_spy):
             assert torch.equal(a, b)
     cond = second.encode_text(["a cat", ""], torch.float32)
     assert torch.equal(cond.query[0], query) and torch.equal(cond.direct[0], direct)
+
+
+def test_a_renamed_or_reordered_image_reuses_the_cache(tmp_path, encode_spy):
+    _trainer(tmp_path)._pre_cache_text_embeddings()
+    assert len(encode_spy) == EXPECTED_HINTS
+
+    encode_spy.clear()
+    second = _trainer(tmp_path)
+    second.inventory = [
+        _item(tmp_path, "ds", "img1.png", CAPTIONS[1]),
+        _item(tmp_path, "ds", "renamed.png", CAPTIONS[0]),
+    ]
+    second._pre_cache_text_embeddings()
+    assert encode_spy == []
+    assert set(second.text_cache) == {"", *CAPTIONS, "a poster with the word SALE"}
+
+
+def test_two_datasets_each_get_their_own_streams(tmp_path, encode_spy):
+    from app.engine.components.text_embeddings import TextEmbeddingCache
+
+    t = _trainer(tmp_path)
+    t.inventory = [
+        _item(tmp_path, "ds_a", "img0.png", "a cat"),
+        _item(tmp_path, "ds_b", "img0.png", "a red poster"),
+    ]
+    t._pre_cache_text_embeddings()
+    assert len(encode_spy) == 4  # "", the two captions, the sample prompt: each encoded once
+    shared = ("", "a poster with the word SALE")
+    for dataset, own, other in (("ds_a", "a cat", "a red poster"), ("ds_b", "a red poster", "a cat")):
+        te1, te2 = _te_dirs(tmp_path, dataset)
+        _assert_both_streams_cached(te1, te2, 3)
+        for caption in (*shared, own):
+            assert TextEmbeddingCache.load(caption, str(te1), "ming") is not None, (dataset, caption)
+            assert TextEmbeddingCache.load(caption, str(te2), "ming") is not None, (dataset, caption)
+        assert TextEmbeddingCache.load(other, str(te1), "ming") is None, dataset
 
 
 def test_encoder_is_unloaded_after_precache(tmp_path):
@@ -299,3 +335,17 @@ def test_te_phase_moves_all_three_parts_when_they_fit(
     to_device = [key for key, target in moves if target == SENTINEL]
     assert to_device == list(ENCODER_KEYS)
     _assert_both_streams_cached(*_te_dirs(tmp_path), EXPECTED_HINTS)
+
+
+def test_te_phase_never_moves_the_encoder_when_every_caption_is_on_disk(
+    tmp_path, monkeypatch, run_trainer_module, encode_spy,
+):
+    _trainer(tmp_path)._pre_cache_text_embeddings()
+    encode_spy.clear()
+    t = _trainer(tmp_path, device=SENTINEL)
+    with capture_structlog() as logs:
+        moves = _drive_te_phase(run_trainer_module, t, monkeypatch, free_mb=1e6)
+    assert not [m for m in moves if m[1] == SENTINEL], moves
+    assert encode_spy == []
+    assert len(t.text_cache) == EXPECTED_HINTS
+    assert [e["event"] for e in logs].count("encoder_part_not_moved") == len(ENCODER_KEYS)

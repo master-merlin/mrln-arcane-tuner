@@ -167,6 +167,10 @@ FAMILY_HAS_VAE_AND_TE = {
         True,
         True,
     ),  # latent_diffusion dense DiT (vendored image VAE) + external Qwen3-VL-32B TE (no TE training)
+    "ming_image": (
+        True,
+        True,
+    ),  # latent_diffusion DiT (RGBA AutoencoderKLQwenImage) + external BailingMoeV2 LLM, connector and projector TE (no TE training)
 }
 
 

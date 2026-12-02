@@ -65,6 +65,21 @@ class MingImageDriver(IModelDriver):
             setattr(self, key, components.get(key, getattr(self, key)))
         if self.caption_projector is not None:
             self._check_selected_layers(self.caption_projector.selected_layers)
+        if self.vae is not None:
+            self._check_vae_has_no_norm_stats(self.vae)
+
+    def _check_vae_has_no_norm_stats(self, vae: Any) -> None:
+        """The family scales latents by the scalar ``vae_scaling_factor`` both ways; a VAE with
+        per-channel ``latents_mean``/``latents_std`` would switch the shared encode to per-channel
+        normalisation while the preview decode stays scalar."""
+        from app.engine.components.latents import LatentManager
+
+        if LatentManager._resolve_norm_stats(vae) is not None:
+            raise ValueError(
+                f"{self.definition.id}: the loaded VAE carries latents_mean/latents_std; Ming-Image "
+                "scales latents by the scalar vae_scaling_factor and expects neither (both null in "
+                "vae/config.json)",
+            )
 
     def _check_selected_layers(self, loaded: list[int]) -> None:
         """The cache tag names the definition's layer set: it must be the one the projector uses."""

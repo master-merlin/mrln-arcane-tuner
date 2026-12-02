@@ -102,6 +102,25 @@ def test_projector_layer_set_must_match_the_definition():
         _driver(projector=_projector((1, 2, 3)))
 
 
+def test_a_vae_with_per_channel_latent_stats_is_refused():
+    """The shared encode would normalise per channel; the preview decode is scalar."""
+    from diffusers import AutoencoderKLQwenImage
+
+    tiny = {
+        "base_dim": 8, "z_dim": 16, "dim_mult": [1, 2], "num_res_blocks": 1, "attn_scales": [],
+        "temperal_downsample": [False], "input_channels": 4,
+    }
+    drv = MingImageDriver(ming_definition(), torch.device("cpu"))
+    with_stats = AutoencoderKLQwenImage(**tiny)  # the class's default stats: 16 means and stds
+    assert with_stats.config.latents_mean is not None
+    with pytest.raises(ValueError, match="latents_mean/latents_std"):
+        drv.assign_components({"unet": None, "vae": with_stats})
+
+    drv.assign_components({
+        "unet": None, "vae": AutoencoderKLQwenImage(**tiny, latents_mean=None, latents_std=None),
+    })
+
+
 def test_saved_lora_uses_the_comfy_key_layout(tmp_path):
     from peft import LoraConfig, get_peft_model
     from safetensors import safe_open

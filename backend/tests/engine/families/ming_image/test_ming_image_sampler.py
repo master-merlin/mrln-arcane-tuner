@@ -33,7 +33,7 @@ def _tiny_vae(seed: int = 0):
     torch.manual_seed(seed)
     vae = AutoencoderKLQwenImage(
         base_dim=8, z_dim=16, dim_mult=[1, 2], num_res_blocks=1, attn_scales=[],
-        temperal_downsample=[False], input_channels=4,
+        temperal_downsample=[False], input_channels=4, latents_mean=None, latents_std=None,
     ).eval()
     # What the checkpoint's vae/config.json carries beside the class's own keys.
     vae.register_to_config(scaling_factor=SCALING, shift_factor=0.0)

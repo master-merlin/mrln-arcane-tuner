@@ -37,11 +37,12 @@ def test_ming_image_definition_defaults(definition):
     assert arch["vae.latent_sampling"] == "mode"
     assert arch["vae_scaling_factor"] == 8.0064
     assert arch["scheduler.shift"] == 6.0
-    assert arch["scheduler.use_dynamic_shifting"] is True
+    # The checkpoint's static shift, as the reference executes it (test_ming_image_sampler.py).
+    assert arch["scheduler.use_dynamic_shifting"] is False
     assert arch["in_channels"] == 16
     assert arch["transformer.alignment_padding_mode"] == "zero_masked"
     assert arch["te.selected_hidden_states_layers"] == [5, 12, 20]
-    assert definition.enrich_pinned_keys == ["scheduler.use_dynamic_shifting"]
+    assert not definition.enrich_pinned_keys
     assert definition.block_topology == [
         {"name": "layers", "attr_path": "layers", "count": 30, "approx_vram_mb": 340},
     ]

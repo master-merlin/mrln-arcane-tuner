@@ -15,6 +15,8 @@ team), kept unchanged.
 | `configuration_bailing_moe_v2.py` | `configuration_bailing_moe_v2.py` | MIT (repository) |
 | `modeling_utils.py` | `modeling_utils.py` | MIT (repository) |
 | `reference_encode.py` | excerpt of `modeling_bailingmm2.py`, line ranges in its header | MIT (repository) |
+| `pipeline.py` | `diffusion/pipeline.py` | Apache-2.0 (file header) |
+| `reference_sample.py` | excerpt of `diffusion/generator.py`, line ranges in its header | MIT (repository) |
 | `_compat.py` | not upstream: import shims for transformers 5.14.1 | this project |
 
 ## Changed lines
@@ -30,3 +32,11 @@ line changed. In `modeling_bailing_moe_v2.py`:
 | 66 | `from modeling_utils import patch_continuous_features, build_modality_mask` | `from .modeling_utils import patch_continuous_features, build_modality_mask` | package-relative |
 
 `configuration_bailing_moe_v2.py` and `modeling_utils.py` are byte-for-byte upstream.
+
+In `pipeline.py` one import line changed, so the reference runs on the same transformer class the
+product vendors (`vendor/transformer_ming_image.py`, upstream `diffusion/transformer.py` verbatim but
+for its own import line):
+
+| line | upstream | here |
+|---|---|---|
+| 30 | `from .transformer import DiffusionTransformer` | `from app.engine.models.families.ming_image.vendor.transformer_ming_image import DiffusionTransformer` |

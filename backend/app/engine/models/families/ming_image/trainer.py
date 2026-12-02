@@ -71,6 +71,13 @@ class MingImageTrainer(GenericTrainingPipeline):
         self.saver = MingImageSaver()
         self._encoder_target: torch.device | None = None
 
+    def _create_sampler(self):
+        if int(self.config.get("sample_every_n_steps", 0)) > 0:
+            from .sampler import MingImageSampler
+
+            return MingImageSampler(self)
+        return None
+
     def _assign_components(self) -> None:
         super()._assign_components()
         self.model = self.components.get("unet")

@@ -53,8 +53,10 @@ architecture_params:
   vae.input_channels: 4
   vae.latent_sampling: mode
   vae_scaling_factor: 8.0064
-  # The reference pipeline always forces dynamic shifting (diffusion/generator.py) and passes mu.
-  scheduler.use_dynamic_shifting: true
+  # Static shift 6.0, as the reference executes: diffusion/generator.py sets the config ITEM
+  # use_dynamic_shifting, which the scheduler never reads (it reads the attribute), so its mu
+  # is ignored.
+  scheduler.use_dynamic_shifting: false
   scheduler.shift: 6.0
   scheduler.num_train_timesteps: 1000
   scheduler._class_name: FlowMatchEulerDiscreteScheduler
@@ -113,8 +115,6 @@ architecture_params:
   te.num_query_tokens: 256
   te.diffusion_c_input_dim: 2560
   te.diffusion_inner_dim: 3840
-enrich_pinned_keys:
-- scheduler.use_dynamic_shifting
 # attention q/k/v/out and the SwiGLU feed-forward of every block a text-to-image step runs: the 30
 # main layers and the two noise / context refiners (ai-toolkit's targets, ComfyUI key layout).
 lora_targetable_modules:

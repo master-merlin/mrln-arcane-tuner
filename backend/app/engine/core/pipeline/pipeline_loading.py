@@ -178,6 +178,12 @@ class PipelineLoadingMixin:
 
     # ── Quantization ─────────────────────────────────────────────────────
 
+    def _te_source_identity(self, name: str) -> str | None:
+        """An identity of the exact source files of text encoder ``name``, binding its stored
+        quantized version to them, or None (the default: the store's own mtime/size fingerprint
+        of the component folder is the only check, as before)."""
+        return None
+
     def _resolve_te_quantization(self) -> tuple[str, str]:
         """``(backend, scheme)`` the text encoders are quantized with: the configured pair after
         the hardware fallback (``validate_and_fallback``), resolved once per run so quantization
@@ -230,11 +236,14 @@ class PipelineLoadingMixin:
                     source_path = os.path.join(root_path, name) if root_path else None
                     if source_path and not os.path.exists(source_path):
                         source_path = root_path  # flat layout fallback
+                    source_identity = self._te_source_identity(name) if store else None
 
                     # Try disk cache first
                     if store and definition_id:
                         cache_path = QuantizationFactory.resolve_cache_path(definition_id, name, te_quant)
-                        cached = QuantizationFactory.load_quantized(te, cache_path, te_quant, source_path=source_path)
+                        cached = QuantizationFactory.load_quantized(
+                            te, cache_path, te_quant, source_path=source_path, source_identity=source_identity,
+                        )
                         if cached is not None:
                             self.components[name] = cached
                             setattr(self, name, cached)
@@ -262,6 +271,7 @@ class PipelineLoadingMixin:
                                 source_path=source_path,
                                 source_param_count=source_params,
                                 source_signature=source_sig,
+                                source_identity=source_identity,
                             )
                         except Exception as e:
                             self.logger.warning("quantized_cache_save_failed", name=name, error=str(e))

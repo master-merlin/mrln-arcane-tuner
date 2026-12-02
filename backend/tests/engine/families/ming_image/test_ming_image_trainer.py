@@ -472,6 +472,45 @@ def test_te_phase_with_quantization_quantizes_when_the_encoder_fits(
     assert quantize_spy.calls == ["int8"] * len(ENCODER_KEYS)
 
 
+def test_a_stored_quantized_encoder_is_rebuilt_when_its_source_files_change(
+    tmp_path, monkeypatch, run_trainer_module, encode_spy, quantize_spy,
+):
+    """store_quantized_version: an unchanged source reuses the stored quantized parts; a replaced
+    mllm shard and mlp file rebuild them, and the caption cache tag moves with the source."""
+    from safetensors.torch import load_file, save_file
+
+    from app.engine.factories.quantization import QuantizationFactory
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)  # stored entries load on the CPU
+    monkeypatch.setattr(QuantizationFactory, "_get_cache_root", staticmethod(lambda: str(tmp_path / "quantized")))
+    stored = {**QUANTIZED, "store_quantized_version": True}
+
+    def run(dataset: str) -> str:
+        t = _trainer(tmp_path, device=SENTINEL, **stored)
+        t.inventory = [_item(tmp_path, dataset, f"img{i}.png", c) for i, c in enumerate(CAPTIONS)]
+        _drive_te_phase(run_trainer_module, t, monkeypatch, free_mb=1e6)
+        return _tag(t)
+
+    first_tag = run("ds1")
+    assert quantize_spy.calls == ["int8"] * len(ENCODER_KEYS)  # built and stored
+    quantize_spy.calls.clear()
+    assert run("ds2") == first_tag
+    assert quantize_spy.calls == []  # the same source: the stored parts are reused
+
+    for shard in sorted((tmp_path / "parts" / "mllm").glob("model-*.safetensors"))[:1]:
+        state = load_file(str(shard))
+        name = next(iter(state))
+        state[name] = state[name] + 1.0
+        save_file(state, str(shard))
+    mlp = tmp_path / "parts" / "mlp" / "model.safetensors"
+    state = load_file(str(mlp))
+    state["proj_in.bias"] = state["proj_in.bias"] + 1.0
+    save_file(state, str(mlp))
+
+    assert run("ds3") != first_tag
+    assert quantize_spy.calls == ["int8"] * len(ENCODER_KEYS)  # rebuilt, never the stored parts
+
+
 def _embeddings(tmp_path: Path, quant: str) -> Path:
     return tmp_path / "ds" / ".cache" / "ming-image-0.2-design" / "v1" / "embeddings" / quant
 

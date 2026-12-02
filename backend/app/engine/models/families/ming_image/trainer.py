@@ -192,6 +192,12 @@ class MingImageTrainer(GenericTrainingPipeline):
             self._source_id = encoder_source_id(root, _ENCODER_SOURCE_FOLDERS, _SOURCE_HASH_MEMO)
         return self._source_id
 
+    def _te_source_identity(self, name: str) -> str:
+        """Every stored quantized encoder part is bound to the full source identity of the three
+        encoder folders (the shared store's fingerprint looks for weights in a folder named after
+        the component, which this checkpoint does not have)."""
+        return self._encoder_source_id()
+
     def _te_dirs(self, base_dir: str) -> tuple[str, str]:
         """The two stream dirs under one dataset's cache base: ``embeddings/<quant>/te{1,2}/<tag>``."""
         root = os.path.join(base_dir, "embeddings", self._te_quant())

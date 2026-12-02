@@ -121,11 +121,13 @@ class MingCaptionProjector(nn.Module):
 
 def run_connector(connector: nn.Module, hidden: torch.Tensor) -> torch.Tensor:
     """The Qwen2 connector over ``[B, L, H]``, bidirectional as the reference runs it: every layer's
-    ``is_causal`` off and an all-ones ``[B, 1, L, L]`` mask; returns the normalised last state."""
+    ``is_causal`` off and an all-ones ``[B, 1, L, L]`` mask; returns the normalised last state.
+    The mask is a float bias in ``hidden``'s dtype: the CUDA attention kernel refuses one of
+    another dtype than the query (a constant bias, so the softmax is unchanged either way)."""
     for layer in connector.layers:
         layer.self_attn.is_causal = False
     bsz, length, _ = hidden.shape
-    mask = torch.ones(bsz, 1, length, length, device=hidden.device)
+    mask = torch.ones(bsz, 1, length, length, device=hidden.device, dtype=hidden.dtype)
     return connector(inputs_embeds=hidden, attention_mask=mask).last_hidden_state
 
 

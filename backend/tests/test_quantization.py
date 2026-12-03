@@ -323,6 +323,54 @@ def test_an_entry_of_unverified_versions_is_a_miss_before_any_tensor_is_read(cas
     assert QuantizationFactory.load_quantized(_entry_module(), path, "int8") is not None
 
 
+class _Killed(BaseException):
+    """The process dying mid-save: no ``except Exception`` in the save may swallow it."""
+
+
+def _seeded_module(seed: int) -> nn.Module:
+    torch.manual_seed(seed)
+    return nn.Sequential(nn.Linear(64, 64)).requires_grad_(False)
+
+
+@pytest.mark.parametrize("kill_at", ["after_weights", "mid_metadata"])
+def test_a_save_killed_between_its_writes_never_pairs_new_weights_with_old_metadata(kill_at, tmp_path, monkeypatch):
+    import safetensors.torch
+
+    path = str(tmp_path / "entry")
+    old, new = _seeded_module(0), _seeded_module(1)
+    QuantizationFactory.save_quantized(old, path, "int8", source_param_count=4160, source_identity="old")
+
+    if kill_at == "after_weights":
+        real_save_file = safetensors.torch.save_file
+
+        def save_then_die(*a, **k):
+            real_save_file(*a, **k)
+            raise _Killed
+
+        monkeypatch.setattr(safetensors.torch, "save_file", save_then_die)
+    else:
+        def dump_half_then_die(obj, f, **k):
+            f.write('{"scheme": "int8", ')
+            raise _Killed
+
+        monkeypatch.setattr(json, "dump", dump_half_then_die)
+
+    with pytest.raises(_Killed):
+        QuantizationFactory.save_quantized(new, path, "int8", source_param_count=4160, source_identity="new")
+    monkeypatch.undo()
+
+    # Whatever survives on disk is a whole generation: each identity loads its own weights, or misses.
+    for identity, expected in (("old", old), ("new", new)):
+        loaded = QuantizationFactory.load_quantized(_seeded_module(2), path, "int8", source_identity=identity)
+        if loaded is not None:
+            assert torch.equal(loaded[0].weight.cpu(), expected[0].weight), f"{kill_at}: {identity} got other weights"
+
+    # The next save after the crash publishes a complete entry that hits.
+    QuantizationFactory.save_quantized(new, path, "int8", source_param_count=4160, source_identity="new")
+    loaded = QuantizationFactory.load_quantized(_seeded_module(2), path, "int8", source_identity="new")
+    assert loaded is not None and torch.equal(loaded[0].weight.cpu(), new[0].weight)
+
+
 # ── Config Schema ────────────────────────────────────────────────────────
 
 

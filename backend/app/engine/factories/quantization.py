@@ -396,6 +396,13 @@ class QuantizationFactory:
         if source_identity is not None:
             metadata["source_identity"] = source_identity
 
+        # The metadata is the entry's commit record: withdrawn before the weights change and
+        # published by one atomic replace after them, so a save that dies between its writes
+        # leaves a miss, never new weights beside the old entry's metadata (or the reverse).
+        meta_path = os.path.join(cache_path, "metadata.json")
+        if os.path.exists(meta_path):
+            os.remove(meta_path)
+
         try:
             from safetensors.torch import save_file
             tensors = {k: v.contiguous() for k, v in module.state_dict().items()}
@@ -407,8 +414,10 @@ class QuantizationFactory:
             torch.save(module.state_dict(), os.path.join(cache_path, "model.pt"))
             metadata["format"] = "torch"
 
-        with open(os.path.join(cache_path, "metadata.json"), "w") as f:
+        pending_path = meta_path + ".pending"
+        with open(pending_path, "w") as f:
             json.dump(metadata, f, indent=2)
+        os.replace(pending_path, meta_path)
 
         logger.info(
             "quantized_model_cached",

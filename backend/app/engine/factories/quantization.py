@@ -358,7 +358,11 @@ class QuantizationFactory:
         source_path: str | None = None,
         source_param_count: int | None = None,
         source_signature: dict[str, tuple] | None = None,
+        source_identity: str | None = None,
     ) -> None:
+        """``source_identity``: an optional caller-computed identity of the exact source files
+        (a family whose source folders the mtime/size fingerprint cannot see passes one); stored
+        with the entry, and a load that passes one reuses only an entry carrying the same."""
         if source_signature is not None and not QuantizationFactory.cache_is_loadable(
             source_signature, module
         ):
@@ -389,6 +393,15 @@ class QuantizationFactory:
         fingerprint = QuantizationFactory._get_source_fingerprint(source_path)
         if fingerprint:
             metadata.update(fingerprint)
+        if source_identity is not None:
+            metadata["source_identity"] = source_identity
+
+        # The metadata is the entry's commit record: withdrawn before the weights change and
+        # published by one atomic replace after them, so a save that dies between its writes
+        # leaves a miss, never new weights beside the old entry's metadata (or the reverse).
+        meta_path = os.path.join(cache_path, "metadata.json")
+        if os.path.exists(meta_path):
+            os.remove(meta_path)
 
         try:
             from safetensors.torch import save_file
@@ -401,8 +414,10 @@ class QuantizationFactory:
             torch.save(module.state_dict(), os.path.join(cache_path, "model.pt"))
             metadata["format"] = "torch"
 
-        with open(os.path.join(cache_path, "metadata.json"), "w") as f:
+        pending_path = meta_path + ".pending"
+        with open(pending_path, "w") as f:
             json.dump(metadata, f, indent=2)
+        os.replace(pending_path, meta_path)
 
         logger.info(
             "quantized_model_cached",
@@ -492,7 +507,10 @@ class QuantizationFactory:
         cache_path: str,
         scheme: str,
         source_path: str | None = None,
+        source_identity: str | None = None,
     ) -> nn.Module | None:
+        """The stored quantized ``module``, or None on any miss. With ``source_identity``, an entry
+        stored with another identity, or none, is a miss (see ``save_quantized``)."""
         meta_path = os.path.join(cache_path, "metadata.json")
         if not os.path.exists(meta_path):
             return None
@@ -547,6 +565,13 @@ class QuantizationFactory:
                fingerprint.get("source_size") != metadata.get("source_size"):
                 logger.info("quantized_cache_invalidated", reason="source weights changed")
                 return None
+
+        if source_identity is not None and metadata.get("source_identity") != source_identity:
+            logger.info(
+                "quantized_cache_invalidated", path=cache_path, reason="source identity changed",
+                cached=metadata.get("source_identity"), current=source_identity,
+            )
+            return None
 
         format = metadata.get("format", "torch")
         try:

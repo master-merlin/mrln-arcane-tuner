@@ -52,6 +52,7 @@ ALL_FAMILIES = (
     "ltx2",
     "lumina2",
     "microsoft_lens",
+    "ming_image",
     "minimax_h3",
     "minimax_h3_image",
     "nucleus_image",

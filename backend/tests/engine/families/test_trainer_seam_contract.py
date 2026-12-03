@@ -106,6 +106,11 @@ def _seed_variable_tensor(caps: list[str]) -> dict[str, Any]:
     return {c: torch.randn(_L, _D) for c in caps}
 
 
+def _seed_ming_streams(caps: list[str]) -> dict[str, Any]:
+    """(query[Q,D], direct[Li,D]) — ming_image's two caption streams."""
+    return {c: (torch.randn(_L, _D), torch.randn(_L + 1, _D)) for c in caps}
+
+
 def _seed_tuple2_batched(caps: list[str]) -> dict[str, Any]:
     """(emb[1,L,D], mask[1,L]) — ace_step15's (encoder_hidden_states,
     encoder_attention_mask) cache; batch-dim-1 per entry (each item is
@@ -178,6 +183,14 @@ def _check_teo_k5(out: Any) -> None:
     assert cu.shape == (3,) and int(cu[0]) == 0
 
 
+def _check_ming_conditioning(out: Any) -> None:
+    from app.engine.models.families.ming_image.driver import MingConditioning
+
+    assert isinstance(out, MingConditioning), f"expected MingConditioning, got {type(out)}"
+    assert [tuple(q.shape) for q in out.query] == [(_L, _D)] * 2
+    assert [tuple(d.shape) for d in out.direct] == [(_L + 1, _D)] * 2
+
+
 def _check_list_tensor(out: Any) -> None:
     assert isinstance(out, list) and len(out) == 2, f"expected list[Tensor] len 2, got {type(out)}"
     for t in out:
@@ -244,6 +257,15 @@ FAMILIES: list[FamilySpec] = [
         "app.engine.models.families.moss_image.driver:MossImageDriver",
         "transformer", "transformer",
         encode_kind="teo_emb_mask", encode_seed=_seed_variable_tensor, encode_check=_check_teo_emb_mask,
+    ),
+    FamilySpec(
+        # The cache holds one (query, direct) pair per caption; encode_text returns them per
+        # sample as a MingConditioning (both streams variable-length lists).
+        "ming_image",
+        "app.engine.models.families.ming_image.trainer:MingImageTrainer",
+        "app.engine.models.families.ming_image.driver:MingImageDriver",
+        "model", "model",
+        encode_kind="ming", encode_seed=_seed_ming_streams, encode_check=_check_ming_conditioning,
     ),
     FamilySpec(
         "ideogram4",

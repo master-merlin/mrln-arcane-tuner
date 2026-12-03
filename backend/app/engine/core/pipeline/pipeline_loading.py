@@ -72,6 +72,10 @@ def offload_module_to_cpu(module, *, name: str = "module", log=None) -> None:
 class PipelineLoadingMixin:
     """Model loading, quantization, and component lifecycle management."""
 
+    # A family whose captions are all cached and never re-encoded sets this: its text encoders
+    # are unloaded after the precache whatever ``unload_text_encoder`` says.
+    always_unload_text_encoder: bool = False
+
     # ── Load Model (Phase A — all to CPU) ────────────────────────────────
 
     async def load_model(self):
@@ -174,6 +178,27 @@ class PipelineLoadingMixin:
 
     # ── Quantization ─────────────────────────────────────────────────────
 
+    def _te_source_identity(self, name: str) -> str | None:
+        """An identity of the exact source files of text encoder ``name``, binding its stored
+        quantized version to them, or None (the default: the store's own mtime/size fingerprint
+        of the component folder is the only check, as before)."""
+        return None
+
+    def _resolve_te_quantization(self) -> tuple[str, str]:
+        """``(backend, scheme)`` the text encoders are quantized with: the configured pair after
+        the hardware fallback (``validate_and_fallback``), resolved once per run so quantization
+        and anything keyed by the scheme (a family's caption cache) see the same answer."""
+        resolved = getattr(self, "_te_quantization_resolved", None)
+        if resolved is None:
+            from app.engine.factories.quantization import QuantizationFactory
+
+            resolved = QuantizationFactory.validate_and_fallback(
+                self.config.get("te_quantization", "none"),
+                self.config.get("te_quantization_backend", "auto"),
+            )
+            self._te_quantization_resolved = resolved
+        return resolved
+
     def _quantize_text_encoders(self) -> None:
         """Quantize frozen text encoders (standalone, called before TE caching).
 
@@ -192,14 +217,13 @@ class PipelineLoadingMixin:
         from app.engine.utils.vram_estimator import quantized_te_report
 
         te_quant = self.config.get("te_quantization", "none")
-        te_backend = self.config.get("te_quantization_backend", "auto")
         train_te = self.config.get("train_text_encoder", False)
         store = self.config.get("store_quantized_version", True)
         definition_id = self.definition.id if hasattr(self, "definition") else None
         root_path = getattr(self.loader, "_root_path", None) if hasattr(self, "loader") else None
 
         if te_quant != "none" and not train_te:
-            te_backend, te_quant = QuantizationFactory.validate_and_fallback(te_quant, te_backend)
+            te_backend, te_quant = self._resolve_te_quantization()
             if te_quant == "none":
                 original = self.config.get("te_quantization", "none")
                 if getattr(self, "_log_writer", None):
@@ -212,11 +236,14 @@ class PipelineLoadingMixin:
                     source_path = os.path.join(root_path, name) if root_path else None
                     if source_path and not os.path.exists(source_path):
                         source_path = root_path  # flat layout fallback
+                    source_identity = self._te_source_identity(name) if store else None
 
                     # Try disk cache first
                     if store and definition_id:
                         cache_path = QuantizationFactory.resolve_cache_path(definition_id, name, te_quant)
-                        cached = QuantizationFactory.load_quantized(te, cache_path, te_quant, source_path=source_path)
+                        cached = QuantizationFactory.load_quantized(
+                            te, cache_path, te_quant, source_path=source_path, source_identity=source_identity,
+                        )
                         if cached is not None:
                             self.components[name] = cached
                             setattr(self, name, cached)
@@ -244,6 +271,7 @@ class PipelineLoadingMixin:
                                 source_path=source_path,
                                 source_param_count=source_params,
                                 source_signature=source_sig,
+                                source_identity=source_identity,
                             )
                         except Exception as e:
                             self.logger.warning("quantized_cache_save_failed", name=name, error=str(e))
@@ -391,8 +419,9 @@ class PipelineLoadingMixin:
             return
 
         cache_count = len(getattr(self, "text_cache", {}))
+        unload = self.always_unload_text_encoder or self.config.get("unload_text_encoder", False)
 
-        if self.config.get("unload_text_encoder", False):
+        if unload:
             self.logger.info(
                 "unloading_text_encoders",
                 encoders=list(te_dict.keys()),
@@ -441,7 +470,7 @@ class PipelineLoadingMixin:
         torch.cuda.empty_cache()
         self.logger.info("text_encoder_offload_step", step="gc_collect")
         gc.collect()
-        if not self.config.get("unload_text_encoder", False):
+        if not unload:
             # Emitted AFTER the moves it names (it used to precede them).
             self.logger.info(
                 "text_encoders_offloaded_to_cpu",

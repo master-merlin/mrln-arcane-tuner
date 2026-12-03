@@ -49,6 +49,7 @@ D:/AI/huggingface/hub, unless noted):
   zimage            text_encoder     Qwen3ForCausalLM (pinned W2-B)       Qwen3ForCausalLM
   ernie_image       text_encoder     Mistral3Model    (pinned W2-B)       Mistral3Model
   microsoft_lens    text_encoder     GptOssForCausalLM                    GptOssForCausalLM
+  ming_image        connector        Qwen2Model                           Qwen2ForCausalLM (tied)
   ltx2              text_encoder     Gemma3ForConditionalGeneration       Gemma3ForConditionalGeneration
   dreamlite         text_encoder     Qwen3VLForConditionalGeneration      Qwen3VLForConditionalGeneration
   ideogram4         text_encoder     Qwen3VLForConditionalGeneration      Qwen3VLForConditionalGeneration*
@@ -170,6 +171,15 @@ def _qwen3_causal():
         vocab_size=64, hidden_size=16, intermediate_size=32, num_hidden_layers=1,
         num_attention_heads=2, num_key_value_heads=1, head_dim=8,
         max_position_embeddings=32, tie_word_embeddings=True))
+
+
+def _qwen2_causal():
+    # Ming-Image's connector/ checkpoint: Qwen2ForCausalLM, tie_word_embeddings true.
+    from transformers import Qwen2Config, Qwen2ForCausalLM
+    return Qwen2ForCausalLM(Qwen2Config(
+        vocab_size=64, hidden_size=16, intermediate_size=32, num_hidden_layers=1,
+        num_attention_heads=2, num_key_value_heads=1, max_position_embeddings=32,
+        tie_word_embeddings=True))
 
 
 def _mistral3_model():
@@ -340,6 +350,7 @@ _BUILDERS = {
     "UMT5EncoderModel": _umt5_encoder,
     "Qwen3Model": _qwen3_model,
     "Qwen3ForCausalLM": _qwen3_causal,
+    "Qwen2ForCausalLM": _qwen2_causal,
     "Mistral3Model": _mistral3_model,
     "GptOssForCausalLM": _gpt_oss_causal,
     "Gemma3ForConditionalGeneration": _gemma3_conditional,
@@ -473,6 +484,11 @@ CASES: list[_Case] = [
     # visual towers; research §1.5), declared by its concrete class, never an Auto* mapping.
     _Case("moss_image", _m("moss_image"), "MossImageLoader", "text_encoder",
           "transformers.Qwen3_5Model", "Qwen3_5Model"),
+    # ming_image: the caption LLM is a vendored port (not transformers-backed); the
+    # transformers part is the Qwen2 connector, whose checkpoint is a tied Qwen2ForCausalLM
+    # read as its bare Qwen2Model (only last_hidden_state is consumed).
+    _Case("ming_image", _m("ming_image"), "MingImageLoader", "connector",
+          "transformers.Qwen2Model", "Qwen2ForCausalLM"),
 ]
 
 # Families that have a loader.py but no standalone-TE loading contract.

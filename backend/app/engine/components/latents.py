@@ -110,6 +110,20 @@ class LatentManager:
             chunk_td = arch.get("video.vae_temporal")
             self._temporal_downscale = int(chunk_td) if chunk_td else None
 
+        # Declared VAE input (Ming-Image: an RGBA VAE). Absent -> None: the batch reaches the VAE
+        # as it comes. 4 -> an RGB batch gets an opaque alpha channel appended.
+        channels = arch.get("vae.input_channels")
+        if channels is not None and int(channels) not in (3, 4):
+            raise ValueError(f"vae.input_channels must be 3 or 4, got {channels!r}")
+        self._vae_input_channels = int(channels) if channels is not None else None
+
+        # Declared posterior use. Absent -> the per-VAE rule below; "mode" -> the posterior's mode
+        # (deterministic), then the scalar (z - shift) * scaling.
+        sampling = arch.get("vae.latent_sampling")
+        if sampling is not None and sampling != "mode":
+            raise ValueError(f"vae.latent_sampling must be 'mode' when declared, got {sampling!r}")
+        self._latent_sampling = sampling
+
         logger.debug(
             "latent_manager_init",
             scaling_factor=self.scaling_factor,
@@ -432,6 +446,8 @@ class LatentManager:
         self.vae.to(self.device)
 
         images = image_batch.to(self.device, dtype=self.vae.dtype)
+        if self._vae_input_channels is not None:
+            images = self._match_input_channels(images)
 
         # Distinguish two 5D regimes:
         #  - a STILL image fed to a video-style VAE → we unsqueeze a dummy
@@ -473,7 +489,10 @@ class LatentManager:
                     #   z = scaling_factor * (sample - shift_factor)
                     # When shift_factor is 0/None this reduces to the original
                     # formula: z = sample * scaling_factor.
-                    latents = encoded.latent_dist.sample()
+                    # A definition declaring vae.latent_sampling: mode takes the
+                    # posterior's mode instead of a draw (Ming-Image).
+                    dist = encoded.latent_dist
+                    latents = dist.mode() if self._latent_sampling == "mode" else dist.sample()
                     shift = getattr(self.vae.config, "shift_factor", None) or 0.0
                     latents = self.scaling_factor * (latents - shift)
             elif hasattr(encoded, "latents"):
@@ -517,6 +536,20 @@ class LatentManager:
             )
 
         return latents
+
+    def _match_input_channels(self, images: torch.Tensor) -> torch.Tensor:
+        """Give the batch the declared channel count (dim 1 of ``[B, C, ...]``): a 3-channel
+        batch for a 4-channel VAE gets an opaque alpha (+1.0, the [-1, 1] value of 255)."""
+        want = self._vae_input_channels
+        have = images.shape[1]
+        if have == want:
+            return images
+        if have == 3 and want == 4:
+            alpha = torch.ones_like(images[:, :1])
+            return torch.cat([images, alpha], dim=1)
+        raise ValueError(
+            f"image batch has {have} channels; the VAE declares vae.input_channels={want}",
+        )
 
     @staticmethod
     def _fname_for(

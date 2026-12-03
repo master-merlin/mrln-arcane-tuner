@@ -183,6 +183,7 @@ _INCOMPLETE_REASONS: dict[str, str] = {
     "k5-t2v-lite-sft-5s": "te and te2 state hidden_size only, no vocab_size",
     "krea2-turbo": "te.* states the class and layer selection only, no dims",
     "longcat-image-base": "te.* states hidden_size but no vocab_size",
+    "ming-image-0.2-design": "te.* states the projector's layer set and widths only; the encoder is a vendored port",
     "moss-image-sft": "te.* states loader keys only, no dims",
     "wan2.1-t2v-1.3b": "te.* states loader keys only, no dims",
     "wan2.2-i2v-a14b": "te.* states loader keys only, no dims",
@@ -347,7 +348,7 @@ def test_a_listed_definition_is_refused_at_every_scheme(rel, scheme):
 
 
 def test_every_registered_definition_is_priced_listed_or_has_no_encoder():
-    assert len(_DEFS) == 59
+    assert len(_DEFS) == 60
     priced = set(_priced())
     listed = set(_listed())
     no_encoder = {rel for rel, defn in _DEFS.items() if _full_te_mb(defn) <= 0}

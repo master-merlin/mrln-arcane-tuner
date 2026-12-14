@@ -33,21 +33,19 @@ progress payloads is empty for a guarded download. Aggregate bytes/percent
 still work correctly because those come from polling the filesystem
 (``_on_disk_bytes``), not from tqdm state.
 
-XET FINDING (checked against the installed ``hf_xet`` package + the
-``huggingface_hub`` 0.36 source): ``hf_xet``'s in-flight chunks are written to
-the SAME ``<blob>.incomplete`` path inside the repo's ``blobs/`` dir as the
-classic HTTP downloader —
-``huggingface_hub.file_download.xet_get`` receives
-``incomplete_path=Path(blob_path + ".incomplete")`` from the exact same
-caller as the classic ``http_get`` path (see ``file_download.py`` around the
-``_get_metadata_or_catch_error`` call sites). The stall watchdog's on-disk
-probe (which scans ``blobs/``) therefore observes xet growth too — no need to
-force ``HF_HUB_DISABLE_XET=1``. As a structural belt-and-braces for xet's
-UNVERIFIED write pattern (if it preallocates the destination and fills it
-with positional writes, the directory's byte total would freeze at the full
-size immediately), the default probe's signature also includes the newest
-blob mtime — same-size writes still register as activity (see
-``_newest_mtime`` / ``_dir_signature``).
+XET FINDING (checked against ``huggingface_hub`` 1.33.0 + ``hf_xet`` 1.8.0;
+an earlier note checked against hub 0.36 no longer holds): the final file
+still lands in the repo's ``blobs/`` dir — ``_download_to_tmp_and_move``
+hands both ``xet_get`` and ``http_get`` a per-process
+``<blob>.<random8hex>.incomplete`` path there — but hf_xet first fetches and
+caches chunks and shards under its own cache dir
+(``huggingface_hub.constants.HF_XET_CACHE``: ``$HF_XET_CACHE``, else
+``$HF_HOME/xet``), and for minutes at a time nothing reaches ``blobs/``. A
+probe that scans only ``blobs/`` killed healthy MOSS-Image-Base downloads
+3/3. The default probe therefore also takes a recursive signature of the xet
+cache (``_tree_signature``) — no need to force ``HF_HUB_DISABLE_XET=1``. The
+repo part keeps the newest blob mtime (``_newest_mtime`` /
+``_dir_signature``) so same-size positional writes still count as activity.
 
 Design: ``spawn_fn`` / ``probe_bytes_fn`` / ``poll_interval_s`` / ``clock``
 are all injectable with production defaults, so tests exercise the
@@ -233,19 +231,53 @@ def _dir_signature(repo_cache_dir: Optional[str]) -> tuple[int, float]:
     return (_on_disk_bytes(repo_cache_dir), _newest_mtime(repo_cache_dir))
 
 
+def _xet_cache_dir() -> Optional[str]:
+    """hf_xet's own cache dir (``huggingface_hub.constants.HF_XET_CACHE``:
+    ``$HF_XET_CACHE``, else ``$HF_HOME/xet``), read at call time, or None."""
+    try:
+        from huggingface_hub import constants
+
+        return constants.HF_XET_CACHE
+    except Exception:
+        return None
+
+
+def _tree_signature(root: Optional[str]) -> tuple[int, int, float]:
+    """``(file count, bytes, newest mtime)`` of every file under *root*,
+    recursively; ``(0, 0, 0.0)`` when it is missing. hf_xet nests its chunk
+    and shard caches in subdirectories, so a flat scan would miss them."""
+    count, total, newest = 0, 0, 0.0
+    if not root:
+        return count, total, newest
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for name in filenames:
+            try:
+                st = os.stat(os.path.join(dirpath, name))
+            except OSError:
+                continue
+            count += 1
+            total += st.st_size
+            newest = max(newest, st.st_mtime)
+    return count, total, newest
+
+
 def _make_default_probe(repo_id: str) -> Callable[[], object]:
     """Build the production 'cache-dir prober' for *repo_id*.
 
-    Returns the composite ``_dir_signature`` (on-disk bytes reused from the
-    download-progress poller + newest blob mtime); the watchdog only ever
-    compares consecutive probe values for equality, so any equatable return
-    type works — tests inject plain byte-count probes."""
+    Returns the repo's ``_dir_signature`` (on-disk bytes reused from the
+    download-progress poller + newest blob mtime) together with the xet
+    cache's ``_tree_signature``; the watchdog only ever compares consecutive
+    probe values for equality, so any equatable return type works — tests
+    inject plain byte-count probes. The xet cache is shared by every repo,
+    so another process's xet download also reads as activity here: a missed
+    stall costs one more timeout, a false one kills a healthy download."""
     from app.api.events.download_progress import _repo_cache_dir
 
     cache_dir = _repo_cache_dir(repo_id)
+    xet_dir = _xet_cache_dir()
 
-    def _probe() -> tuple[int, float]:
-        return _dir_signature(cache_dir)
+    def _probe() -> tuple[tuple[int, float], tuple[int, int, float]]:
+        return _dir_signature(cache_dir), _tree_signature(xet_dir)
 
     return _probe
 
@@ -357,13 +389,14 @@ def download_with_stall_guard(
     process (``hf_fetch_worker``) so a wedged transfer CAN be aborted —
     Python threads cannot be killed, so an in-process call is un-abortable.
     Polls an on-disk progress signature (``probe_bytes_fn`` — by default
-    ``(bytes, newest blob mtime)``; ANY change counts as activity, covering
-    growth, etag-restart shrinks, and same-size preallocated writes); a
-    child with no on-disk activity for ``stall_timeout_s`` is killed and the
-    attempt retried (up to ``max_attempts``, with a short backoff between
-    attempts). A killed attempt loses only the in-flight chunk — the next
-    attempt's ``snapshot_download``/``hf_hub_download`` re-checks etags and
-    resumes from partial blobs (the cache self-heals across attempts).
+    the repo's ``(bytes, newest blob mtime)`` plus a signature of the xet
+    cache; ANY change counts as activity, covering growth, etag-restart
+    shrinks, and same-size preallocated writes); a child with no on-disk
+    activity for ``stall_timeout_s`` is killed and the attempt retried (up
+    to ``max_attempts``, with a short backoff between attempts). A killed
+    attempt's in-flight ``.incomplete`` files are not resumable in hub 1.x;
+    completed blobs and the xet chunk cache are kept and reused by the
+    next attempt.
 
     ``stall_timeout_s`` / ``max_attempts`` default from the
     ``MRLN_HF_STALL_TIMEOUT_S`` / ``MRLN_HF_DOWNLOAD_ATTEMPTS`` env vars (read

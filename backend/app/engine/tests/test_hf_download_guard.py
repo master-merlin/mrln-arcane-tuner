@@ -127,6 +127,53 @@ def size_of(path):
     return lambda: path.stat().st_size if path.exists() else 0
 
 
+def point_caches_at(tmp_path, monkeypatch):
+    """Point the hub cache and the xet cache at fresh dirs under ``tmp_path``."""
+    from huggingface_hub import constants
+
+    hub_cache, xet_cache = tmp_path / "hub", tmp_path / "xet"
+    hub_cache.mkdir()
+    xet_cache.mkdir()
+    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(hub_cache))
+    monkeypatch.setattr(constants, "HF_XET_CACHE", str(xet_cache))
+    return hub_cache, xet_cache
+
+
+class TestDefaultProbeSignature:
+    def test_xet_cache_new_file_changes_signature(self, tmp_path, monkeypatch):
+        _, xet_cache = point_caches_at(tmp_path, monkeypatch)
+        from app.engine.utils.hf_download_guard import _make_default_probe
+
+        probe = _make_default_probe("org/sig-repo")
+        before = probe()
+        nested = xet_cache / "chunk-cache" / "0f"
+        nested.mkdir(parents=True)
+        (nested / "chunk0").write_bytes(b"c" * 128)
+        assert probe() != before
+
+    def test_xet_cache_same_size_touch_changes_signature(self, tmp_path, monkeypatch):
+        _, xet_cache = point_caches_at(tmp_path, monkeypatch)
+        from app.engine.utils.hf_download_guard import _make_default_probe
+
+        nested = xet_cache / "shard-cache"
+        nested.mkdir()
+        shard = nested / "shard0"
+        shard.write_bytes(b"\0" * 256)
+        probe = _make_default_probe("org/sig-repo")
+        before = probe()
+        t = os.stat(shard).st_mtime
+        os.utime(shard, (t + 5, t + 5))
+        assert probe() != before
+
+    def test_unchanged_caches_keep_signature(self, tmp_path, monkeypatch):
+        _, xet_cache = point_caches_at(tmp_path, monkeypatch)
+        from app.engine.utils.hf_download_guard import _make_default_probe
+
+        (xet_cache / "chunk0").write_bytes(b"c" * 128)
+        probe = _make_default_probe("org/sig-repo")
+        assert probe() == probe()
+
+
 class TestDownloadWithStallGuard:
     def test_stalled_child_killed_and_retried_then_raises(self):
         """A child that sleeps forever and writes nothing is killed after
@@ -401,6 +448,44 @@ class TestDownloadWithStallGuard:
 
         assert result == "/resolved/prealloc-path"
         assert len(children.procs) == 1, "same-size mtime touches must reset the timer"
+
+    def test_xet_cache_only_writer_not_killed(self, tmp_path, monkeypatch):
+        """With huggingface_hub 1.x, hf_xet works under its own cache dir
+        (``constants.HF_XET_CACHE``) for long stretches while nothing reaches
+        the repo's ``blobs/``. The default probe must count that activity: a
+        download writing only there, for far longer than the stall timeout,
+        must not be killed."""
+        hub_cache, xet_cache = point_caches_at(tmp_path, monkeypatch)
+        from app.engine.utils.hf_download_guard import _make_default_probe
+
+        chunks = xet_cache / "chunk-cache" / "ab"
+        chunks.mkdir(parents=True)
+        done, clock = tmp_path / "done", StepClock()
+
+        def write_chunk(i):
+            return lambda: (chunks / f"chunk{i}").write_bytes(b"c" * 64)
+
+        steps = [None] + [step for i in range(10) for step in (write_chunk(i), None)]
+        children = Children(lambda attempt: waiting_child(done, "/resolved/xet-path"))
+        try:
+            result = download_with_stall_guard(
+                repo_id="org/xet-repo",
+                stall_timeout_s=0.3,
+                max_attempts=2,
+                backoff_s=(0.01,),
+                poll_interval_s=0.01,
+                clock=clock,
+                spawn_fn=children,
+                probe_bytes_fn=scripted_probe(
+                    clock, steps, _make_default_probe("org/xet-repo"), done, dt=0.1,
+                ),
+            )
+        finally:
+            children.kill_all()
+
+        assert result == "/resolved/xet-path"
+        assert len(children.procs) == 1, "xet-cache writes must reset the stall timer"
+        assert not (hub_cache / "models--org--xet-repo").exists()
 
     def test_nonzero_exit_error_propagated_and_retried(self):
         """A child that exits nonzero with a stderr message is retried up to

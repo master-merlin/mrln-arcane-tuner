@@ -47,6 +47,14 @@ cache (``_tree_signature``) — no need to force ``HF_HUB_DISABLE_XET=1``. The
 repo part keeps the newest blob mtime (``_newest_mtime`` /
 ``_dir_signature``) so same-size positional writes still count as activity.
 
+PARTIALS (hub 1.x): the random suffix means a new attempt never resumes an
+earlier attempt's ``.incomplete`` file, and hub deletes it only in a
+``finally`` that a killed child never runs. After a stall kill the guard
+removes the ``.incomplete`` files that attempt created
+(``_remove_new_partials``); a pre-existing one (another process's, or one
+from before the guard ran) is left alone. What survives a kill is the
+completed blobs and the xet chunk cache, which the next attempt reuses.
+
 Design: ``spawn_fn`` / ``probe_bytes_fn`` / ``poll_interval_s`` / ``clock``
 are all injectable with production defaults, so tests exercise the
 retry/stall state machine against real (but tiny) child processes instead of
@@ -282,6 +290,30 @@ def _make_default_probe(repo_id: str) -> Callable[[], object]:
     return _probe
 
 
+def _partials(repo_cache_dir: Optional[str]) -> set[str]:
+    """Names of the ``*.incomplete`` files in the repo's ``blobs/`` dir."""
+    if not repo_cache_dir:
+        return set()
+    try:
+        with os.scandir(os.path.join(repo_cache_dir, "blobs")) as it:
+            return {e.name for e in it if e.name.endswith(".incomplete")}
+    except OSError:
+        return set()
+
+
+def _remove_new_partials(repo_cache_dir: Optional[str], before: set[str]) -> None:
+    """Remove the ``*.incomplete`` files a killed attempt left behind: those
+    in ``blobs/`` now that were not there before it started. Complete blobs
+    and partials that predate the attempt are never touched. A file that
+    cannot be removed (still open elsewhere) is logged and left."""
+    for name in sorted(_partials(repo_cache_dir) - before):
+        path = os.path.join(repo_cache_dir or "", "blobs", name)
+        try:
+            os.remove(path)
+        except OSError as exc:
+            logger.warning("hf_guarded_download_partial_kept", path=path, error=str(exc))
+
+
 # Pipe draining and child killing are shared with the ffmpeg runner, which has
 # the identical deadlock exposure — see app/core/proc_utils.py for why an
 # undrained pipe wedges the parent. WHY IT MATTERS HERE SPECIFICALLY: a chatty
@@ -418,6 +450,9 @@ def download_with_stall_guard(
 
     spawn = spawn_fn or _make_default_spawn(repo_id, filename, revision)
     probe = probe_bytes_fn or _make_default_probe(repo_id)
+    from app.api.events.download_progress import _repo_cache_dir
+
+    repo_dir = _repo_cache_dir(repo_id)
 
     last_reason = "error"
     last_detail = ""
@@ -426,12 +461,15 @@ def download_with_stall_guard(
             "hf_guarded_download_attempt", repo=repo_id, filename=filename,
             attempt=attempt, max_attempts=attempts_total,
         )
+        partials_before = _partials(repo_dir)
         outcome = _run_one_attempt(
             spawn=spawn, probe=probe, stall_timeout_s=timeout,
             poll_interval_s=poll_interval_s, clock=clock,
         )
         if outcome.ok:
             return outcome.path  # type: ignore[return-value]
+        if outcome.reason == "stalled":
+            _remove_new_partials(repo_dir, partials_before)
 
         last_reason, last_detail = outcome.reason, outcome.detail
         logger.warning(
@@ -448,7 +486,8 @@ def download_with_stall_guard(
         raise RuntimeError(
             f"HF download stalled: no progress for {timeout:.0f}s on attempt "
             f"{attempts_total}/{attempts_total} for '{repo_id}' — check "
-            "network/proxy; partial cache is preserved and resumes on retry"
+            "network/proxy; completed files and the xet chunk cache are kept "
+            "for the next try"
         )
     raise RuntimeError(
         f"HF download failed for '{repo_id}' after {attempts_total} attempts: "

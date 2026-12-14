@@ -487,6 +487,58 @@ class TestDownloadWithStallGuard:
         assert len(children.procs) == 1, "xet-cache writes must reset the stall timer"
         assert not (hub_cache / "models--org--xet-repo").exists()
 
+    def test_killed_attempt_partials_removed_others_kept(self, tmp_path, monkeypatch):
+        """hub 1.x names each attempt's partial ``<blob>.<random8hex>.incomplete``
+        and never resumes it, and a killed child never runs hub's own
+        cleanup. After a stall kill the guard removes the partials that
+        attempt created, and only those: complete blobs and partials that
+        existed before the attempt stay."""
+        hub_cache, _ = point_caches_at(tmp_path, monkeypatch)
+        blobs = hub_cache / "models--org--partials-repo" / "blobs"
+        blobs.mkdir(parents=True)
+        complete = blobs / "aaaa"
+        complete.write_bytes(b"done")
+        foreign = blobs / "bbbb.11111111.incomplete"
+        foreign.write_bytes(b"other process")
+        clock = StepClock()
+        silent = Children(lambda attempt: (
+            "import sys, time\n"
+            f"time.sleep({CHILD_WALL_DEADLINE_S})\n"
+            f"sys.exit({WATCHDOG_EXIT})\n"
+        ))
+        created = []
+
+        def spawn():
+            proc = silent()
+            partial = blobs / f"cccc.{len(silent.procs):08x}.incomplete"
+            partial.write_bytes(b"half")  # what the child wrote before it stalled
+            created.append(partial)
+            return proc
+
+        def probe():
+            clock.advance(0.05)
+            return 0
+
+        try:
+            with pytest.raises(RuntimeError):
+                download_with_stall_guard(
+                    repo_id="org/partials-repo",
+                    stall_timeout_s=0.15,
+                    max_attempts=2,
+                    backoff_s=(0.01,),
+                    poll_interval_s=0.01,
+                    clock=clock,
+                    spawn_fn=spawn,
+                    probe_bytes_fn=probe,
+                )
+        finally:
+            silent.kill_all()
+
+        assert len(created) == 2
+        assert [p for p in created if p.exists()] == []
+        assert complete.read_bytes() == b"done"
+        assert foreign.read_bytes() == b"other process"
+
     def test_nonzero_exit_error_propagated_and_retried(self):
         """A child that exits nonzero with a stderr message is retried up to
         max_attempts; the final RuntimeError includes the stderr detail."""

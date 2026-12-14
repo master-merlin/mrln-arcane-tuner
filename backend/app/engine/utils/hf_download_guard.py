@@ -51,8 +51,11 @@ PARTIALS (hub 1.x): the random suffix means a new attempt never resumes an
 earlier attempt's ``.incomplete`` file, and hub deletes it only in a
 ``finally`` that a killed child never runs. After a stall kill the guard
 removes the ``.incomplete`` files that attempt created
-(``_remove_new_partials``); a pre-existing one (another process's, or one
-from before the guard ran) is left alone. What survives a kill is the
+(``_remove_new_partials``); a pre-existing one (from before the attempt
+started) is left alone. A partial another process created DURING the attempt
+is indistinguishable by name and is removed too; that is accepted because a
+stall kill only fires after nothing in ``blobs/`` changed for the whole stall
+window, so such a writer has been idle that long as well. What survives a kill is the
 completed blobs and the xet chunk cache, which the next attempt reuses.
 
 Design: ``spawn_fn`` / ``probe_bytes_fn`` / ``poll_interval_s`` / ``clock``
@@ -304,8 +307,11 @@ def _partials(repo_cache_dir: Optional[str]) -> set[str]:
 def _remove_new_partials(repo_cache_dir: Optional[str], before: set[str]) -> None:
     """Remove the ``*.incomplete`` files a killed attempt left behind: those
     in ``blobs/`` now that were not there before it started. Complete blobs
-    and partials that predate the attempt are never touched. A file that
-    cannot be removed (still open elsewhere) is logged and left."""
+    and partials that predate the attempt are never touched. A partial another
+    process opened during the attempt is removed as well (names can't tell
+    them apart); it has been as idle as the killed child for the whole stall
+    window, or the kill would not have fired. A file that cannot be removed
+    (still open elsewhere) is logged and left."""
     for name in sorted(_partials(repo_cache_dir) - before):
         path = os.path.join(repo_cache_dir or "", "blobs", name)
         try:

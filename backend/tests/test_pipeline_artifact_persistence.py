@@ -61,6 +61,22 @@ def test_record_checkpoint_persists_lora_file_and_size(tmp_path):
     assert data["lora_size_bytes"] == 123
 
 
+def test_record_checkpoint_of_a_dual_expert_save_persists_an_expert_file(tmp_path):
+    # A two-expert saver writes {stem}_high_noise / _low_noise, never the
+    # unsuffixed name the manager records: the row still names a real file.
+    p = _pipeline_skeleton(tmp_path)
+    (tmp_path / "x_000100_high_noise.safetensors").write_bytes(b"h" * 50)
+    (tmp_path / "x_000100_low_noise.safetensors").write_bytes(b"l" * 40)
+    p.checkpoint_manager.last_lora_path = str(tmp_path / "x_000100.safetensors")
+    with patch(
+        "app.core.db.repositories.checkpoint_repo.CheckpointRepository.add"
+    ) as add:
+        p._record_checkpoint(step=100)
+    data = add.call_args[0][0]
+    assert data["lora_file"] == str(tmp_path / "x_000100_high_noise.safetensors")
+    assert data["lora_size_bytes"] == 50
+
+
 def test_record_checkpoint_without_lora_records_nulls(tmp_path):
     p = _pipeline_skeleton(tmp_path)  # last_lora_path stays None
     with patch(

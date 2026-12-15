@@ -654,6 +654,17 @@ def test_a_definition_id_that_is_no_string_is_refused_and_a_stored_one_still_lis
     assert mgr.storage_runs()
 
 
+@pytest.mark.parametrize("field", ["output_dir", "lora_name"])
+@pytest.mark.parametrize("value", [None, 7])
+def test_a_folder_naming_field_that_is_no_text_is_refused(tmp_path, rows, field, value):
+    mgr = JobManager()
+    with pytest.raises(ValueError, match=field):
+        mgr.create_job("flux/dev", {**_config(tmp_path), field: value})
+    job = mgr.create_job("flux/dev", _config(tmp_path))
+    with pytest.raises(ValueError, match=field):
+        mgr.update_job_config(job.id, {**_config(tmp_path), field: value})
+
+
 class _Spun(BaseException):
     """Raised past ``advance_queue``'s own handler once it is plainly looping."""
 

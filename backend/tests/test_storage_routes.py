@@ -602,6 +602,22 @@ def test_apply_checks_the_block_from_the_row(client, mgr, tmp_path, monkeypatch)
     assert _listing(tmp_path) == before
 
 
+@pytest.mark.parametrize("field", ["output_dir", "lora_name", "definition_id"])
+def test_a_stored_null_naming_field_never_breaks_the_list_or_the_detail(client, mgr, tmp_path, monkeypatch, field):
+    """A row stored before the fields were checked lists like a config that
+    leaves the field out."""
+    job = _job(mgr, tmp_path)
+    _fixture(tmp_path, [100])
+    odd = dict(_row_of(job), id="row-only-odd", config={**job.config, field: None})
+    _rows(monkeypatch, _row_of(job), odd)
+    r = client.get("/api/storage/runs")
+    assert r.status_code == 200, r.text
+    mine = [x for x in r.json() if "row-only-odd" in {j["id"] for j in x["jobs"]}]
+    assert mine
+    for run in mine:
+        assert client.get(f"/api/storage/runs/{run['run_id']}").status_code == 200
+
+
 @pytest.mark.parametrize("preset", ["delete_all", "keep_last"])
 @pytest.mark.parametrize("lock", ["payload-check", "open"])
 def test_a_locked_older_state_folder_never_reaches_removal(client, mgr, tmp_path, monkeypatch, preset, lock):

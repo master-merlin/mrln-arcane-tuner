@@ -110,11 +110,16 @@ def _definition_id_of(config: dict) -> str:
 
 
 def _check_naming_fields(config: dict) -> None:
-    """Refuse a ``definition_id`` that is neither missing, null nor text: the
-    launch passes it to the trainer as a command-line argument."""
+    """Refuse a naming field the writers can't use: a ``definition_id`` that
+    is neither missing, null nor text (the launch passes it to the trainer as
+    a command-line argument), and an ``output_dir`` or ``lora_name`` given as
+    anything but text (the trainer joins them into its folder)."""
     value = config.get("definition_id")
     if value is not None and not isinstance(value, str):
         raise ValueError(f"definition_id must be text, not {type(value).__name__}")
+    for field in ("output_dir", "lora_name"):
+        if field in config and not isinstance(config[field], str):
+            raise ValueError(f"{field} must be text, not {type(config[field]).__name__}")
 
 # Training-state folder names a job can resume from (mirrors the saver +
 # the validation regex in job_routes.py). Anchored, so it also blocks path
@@ -2008,7 +2013,10 @@ class JobManager:
         as the default ``"outputs"`` lives there, never under this process's
         CWD (ARCHITECTURE D10.9).
         """
-        output_dir = config.get("output_dir", "outputs")
+        # A stored null is read as left out, any other value as its text, so
+        # a row stored before the field was checked never breaks a listing.
+        value = config.get("output_dir")
+        output_dir = "outputs" if value is None else str(value)
         return output_dir if os.path.isabs(output_dir) else anchored(output_dir)
 
     @staticmethod
@@ -2032,9 +2040,11 @@ class JobManager:
         log ``"untitled"``, the trainer's checkpoints and samples ``"lora"``;
         the launch passes ``"sdxl_base_1.0"`` where this resolver uses ``""``.
         None is renamed (folders on disk carry them), so a cleanup treats the
-        job as using each of them.
+        job as using each of them. A stored null ``lora_name`` counts as left
+        out, beside the ``None`` folder its text names.
         """
-        names = (config["lora_name"],) if "lora_name" in config else _LORA_NAME_DEFAULTS
+        lora = config.get("lora_name")
+        names = (lora,) if lora is not None else _LORA_NAME_DEFAULTS
         ids = (_definition_id_of(config),) if config.get("definition_id") else ("", _LAUNCH_DEFINITION_DEFAULT)
         root = JobManager.output_root_of_config(config)
         dirs = [JobManager.run_dir_of_config(config)]

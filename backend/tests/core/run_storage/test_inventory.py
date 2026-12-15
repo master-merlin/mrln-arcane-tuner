@@ -10,6 +10,7 @@ import pytest
 from app.core.run_storage.inventory import (
     InventoryError,
     JobRef,
+    anchored,
     group_runs,
     manifest_check,
     protected_folders,
@@ -528,6 +529,34 @@ def test_a_linked_training_state_is_never_read(tmp_path, monkeypatch):
 def test_an_unscored_pass_still_counts_for_the_order(tmp_path):
     _metrics(tmp_path / "r", {"step": 100, "mean": 0.5}, {"step": 300, "mean": None}, {"step": 200, "mean": 0.4})
     assert read_validation_records(tmp_path / "r").problem
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_a_recorded_path_keeps_its_parent_steps_for_the_filesystem(tmp_path, monkeypatch, relative):
+    """``..`` after a link is resolved by the filesystem, from the link's
+    target (POSIX): never collapsed against the spelling before it."""
+    from app.core.run_storage import inventory
+
+    monkeypatch.setattr(inventory, "BACKEND_ROOT", tmp_path)
+    spelled = os.path.join("out", "alias", "..", "checkpoint-000100")
+    path = anchored(spelled if relative else str(tmp_path / spelled))
+    assert os.path.join("alias", "..") in path
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows collapses '..' before following a link, like this code")
+def test_a_resume_target_through_a_link_and_a_parent_step_protects_the_real_folder(tmp_path):
+    run = tmp_path / "disk" / "A"
+    _state_dir(run / "checkpoint-000100")
+    _state_dir(run / "checkpoint-000200")
+    (run / "child").mkdir()
+    (tmp_path / "out").mkdir()
+    make_link("symlink_dir", tmp_path / "out" / "alias", run / "child")
+    target = str(tmp_path / "out" / "alias" / ".." / "checkpoint-000100")
+    ref = JobRef("J1", "pending", {"resume_from_checkpoint": target}, 1.0)
+    assert protected_folders(run, scan_run_folder(run, set()), [ref]).get("checkpoint-000100") == "resume"
+    from app.core.job_manager import JobManager
+
+    assert run_key(str(run)) in JobManager._folder_keys({"output_dir": str(tmp_path), "resume_from_checkpoint": target})
 
 
 def test_relative_paths_in_records_are_the_backend_roots(tmp_path, monkeypatch):

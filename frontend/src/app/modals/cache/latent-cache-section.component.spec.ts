@@ -5,24 +5,39 @@
  * must route through the themed confirm modal: purgeCache only fires from the
  * modal's onConfirm callback, never synchronously.
  */
+import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { of } from 'rxjs';
 import { LatentCacheSectionComponent } from './latent-cache-section.component';
 import { OverlayStore } from '../../state/overlay.store';
 import { DatasetService } from '../../services/dataset';
+import { StorageService } from '../../services/storage.service';
 import { ToastService } from '../../services/toast';
+
+/** The storage service's purge notice, as the real one keeps it. */
+function fakeStorage() {
+    const latentPurged = signal<{ dataset: string } | null>(null);
+    return { latentPurged, notifyLatentPurged: (dataset: string) => latentPurged.set({ dataset }) };
+}
 
 function setup(api: Record<string, ReturnType<typeof vi.fn>>, datasetName?: string) {
     TestBed.configureTestingModule({
         providers: [
             OverlayStore,
             { provide: DatasetService, useValue: api },
+            { provide: StorageService, useValue: fakeStorage() },
             { provide: ToastService, useValue: { success: vi.fn(), error: vi.fn(), info: vi.fn() } },
         ],
     });
     TestBed.inject(OverlayStore).openModal('cache', datasetName ? { datasetName } : {});
+    return build(datasetName);
+}
+
+/** A section instance, as the shell builds one (again after a confirm closes). */
+function build(datasetName?: string, pickedDataset?: string) {
     const fixture = TestBed.createComponent(LatentCacheSectionComponent);
     fixture.componentRef.setInput('datasetName', datasetName);
+    fixture.componentRef.setInput('pickedDataset', pickedDataset);
     fixture.detectChanges();
     return fixture;
 }
@@ -84,5 +99,41 @@ describe('LatentCacheSectionComponent — datasets', () => {
         };
         const fixture = setup(api, 'ds1');
         expect(fixture.nativeElement.textContent).toContain('No cache data');
+    });
+});
+
+describe('LatentCacheSectionComponent — the global modal across a confirm', () => {
+    it('the picked dataset survives the confirm and reloads after each of two purges', () => {
+        const api = {
+            listCache: vi.fn().mockReturnValue(of({ cache: {} })),
+            purgeCache: vi.fn().mockReturnValue(of({ deleted: 1, freed_bytes: 10 })),
+            listDatasets: vi.fn().mockReturnValue(of([{ name: 'cached', has_cache: true }])),
+        };
+        const first = setup(api);
+        const overlay = TestBed.inject(OverlayStore);
+        const select = first.nativeElement.querySelector('select') as HTMLSelectElement;
+        select.value = 'cached';
+        select.dispatchEvent(new Event('change'));
+        first.detectChanges();
+        expect((overlay.topModal()?.data as Record<string, unknown>)['latentDataset']).toBe('cached');
+
+        const openSpy = vi.spyOn(overlay, 'openModal');
+        let current = first;
+        for (const round of [1, 2]) {
+            (current.componentInstance as any).purgeAll();
+            const confirm = openSpy.mock.calls.at(-1)![1] as { onConfirm: () => void };
+            // The confirm replaces the section; once it closes the shell builds a new one
+            // from the storage modal's data.
+            overlay.closeModal();
+            current.destroy();
+            const picked = (overlay.topModal()?.data as Record<string, unknown>)['latentDataset'] as string;
+            const live = build(undefined, picked);
+            expect((live.componentInstance as any).activeName()).toBe('cached');
+            const loads = api.listCache.mock.calls.length;
+            confirm.onConfirm();
+            live.detectChanges();
+            expect(api.listCache.mock.calls.length, `round ${round}`).toBe(loads + 1);
+            current = live;
+        }
     });
 });

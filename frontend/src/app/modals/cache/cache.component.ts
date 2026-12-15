@@ -1,5 +1,6 @@
 import { ChangeDetectionStrategy, Component, inject, signal } from '@angular/core';
 import { OverlayStore } from '../../state/overlay.store';
+import { TabsComponent, type TabItem } from '../../ui/tabs/tabs.component';
 import { CheckpointsSectionComponent } from './checkpoints-section.component';
 import { LatentCacheSectionComponent } from './latent-cache-section.component';
 
@@ -9,14 +10,16 @@ interface StorageModalData {
     datasetName?: string;
     datasetId?: string;
     section?: StorageSectionId;
-    /** The run open in the checkpoints section (any job id on it). */
-    runJobId?: string;
+    /** The run open in the checkpoints section (its run id). */
+    runId?: string;
+    /** The dataset picked in the latent section of the global modal. */
+    latentDataset?: string;
 }
 
 /** The modal's sections, in tab order: a new section is one more entry here. */
-export const SECTIONS: readonly { id: StorageSectionId; label: string }[] = [
-    { id: 'latent', label: 'Latent cache' },
-    { id: 'checkpoints', label: 'Checkpoints' },
+export const SECTIONS: readonly TabItem<StorageSectionId>[] = [
+    { value: 'latent', label: 'Latent cache' },
+    { value: 'checkpoints', label: 'Checkpoints' },
 ];
 
 /**
@@ -29,30 +32,24 @@ export const SECTIONS: readonly { id: StorageSectionId; label: string }[] = [
 @Component({
     selector: 'app-modal-cache',
     standalone: true,
-    imports: [LatentCacheSectionComponent, CheckpointsSectionComponent],
+    imports: [LatentCacheSectionComponent, CheckpointsSectionComponent, TabsComponent],
     changeDetection: ChangeDetectionStrategy.OnPush,
     template: `
         <div class="modal-head">
             <div>
                 <div class="eyebrow">STORAGE</div>
                 <div class="modal-title">{{ data.datasetName ? data.datasetName + ' · storage' : 'Storage' }}</div>
-                <div class="seg st-tabs">
-                    @for (s of sections; track s.id) {
-                        <button type="button" [attr.data-section]="s.id"
-                                [class.on]="section() === s.id"
-                                (click)="open(s.id)">{{ s.label }}</button>
-                    }
-                </div>
+                <app-tabs class="st-tabs" [tabs]="sections" [active]="section()" (changed)="open($event)"/>
             </div>
             <button class="icon-btn" type="button" (click)="overlay.closeModal()" aria-label="Close">×</button>
         </div>
 
         @switch (section()) {
             @case ('latent') {
-                <app-latent-cache-section [datasetName]="data.datasetName"/>
+                <app-latent-cache-section [datasetName]="data.datasetName" [pickedDataset]="data.latentDataset"/>
             }
             @case ('checkpoints') {
-                <app-checkpoints-section [datasetName]="data.datasetName" [runJobId]="data.runJobId"/>
+                <app-checkpoints-section [datasetName]="data.datasetName" [runId]="data.runId"/>
             }
         }
     `,
@@ -63,7 +60,7 @@ export const SECTIONS: readonly { id: StorageSectionId; label: string }[] = [
            flex chain and a long list gets CLIPPED instead of scrolling. */
         :host { display: contents; }
         .modal-title { font-size: 16px; font-weight: 700; margin-top: 2px; }
-        .st-tabs { margin-top: 10px; }
+        .st-tabs { display: block; margin-top: 10px; }
     `],
 })
 export class CacheModalComponent {
@@ -71,7 +68,7 @@ export class CacheModalComponent {
     protected readonly sections = SECTIONS;
     protected data: StorageModalData = (this.overlay.topModal()?.data as StorageModalData) ?? {};
     protected section = signal<StorageSectionId>(
-        SECTIONS.some(s => s.id === this.data.section) ? this.data.section! : 'latent',
+        SECTIONS.some(s => s.value === this.data.section) ? this.data.section! : 'latent',
     );
 
     protected open(id: StorageSectionId): void {

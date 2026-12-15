@@ -25,8 +25,8 @@ type HttpError = { status?: number; error?: { detail?: unknown }; message?: stri
 
 /** One request through the single switchMap: a newer one drops an older answer. */
 type Req =
-    | { kind: 'detail'; jobId: string }
-    | { kind: 'preview'; jobId: string; body: CleanupRequest }
+    | { kind: 'detail'; runId: string }
+    | { kind: 'preview'; runId: string; body: CleanupRequest }
     | { kind: 'cancel' };
 
 function errorText(err: HttpError): string {
@@ -39,8 +39,11 @@ function errorText(err: HttpError): string {
  * `{lora_name}_{model}` folder, shared by every job writing there), their
  * checkpoint folders and step weights, and preset cleanup after a preview.
  *
+ * A run is addressed by its run id and shown with its folder path and job
+ * ids: two runs of one name under different output roots stay apart.
+ *
  * The confirm modal destroys this component and builds a new one when it
- * closes, so the open run is kept in the modal data (`runJobId`) and the
+ * closes, so the open run is kept in the modal data (`runId`) and the
  * apply's answer arrives through `StorageService.applied`.
  */
 @Component({
@@ -59,11 +62,11 @@ function errorText(err: HttpError): string {
                     <table class="cp-table">
                         <thead><tr><th>Run</th><th>Model</th><th>Jobs</th><th>Saves</th><th></th></tr></thead>
                         <tbody>
-                            @for (r of runs(); track r.job_id) {
-                                <tr class="cp-row" (click)="openRun(r.job_id)">
-                                    <td class="mono">{{ r.run_name }}</td>
+                            @for (r of runs(); track r.run_id) {
+                                <tr class="cp-row" (click)="openRun(r.run_id)">
+                                    <td class="mono">{{ r.run_name }}<div class="cp-sub cp-path">{{ r.run_dir }}</div></td>
                                     <td class="mono">{{ r.definition_id }}</td>
-                                    <td>{{ r.jobs.length }}</td>
+                                    <td class="mono cp-sub">{{ jobIds(r) }}</td>
                                     <td>{{ r.exists ? r.state_count + ' states · ' + r.weights_count + ' weights' : 'folder missing' }}</td>
                                     <td>@if (r.blocked) { <span class="chip warning" [attr.title]="r.blocked">in use</span> }</td>
                                 </tr>
@@ -76,6 +79,7 @@ function errorText(err: HttpError): string {
                 <div class="cp-head">
                     <button class="btn sm ghost" type="button" (click)="closeRun()">← All runs</button>
                     <span class="mono">{{ d.run_name }}</span>
+                    <span class="mono cp-sub cp-path">{{ d.run_dir }}</span>
                     <span class="mono cp-sub">{{ format(d.bytes) }}</span>
                 </div>
                 @if (d.blocked) {
@@ -91,11 +95,12 @@ function errorText(err: HttpError): string {
                                 <tr [class.cp-doomed]="doomed().has(i.name)">
                                     <td class="mono">{{ i.name }}</td>
                                     <td>{{ i.kind === 'state' ? 'resume state' : 'weights' }}</td>
-                                    <td class="mono">{{ i.link ? '—' : format(i.bytes) }}</td>
+                                    <td class="mono">{{ i.link || i.problem ? '—' : format(i.bytes) }}</td>
                                     <td class="mono">{{ i.score !== null ? i.score + ' @ ' + i.score_step : '' }}</td>
                                     <td>
                                         @if (i.resume) { <span class="chip success">resume</span> }
                                         @if (i.link) { <span class="chip warning">link</span> }
+                                        @if (i.problem) { <span class="chip warning" [attr.title]="i.problem">{{ i.problem }}</span> }
                                     </td>
                                 </tr>
                             }
@@ -121,6 +126,13 @@ function errorText(err: HttpError): string {
                             } @else {
                                 <div>Deletes {{ p.delete.length }} item{{ p.delete.length === 1 ? '' : 's' }}. Frees {{ format(p.bytes_freed) }}</div>
                                 <div class="mono cp-sub">{{ deleteNames(p) }}</div>
+                            }
+                            @if (keptForAReason(p).length) {
+                                <div class="cp-kept cp-sub">Kept:
+                                    @for (k of keptForAReason(p); track k.name) {
+                                        <div class="mono">{{ k.name }} — {{ k.reason }}</div>
+                                    }
+                                </div>
                             }
                         </div>
                     }
@@ -151,6 +163,7 @@ function errorText(err: HttpError): string {
         .cp-doomed td { color: var(--color-danger); text-decoration: line-through; }
         .cp-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
         .cp-sub { font-size: 11px; color: var(--color-text-muted); }
+        .cp-path { overflow-wrap: anywhere; }
         .cp-blocked { display: flex; align-items: center; gap: 8px; padding: 8px 10px; margin-bottom: 10px;
                       border: 1px solid var(--color-warning); border-radius: 4px; font-size: 12px; }
         .cp-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
@@ -161,7 +174,8 @@ function errorText(err: HttpError): string {
 })
 export class CheckpointsSectionComponent implements OnInit {
     readonly datasetName = input<string | undefined>(undefined);
-    readonly runJobId = input<string | undefined>(undefined);
+    /** The run open before a confirm rebuilt the modal (modal data `runId`). */
+    readonly runId = input<string | undefined>(undefined);
 
     protected overlay = inject(OverlayStore);
     private storage = inject(StorageService);
@@ -200,15 +214,15 @@ export class CheckpointsSectionComponent implements OnInit {
 
     ngOnInit(): void {
         this.loadRuns();
-        const jobId = this.runJobId();
-        if (jobId) this.openRun(jobId);
+        const runId = this.runId();
+        if (runId) this.openRun(runId);
     }
 
     private send(req: Req): Observable<{ req: Req; res: unknown }> {
         if (req.kind === 'cancel') return EMPTY;
         const call: Observable<unknown> = req.kind === 'detail'
-            ? this.storage.getRun(req.jobId)
-            : this.storage.cleanupRun(req.jobId, req.body);
+            ? this.storage.getRun(req.runId)
+            : this.storage.cleanupRun(req.runId, req.body);
         return call.pipe(
             map(res => ({ req, res })),
             catchError((err: HttpError) => {
@@ -238,18 +252,18 @@ export class CheckpointsSectionComponent implements OnInit {
         }
     }
 
-    protected openRun(jobId: string): void {
-        this.openId = jobId;
+    protected openRun(runId: string): void {
+        this.openId = runId;
         this.plan.set(null);
-        this.overlay.patchModalData({ runJobId: jobId });
-        this.requests.next({ kind: 'detail', jobId });
+        this.overlay.patchModalData({ runId });
+        this.requests.next({ kind: 'detail', runId });
     }
 
     protected closeRun(): void {
         this.openId = null;
         this.detail.set(null);
         this.plan.set(null);
-        this.overlay.patchModalData({ runJobId: undefined });
+        this.overlay.patchModalData({ runId: undefined });
         this.requests.next({ kind: 'cancel' });
     }
 
@@ -284,13 +298,14 @@ export class CheckpointsSectionComponent implements OnInit {
     protected preview(): void {
         if (!this.openId) return;
         this.plan.set(null);
-        this.requests.next({ kind: 'preview', jobId: this.openId, body: this.body() });
+        this.requests.next({ kind: 'preview', runId: this.openId, body: this.body() });
     }
 
     protected confirmDelete(): void {
         const plan = this.plan();
-        const jobId = this.openId;
-        if (!plan || !jobId) return;
+        const runId = this.openId;
+        const runDir = this.detail()?.run_dir ?? '';
+        if (!plan || !runId) return;
         const body: CleanupRequest = {
             ...this.body(),
             dry_run: false,
@@ -300,16 +315,17 @@ export class CheckpointsSectionComponent implements OnInit {
         const n = plan.delete.length;
         this.overlay.openModal('confirm', {
             title: 'Delete checkpoints?',
-            message: `${n} item${n === 1 ? '' : 's'} (${formatBytes(plan.bytes_freed)}) will be deleted. This cannot be undone.`,
+            message: `${n} item${n === 1 ? '' : 's'} (${formatBytes(plan.bytes_freed)}) in ${runDir} `
+                + 'will be deleted. This cannot be undone.',
             confirmLabel: 'Delete',
             destructive: true,
-            onConfirm: () => this.apply(jobId, body),
+            onConfirm: () => this.apply(runId, body),
         });
     }
 
     /** Runs from the confirm's callback: this instance may be gone by then. */
-    private apply(jobId: string, body: CleanupRequest): void {
-        this.storage.apply(jobId, body).subscribe({
+    private apply(runId: string, body: CleanupRequest): void {
+        this.storage.apply(runId, body).subscribe({
             next: res => {
                 const done = res.results.filter(r => r.deleted).length;
                 this.toast.success(`Deleted ${done} item${done === 1 ? '' : 's'}, freed ${formatBytes(res.bytes_freed)}.`);
@@ -333,5 +349,14 @@ export class CheckpointsSectionComponent implements OnInit {
 
     protected deleteNames(p: CleanupResult): string {
         return p.delete.map(d => d.name).join(', ');
+    }
+
+    /** Kept items whose reason is more than the preset's choice (resume, link, a problem). */
+    protected keptForAReason(p: CleanupResult): { name: string; reason: string }[] {
+        return p.keep.filter(k => k.reason !== 'preset');
+    }
+
+    protected jobIds(r: StorageRun): string {
+        return r.jobs.map(j => j.id).join(', ');
     }
 }

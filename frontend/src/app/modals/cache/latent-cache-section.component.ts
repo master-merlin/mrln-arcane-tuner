@@ -1,6 +1,7 @@
-import { ChangeDetectionStrategy, Component, OnInit, computed, inject, input, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, OnInit, computed, effect, inject, input, signal } from '@angular/core';
 import { IcoComponent } from '../../icons/ico.component';
 import { DatasetService } from '../../services/dataset';
+import { StorageService } from '../../services/storage.service';
 import { ToastService } from '../../services/toast';
 import { OverlayStore } from '../../state/overlay.store';
 
@@ -36,6 +37,12 @@ const TONES = ['brand', 'success', 'violet', 'teal', 'warning'];
  *
  * Opened without a dataset (the Datasets header's Storage button), it offers
  * the datasets that have a cache and loads the one picked.
+ *
+ * A purge's confirm modal replaces the storage modal and builds it again when
+ * it closes, so this instance does not live to see the answer: the pick is
+ * kept in the modal data (`latentDataset`, read back through `pickedDataset`)
+ * and the answer comes through `StorageService.latentPurged`, a new object per
+ * purge, which the live instance showing that dataset reloads on.
  */
 @Component({
     selector: 'app-latent-cache-section',
@@ -206,10 +213,14 @@ const TONES = ['brand', 'success', 'violet', 'teal', 'warning'];
 })
 export class LatentCacheSectionComponent implements OnInit {
     readonly datasetName = input<string | undefined>(undefined);
+    /** The dataset picked before a confirm rebuilt the modal (modal data `latentDataset`). */
+    readonly pickedDataset = input<string | undefined>(undefined);
 
     protected overlay = inject(OverlayStore);
     private datasetsApi = inject(DatasetService);
+    private storage = inject(StorageService);
     private toast = inject(ToastService);
+    private seenPurge = this.storage.latentPurged();
 
     protected loading = signal(false);
     protected purging = signal<string | null>(null);
@@ -219,10 +230,24 @@ export class LatentCacheSectionComponent implements OnInit {
     protected chosen = signal<string | null>(null);
     protected activeName = computed(() => this.datasetName() || this.chosen());
 
+    constructor() {
+        effect(() => {
+            const purged = this.storage.latentPurged();
+            if (!purged || purged === this.seenPurge) return;
+            this.seenPurge = purged;
+            if (purged.dataset === this.activeName()) this.load();
+        });
+    }
+
     ngOnInit(): void {
         if (this.datasetName()) {
             this.load();
             return;
+        }
+        const picked = this.pickedDataset();
+        if (picked) {
+            this.chosen.set(picked);
+            this.load();
         }
         this.datasetsApi.listDatasets().subscribe({
             next: list => this.cachedDatasets.set(list.filter(d => d.has_cache).map(d => d.name)),
@@ -233,6 +258,7 @@ export class LatentCacheSectionComponent implements OnInit {
 
     protected choose(name: string): void {
         this.chosen.set(name || null);
+        this.overlay.patchModalData({ latentDataset: name || undefined });
         this.models.set([]);
         if (name) this.load();
     }
@@ -345,7 +371,8 @@ export class LatentCacheSectionComponent implements OnInit {
                                 : 'Cache purged.',
                         );
                         this.purging.set(null);
-                        this.load();
+                        // This instance may be gone: the live one reloads on the notice.
+                        this.storage.notifyLatentPurged(name);
                     },
                     error: (err: { error?: { detail?: string }; message?: string }) => {
                         this.toast.error('Purge failed: ' + (err.error?.detail ?? err.message ?? 'unknown error'));

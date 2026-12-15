@@ -37,7 +37,7 @@ describe('StorageService', () => {
         req.flush([]);
     });
 
-    it('gets a run by job id, encoded', () => {
+    it('gets a run by run id, encoded', () => {
         svc.getRun('a/b').subscribe();
         const req = http.expectOne('/api/storage/runs/a%2Fb');
         expect(req.request.method).toBe('GET');
@@ -63,6 +63,15 @@ describe('StorageService', () => {
         const req = http.expectOne('/api/storage/runs/J1/cleanup');
         expect(req.request.body).toEqual(body);
         req.flush(RESULT);
-        expect(svc.applied()).toEqual({ jobId: 'J1', result: RESULT });
+        expect(svc.applied()).toEqual({ runId: 'J1', result: RESULT });
+    });
+
+    it('a purge notice is a new object each time, the same dataset twice included', () => {
+        expect(svc.latentPurged()).toBeNull();
+        svc.notifyLatentPurged('ds1');
+        const first = svc.latentPurged();
+        svc.notifyLatentPurged('ds1');
+        expect(svc.latentPurged()).toEqual({ dataset: 'ds1' });
+        expect(svc.latentPurged()).not.toBe(first);
     });
 });

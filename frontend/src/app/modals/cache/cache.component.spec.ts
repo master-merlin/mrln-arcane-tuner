@@ -32,6 +32,7 @@ function setup(data: Record<string, unknown>) {
                     cleanupRun: vi.fn(),
                     apply: vi.fn(),
                     applied: () => null,
+                    latentPurged: () => null,
                 },
             },
             { provide: ToastService, useValue: { success: vi.fn(), error: vi.fn(), info: vi.fn() } },
@@ -43,15 +44,16 @@ function setup(data: Record<string, unknown>) {
     return fixture;
 }
 
+/** The shell's tabs: the shared tab strip's buttons. */
 function tabs(el: HTMLElement): HTMLButtonElement[] {
-    return Array.from(el.querySelectorAll('[data-section]')) as HTMLButtonElement[];
+    return Array.from(el.querySelectorAll('app-tabs .tab')) as HTMLButtonElement[];
 }
 
 describe('CacheModalComponent — storage sections', () => {
     it('opens on the section its data names', () => {
         const fixture = setup({ datasetName: 'ds1', section: 'checkpoints' });
-        const on = tabs(fixture.nativeElement).find(b => b.classList.contains('on'));
-        expect(on?.dataset['section']).toBe('checkpoints');
+        const on = tabs(fixture.nativeElement).find(b => b.classList.contains('active'));
+        expect(on?.textContent?.trim()).toBe('Checkpoints');
         expect(fixture.nativeElement.querySelector('app-latent-cache-section')).toBeNull();
         expect(fixture.nativeElement.textContent).toContain('ds1 · storage');
     });
@@ -69,7 +71,7 @@ describe('CacheModalComponent — storage sections', () => {
         const labels = tabs(fixture.nativeElement).map(b => b.textContent?.trim());
         expect(labels).toEqual(['Latent cache', 'Checkpoints']);
 
-        tabs(fixture.nativeElement).find(b => b.dataset['section'] === 'checkpoints')!.click();
+        tabs(fixture.nativeElement).find(b => b.textContent?.trim() === 'Checkpoints')!.click();
         fixture.detectChanges();
 
         expect((overlay.topModal()?.data as Record<string, unknown>)['section']).toBe('checkpoints');

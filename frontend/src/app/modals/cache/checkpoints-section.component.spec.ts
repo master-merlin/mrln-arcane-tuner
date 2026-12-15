@@ -13,10 +13,12 @@ import { OverlayStore } from '../../state/overlay.store';
 import { StorageService, type CleanupResult, type StorageRun, type StorageRunDetail } from '../../services/storage.service';
 import { ToastService } from '../../services/toast';
 
+/** A run addressed by its run id `id`; its one job is `job-<id>`. */
 function run(id: string, extra: Partial<StorageRun> = {}): StorageRun {
     return {
-        job_id: id, run_name: `${id}_dev`, lora_name: id, definition_id: 'flux/dev',
-        jobs: [{ id, status: 'completed', created_at: 1 }], datasets: ['ds1'], exists: true,
+        run_id: id, run_dir: `/out/${id}_dev`, job_id: `job-${id}`, run_name: `${id}_dev`, lora_name: id,
+        definition_id: 'flux/dev',
+        jobs: [{ id: `job-${id}`, status: 'completed', created_at: 1 }], datasets: ['ds1'], exists: true,
         blocked: null, state_count: 2, weights_count: 2, has_final: false, ...extra,
     };
 }
@@ -26,9 +28,9 @@ function detail(id: string, extra: Partial<StorageRunDetail> = {}): StorageRunDe
         ...run(id),
         items: [
             { name: 'checkpoint-000100', kind: 'state', step: 100, is_final: false, bytes: 1000,
-              link: false, resume: false, score: 0.3, score_step: 80 },
+              link: false, problem: null, resume: false, score: 0.3, score_step: 80 },
             { name: 'checkpoint-000200', kind: 'state', step: 200, is_final: false, bytes: 1000,
-              link: false, resume: true, score: null, score_step: null },
+              link: false, problem: null, resume: true, score: null, score_step: null },
         ],
         bytes: 2000,
         presets: [
@@ -48,11 +50,11 @@ const PREVIEW: CleanupResult = {
 let storage: {
     listRuns: ReturnType<typeof vi.fn>; getRun: ReturnType<typeof vi.fn>;
     cleanupRun: ReturnType<typeof vi.fn>; apply: ReturnType<typeof vi.fn>;
-    applied: ReturnType<typeof signal<{ jobId: string; result: CleanupResult } | null>>;
+    applied: ReturnType<typeof signal<{ runId: string; result: CleanupResult } | null>>;
 };
 let toast: { success: ReturnType<typeof vi.fn>; error: ReturnType<typeof vi.fn>; info: ReturnType<typeof vi.fn> };
 
-function setup(inputs: { datasetName?: string; runJobId?: string } = {}) {
+function setup(inputs: { datasetName?: string; runId?: string } = {}) {
     TestBed.configureTestingModule({
         providers: [
             OverlayStore,
@@ -63,13 +65,20 @@ function setup(inputs: { datasetName?: string; runJobId?: string } = {}) {
     TestBed.inject(OverlayStore).openModal('cache', { section: 'checkpoints' });
     const fixture = TestBed.createComponent(CheckpointsSectionComponent);
     fixture.componentRef.setInput('datasetName', inputs.datasetName);
-    fixture.componentRef.setInput('runJobId', inputs.runJobId);
+    fixture.componentRef.setInput('runId', inputs.runId);
     fixture.detectChanges();
     return fixture;
 }
 
 function text(fixture: { nativeElement: HTMLElement }): string {
     return fixture.nativeElement.textContent ?? '';
+}
+
+/** Open a run the way a user does: click its rendered row. */
+function clickRun(fixture: any, runDir: string): void {
+    const rows = Array.from(fixture.nativeElement.querySelectorAll('tr.cp-row')) as HTMLElement[];
+    rows.find(r => r.textContent?.includes(runDir))!.click();
+    fixture.detectChanges();
 }
 
 beforeEach(() => {
@@ -88,19 +97,18 @@ describe('CheckpointsSectionComponent — runs', () => {
         const fixture = setup({ datasetName: 'ds1' });
         expect(storage.listRuns).toHaveBeenCalledWith('ds1');
         expect(text(fixture)).toContain('J1_dev');
-        (fixture.componentInstance as any).openRun('J1');
-        fixture.detectChanges();
+        clickRun(fixture, '/out/J1_dev');
         expect(storage.getRun).toHaveBeenCalledWith('J1');
         expect(text(fixture)).toContain('checkpoint-000100');
         expect(text(fixture)).toContain('0.3 @ 80');
         expect(text(fixture)).toContain('resume');
         const data = TestBed.inject(OverlayStore).topModal()?.data as Record<string, unknown>;
-        expect(data['runJobId']).toBe('J1');
+        expect(data['runId']).toBe('J1');
     });
 
     it('a blocked run shows the reason and cannot be previewed', () => {
         storage.getRun = vi.fn((id: string) => of(detail(id, { blocked: 'job J2 is pending' })));
-        const fixture = setup({ runJobId: 'J2' });
+        const fixture = setup({ runId: 'J2' });
         expect(text(fixture)).toContain('job J2 is pending');
         const preview = fixture.nativeElement.querySelector('[data-action="preview"]') as HTMLButtonElement;
         expect(preview.disabled).toBe(true);
@@ -109,20 +117,21 @@ describe('CheckpointsSectionComponent — runs', () => {
 
 describe('CheckpointsSectionComponent — presets', () => {
     it('the validation preset is offered only when the response holds it', () => {
-        const fixture = setup({ runJobId: 'J1' });
+        const fixture = setup({ runId: 'J1' });
         const values = () => Array.from(fixture.nativeElement.querySelectorAll('option'))
             .map(o => (o as HTMLOptionElement).value);
         expect(values()).not.toContain('keep_best_validation');
         storage.getRun = vi.fn((id: string) => of(detail(id, {
             presets: [...detail(id).presets, { id: 'keep_best_validation', available: true, reason: null }],
         })));
-        (fixture.componentInstance as any).openRun('J1');
+        (fixture.componentInstance as any).closeRun();
         fixture.detectChanges();
+        clickRun(fixture, '/out/J1_dev');
         expect(values()).toContain('keep_best_validation');
     });
 
     it('an unavailable preset is disabled with its reason', () => {
-        const fixture = setup({ runJobId: 'J1' });
+        const fixture = setup({ runId: 'J1' });
         const opt = fixture.nativeElement.querySelector('option[value="keep_final"]') as HTMLOptionElement;
         expect(opt.disabled).toBe(true);
         expect(opt.title).toBe('this run has no final save');
@@ -131,7 +140,7 @@ describe('CheckpointsSectionComponent — presets', () => {
 
 describe('CheckpointsSectionComponent — apply', () => {
     function previewed() {
-        const fixture = setup({ runJobId: 'J1' });
+        const fixture = setup({ runId: 'J1' });
         (fixture.componentInstance as any).preview();
         fixture.detectChanges();
         return fixture;
@@ -159,9 +168,9 @@ describe('CheckpointsSectionComponent — apply', () => {
     });
 
     it('an instance made after the confirm reopens the run and reloads when the apply answers', () => {
-        const fixture = setup({ runJobId: 'J1' });
+        const fixture = setup({ runId: 'J1' });
         expect(storage.getRun).toHaveBeenCalledTimes(1);
-        storage.applied.set({ jobId: 'J1', result: PREVIEW });
+        storage.applied.set({ runId: 'J1', result: PREVIEW });
         fixture.detectChanges();
         TestBed.tick();
         expect(storage.getRun).toHaveBeenCalledTimes(2);
@@ -189,13 +198,13 @@ describe('CheckpointsSectionComponent — late answers', () => {
         pending['J2'].next(detail('J2', { bytes: 2 }));
         pending['J1'].next(detail('J1', { bytes: 1 }));
         fixture.detectChanges();
-        expect(comp.detail()?.job_id).toBe('J2');
+        expect(comp.detail()?.run_id).toBe('J2');
     });
 
     it('a late preview after the preset or the run changed is dropped and Delete stays hidden', () => {
         const late = new Subject<CleanupResult>();
         storage.cleanupRun = vi.fn().mockReturnValue(late);
-        const fixture = setup({ runJobId: 'J1' });
+        const fixture = setup({ runId: 'J1' });
         const comp = fixture.componentInstance as any;
         comp.preview();
         comp.setPreset('keep_every_nth');
@@ -220,7 +229,7 @@ describe('CheckpointsSectionComponent — failures', () => {
     it('a failed item is named in an error toast', () => {
         storage.apply = vi.fn().mockReturnValue(of({ ...PREVIEW, dry_run: false, bytes_freed: 0,
             results: [{ name: 'checkpoint-000100', deleted: false, error: 'locked by another process' }] }));
-        const fixture = setup({ runJobId: 'J1' });
+        const fixture = setup({ runId: 'J1' });
         confirmApply(fixture);
         expect(toast.error).toHaveBeenCalledWith(expect.stringContaining('checkpoint-000100'));
         expect(toast.error).toHaveBeenCalledWith(expect.stringContaining('locked by another process'));
@@ -230,9 +239,55 @@ describe('CheckpointsSectionComponent — failures', () => {
         storage.apply = vi.fn().mockReturnValue(throwError(() => ({
             status: 409, error: { detail: 'the run folder changed since the preview; preview again' },
         })));
-        const fixture = setup({ runJobId: 'J1' });
+        const fixture = setup({ runId: 'J1' });
         confirmApply(fixture);
         expect(toast.error).toHaveBeenCalledWith(expect.stringContaining('the run folder changed since the preview'));
         expect((fixture.componentInstance as any).plan()).toBeNull();
+    });
+});
+
+describe('CheckpointsSectionComponent — telling runs apart', () => {
+    it('two runs with one name show their folders and the confirm names the folder', () => {
+        const a = run('A', { run_dir: '/a/outputs/run1_dev', run_name: 'run1_dev', jobs: [{ id: 'job-a', status: 'completed', created_at: 1 }] });
+        const b = run('B', { run_dir: '/b/outputs/run1_dev', run_name: 'run1_dev', jobs: [{ id: 'job-b', status: 'completed', created_at: 1 }] });
+        storage.listRuns = vi.fn().mockReturnValue(of([a, b]));
+        storage.getRun = vi.fn((id: string) => of(detail(id, id === 'A' ? a : b)));
+        const fixture = setup();
+        for (const shown of ['/a/outputs/run1_dev', '/b/outputs/run1_dev', 'job-a', 'job-b']) {
+            expect(text(fixture)).toContain(shown);
+        }
+        clickRun(fixture, '/b/outputs/run1_dev');
+        expect(storage.getRun).toHaveBeenCalledWith('B');
+        expect(fixture.nativeElement.querySelector('.cp-head')?.textContent).toContain('/b/outputs/run1_dev');
+        const overlay = TestBed.inject(OverlayStore);
+        const openSpy = vi.spyOn(overlay, 'openModal');
+        (fixture.nativeElement.querySelector('[data-action="preview"]') as HTMLButtonElement).click();
+        fixture.detectChanges();
+        (fixture.nativeElement.querySelector('[data-action="delete"]') as HTMLButtonElement).click();
+        const message = (openSpy.mock.calls.at(-1)![1] as { message: string }).message;
+        expect(message).toContain('/b/outputs/run1_dev');
+        expect(message).toContain('1 item');
+        expect(message).toContain('1000 B');
+        expect(storage.cleanupRun).toHaveBeenCalledWith('B', expect.anything());
+    });
+});
+
+describe('CheckpointsSectionComponent — problems', () => {
+    it('an unreadable item shows its problem and is never doomed', () => {
+        const broken = detail('J1');
+        broken.items[1] = { ...broken.items[1], bytes: 0, problem: 'unreadable: Access is denied' };
+        storage.getRun = vi.fn(() => of(broken));
+        storage.cleanupRun = vi.fn().mockReturnValue(of({
+            ...PREVIEW, keep: [{ name: 'checkpoint-000200', reason: 'unreadable: Access is denied' }],
+        }));
+        const fixture = setup({ runId: 'J1' });
+        const row = (Array.from(fixture.nativeElement.querySelectorAll('tr')) as HTMLElement[])
+            .find(r => r.textContent?.includes('checkpoint-000200'))!;
+        expect(row.querySelector('.chip.warning')?.textContent).toContain('unreadable');
+        (fixture.nativeElement.querySelector('[data-action="preview"]') as HTMLButtonElement).click();
+        fixture.detectChanges();
+        expect(row.classList.contains('cp-doomed')).toBe(false);
+        expect(fixture.nativeElement.querySelector('.cp-kept')?.textContent).toContain('checkpoint-000200');
+        expect(fixture.nativeElement.querySelector('.cp-kept')?.textContent).toContain('unreadable: Access is denied');
     });
 });

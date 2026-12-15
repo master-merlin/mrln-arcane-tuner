@@ -20,6 +20,10 @@ export interface StorageRunJob {
 
 /** One training run folder (several jobs can share it). */
 export interface StorageRun {
+    /** What the run is addressed by: never a path. */
+    run_id: string;
+    /** The run folder's path, so two runs of one name can be told apart. */
+    run_dir: string;
     job_id: string;
     run_name: string;
     lora_name: string;
@@ -40,6 +44,8 @@ export interface StorageItem {
     is_final: boolean;
     bytes: number;
     link: boolean;
+    /** Why the item can't be read (kept, never deleted), or null. */
+    problem: string | null;
     resume: boolean;
     score: number | null;
     score_step: number | null;
@@ -81,31 +87,39 @@ export interface CleanupResult {
  * `applied` outlives the component that asked: the confirm modal destroys
  * the storage modal and builds a new one when it closes, so the section
  * alive when an apply answers reads this signal and reloads its run.
+ * `latentPurged` does the same for a latent-cache purge: a new object per
+ * purge, so a second purge of one dataset is a change too.
  */
 @Injectable({ providedIn: 'root' })
 export class StorageService {
     private http = inject(HttpClient);
     private baseUrl = `${inject(RuntimeConfigService).apiUrl}/storage/runs`;
 
-    readonly applied = signal<{ jobId: string; result: CleanupResult } | null>(null);
+    readonly applied = signal<{ runId: string; result: CleanupResult } | null>(null);
+    readonly latentPurged = signal<{ dataset: string } | null>(null);
 
     listRuns(dataset?: string): Observable<StorageRun[]> {
         const params = dataset ? new HttpParams().set('dataset', dataset) : undefined;
         return this.http.get<StorageRun[]>(this.baseUrl, { params });
     }
 
-    getRun(jobId: string): Observable<StorageRunDetail> {
-        return this.http.get<StorageRunDetail>(`${this.baseUrl}/${encodeURIComponent(jobId)}`);
+    getRun(runId: string): Observable<StorageRunDetail> {
+        return this.http.get<StorageRunDetail>(`${this.baseUrl}/${encodeURIComponent(runId)}`);
     }
 
-    cleanupRun(jobId: string, body: CleanupRequest): Observable<CleanupResult> {
-        return this.http.post<CleanupResult>(`${this.baseUrl}/${encodeURIComponent(jobId)}/cleanup`, body);
+    cleanupRun(runId: string, body: CleanupRequest): Observable<CleanupResult> {
+        return this.http.post<CleanupResult>(`${this.baseUrl}/${encodeURIComponent(runId)}/cleanup`, body);
     }
 
     /** Apply a previewed plan; `applied` names the run once the answer arrives. */
-    apply(jobId: string, body: CleanupRequest): Observable<CleanupResult> {
-        return this.cleanupRun(jobId, body).pipe(
-            tap(result => this.applied.set({ jobId, result })),
+    apply(runId: string, body: CleanupRequest): Observable<CleanupResult> {
+        return this.cleanupRun(runId, body).pipe(
+            tap(result => this.applied.set({ runId, result })),
         );
+    }
+
+    /** A latent-cache purge of `dataset` answered: the section showing it reloads. */
+    notifyLatentPurged(dataset: string): void {
+        this.latentPurged.set({ dataset });
     }
 }

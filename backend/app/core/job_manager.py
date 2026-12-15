@@ -15,6 +15,7 @@ import re
 import signal
 import threading
 import time
+from pathlib import Path
 
 import structlog
 
@@ -32,6 +33,10 @@ from app.core.log_tailer import LogTailer, LOG_FILENAME
 from app.core.plugin_manager import plugin_manager
 
 logger = structlog.get_logger(__name__)
+
+# The trainer's working directory (StandardPlugin.start_training): a relative
+# output_dir is anchored here, never on this process's CWD.
+_BACKEND_ROOT = Path(__file__).resolve().parents[2]
 
 
 class JobConflictError(Exception):
@@ -1887,18 +1892,63 @@ class JobManager:
         log_path = os.path.join(self._get_job_output_dir(job), LOG_FILENAME)
         return _parse_persisted_log_lines(log_path, limit=limit)
 
-    def _get_job_output_dir(self, job: Job) -> str:
-        """Resolve the output directory for a job from its config.
+    @staticmethod
+    def run_dir_of_config(config: dict) -> str:
+        """The run folder a training config writes into: the one resolver.
 
         Must match the path logic in the trainers:
         All families: {output_root}/{lora_name}_{definition_id}
         """
-        output_dir = job.config.get("output_dir", "outputs")
-        lora_name = job.config.get("lora_name", "untitled")
-        definition_id = job.config.get("definition_id", "")
+        output_dir = config.get("output_dir", "outputs")
+        lora_name = config.get("lora_name", "untitled")
+        definition_id = config.get("definition_id", "")
         model_part = model_part_from_definition_id(definition_id)
         run_name = f"{lora_name}_{model_part}"
         return os.path.join(output_dir, run_name)
+
+    def _get_job_output_dir(self, job: Job) -> str:
+        """Resolve the output directory for a job from its config."""
+        return self.run_dir_of_config(job.config)
+
+    @staticmethod
+    def _anchored(path: str) -> Path:
+        """A relative path the trainer was given, as the trainer sees it.
+
+        The trainer runs with the backend root as its working directory
+        (``StandardPlugin.start_training``), so a relative ``output_dir`` such
+        as the default ``"outputs"`` lives there, not under this process's CWD.
+        """
+        p = Path(path)
+        return p if p.is_absolute() else _BACKEND_ROOT / p
+
+    @staticmethod
+    def _contain(output_dir: str, run_dir: str) -> tuple[Path | None, str | None]:
+        """``run_dir`` as one real child folder of ``output_dir``, or a refusal.
+
+        The root is resolved (it may be reached through a link); the run folder
+        must not itself be a link or junction, its name must be one plain path
+        segment, and its resolved path must equal ``root / name``. The returned
+        path is the one to use: never the unresolved input.
+        """
+        try:
+            root = JobManager._anchored(output_dir).resolve()
+            target = JobManager._anchored(run_dir)
+            name = target.name
+            if name in ("", ".", "..") or target.is_symlink() or target.is_junction():
+                return None, "refused: the run folder is a link or not a plain name"
+            resolved = target.resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            return None, f"refused: the run folder cannot be resolved ({exc})"
+        if resolved != root / name or resolved.parent != root:
+            return None, "refused: that path is not a run folder inside the output root"
+        return resolved, None
+
+    @staticmethod
+    def contained_run_dir(config: dict) -> tuple[Path | None, str | None]:
+        """The config's run folder, contained in its output root, or a refusal."""
+        return JobManager._contain(
+            config.get("output_dir", "outputs"), JobManager.run_dir_of_config(config)
+        )
 
     def _delete_job_output_dir(self, job: Job) -> tuple[bool, str | None]:
         """Delete a run's output folder. Returns ``(removed, error)``.
@@ -1914,48 +1964,35 @@ class JobManager:
         A missing folder is not a failure: there is nothing to remove and the
         post-condition the caller cares about already holds.
         """
-        import shutil
+        from app.core.run_storage.cleanup import remove_tree_verified
 
         output_dir = self._get_job_output_dir(job)
-        if not output_dir or not os.path.isdir(output_dir):
+        if not output_dir or not os.path.lexists(self._anchored(output_dir)):
             return False, None
 
-        # Never delete the output ROOT, only a run folder inside it. A job whose
-        # config lost its lora_name and definition_id resolves to a run name of
-        # "untitled_", but a future change to that derivation could resolve to
-        # the root itself — and this call is now reachable from a user clicking
-        # Delete, not just from a restart. Refuse anything that is not a direct
-        # child of the configured root.
-        root = os.path.abspath(job.config.get("output_dir", "outputs"))
-        target = os.path.abspath(output_dir)
-        if target == root or os.path.dirname(target) != root:
+        # Never delete the output ROOT, only a run folder inside it, and never
+        # through a link: a run folder that is a symlink or junction would take
+        # its target's files with it. This call is reachable from a user
+        # clicking Delete, not just from a restart.
+        target, refusal = self._contain(job.config.get("output_dir", "outputs"), output_dir)
+        if target is None:
             logger.error(
                 "refusing_to_delete_job_output_dir",
-                job_id=job.id, path=target, root=root,
+                job_id=job.id, path=output_dir, error=refusal,
             )
-            return False, "refused: that path is not a run folder inside the output root"
+            return False, refusal
+        if not target.is_dir():
+            return False, None
 
-        retry_errors: list[str] = []
-
-        def _on_error(func, err_path, exc):  # noqa: ANN001
-            """Retry once after a short sleep (Windows AV / indexer locking)."""
-            time.sleep(0.2)
-            try:
-                func(err_path)
-            except OSError as retry_exc:
-                retry_errors.append(f"{err_path}: {retry_exc}")
-
-        shutil.rmtree(target, onexc=_on_error)
-
-        if os.path.isdir(target):
-            detail = retry_errors[0] if retry_errors else "the folder is still on disk"
+        removed, detail = remove_tree_verified(target)
+        if not removed:
             logger.warning(
                 "job_output_dir_not_fully_deleted",
-                job_id=job.id, path=target, error=detail,
+                job_id=job.id, path=str(target), error=detail,
             )
             return False, detail
 
-        logger.info("deleted_job_output_dir", job_id=job.id, output_dir=target)
+        logger.info("deleted_job_output_dir", job_id=job.id, output_dir=str(target))
         return True, None
 
     def pause_job(self, job_id: str) -> None:

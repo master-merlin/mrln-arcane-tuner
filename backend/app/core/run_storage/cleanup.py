@@ -1,0 +1,65 @@
+"""Deletes whose result is read from the disk afterwards, never assumed.
+
+A call returning is no proof: on Windows an antivirus scan or an indexer can
+hold a file, ``shutil.rmtree`` with an error handler swallows it, and a caller
+would then tell the user "deleted" while the bytes are still there. Each
+function here retries once and then reports what the disk shows.
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import time
+from pathlib import Path
+
+RETRY_DELAY_S = 0.2
+
+
+def _gone(path: Path) -> bool:
+    """True only when the path is shown absent; an error looking is not absence."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def remove_tree_verified(target: Path) -> tuple[bool, str | None]:
+    """Remove a folder tree; ``(removed, error)`` with ``removed`` read from disk."""
+    retry_errors: list[str] = []
+
+    def _on_error(func, err_path, exc):  # noqa: ANN001
+        """Retry once after a short sleep (Windows AV / indexer locking)."""
+        time.sleep(RETRY_DELAY_S)
+        try:
+            func(err_path)
+        except OSError as retry_exc:
+            retry_errors.append(f"{err_path}: {retry_exc}")
+
+    shutil.rmtree(target, onexc=_on_error)
+    if not _gone(Path(target)):
+        return False, retry_errors[0] if retry_errors else "the folder is still on disk"
+    return True, None
+
+
+def remove_file_verified(target: Path) -> tuple[bool, str | None]:
+    """Remove one file (or a link itself); ``(removed, error)`` read from disk."""
+    error: str | None = None
+    for attempt in range(2):
+        try:
+            os.unlink(target)
+            break
+        except FileNotFoundError:
+            break
+        except PermissionError as exc:
+            error = str(exc)
+            if attempt == 0:
+                time.sleep(RETRY_DELAY_S)
+        except OSError as exc:
+            error = str(exc)
+            break
+    if _gone(Path(target)):
+        return True, None
+    return False, error or "the file is still on disk"

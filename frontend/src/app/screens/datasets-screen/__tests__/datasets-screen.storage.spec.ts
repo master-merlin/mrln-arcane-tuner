@@ -60,8 +60,17 @@ describe('DatasetsScreen — storage entry points', () => {
             ],
         });
         fixture = TestBed.createComponent(DatasetsScreen);
+        document.body.appendChild(fixture.nativeElement);
         fixture.detectChanges();
     });
+
+    afterEach(() => fixture.nativeElement.remove());
+
+    /** Open a card's overflow menu the way a user does: click its trigger. */
+    function openOverflow(name: string): void {
+        el(`[aria-label="More actions for ${name}"]`).click();
+        fixture.detectChanges();
+    }
 
     function el(selector: string): HTMLButtonElement {
         const found = fixture.nativeElement.querySelector(selector) as HTMLButtonElement | null;
@@ -80,8 +89,7 @@ describe('DatasetsScreen — storage entry points', () => {
         bar.click();
         expect(openModal).toHaveBeenLastCalledWith('cache', { datasetName: 'plain', section: 'checkpoints' });
 
-        (fixture.componentInstance as any).overflowOpenFor.set('plain');
-        fixture.detectChanges();
+        openOverflow('plain');
         const item = el('[data-testid="overflow-storage-plain"]');
         expect(item.disabled).toBe(false);
         item.click();
@@ -91,8 +99,7 @@ describe('DatasetsScreen — storage entry points', () => {
     it('with a cache they open the latent section', () => {
         el('[data-testid="btn-storage-cached"]').click();
         expect(openModal).toHaveBeenLastCalledWith('cache', { datasetName: 'cached', section: 'latent' });
-        (fixture.componentInstance as any).overflowOpenFor.set('cached');
-        fixture.detectChanges();
+        openOverflow('cached');
         el('[data-testid="overflow-storage-cached"]').click();
         expect(openModal).toHaveBeenLastCalledWith('cache', { datasetName: 'cached', section: 'latent' });
     });

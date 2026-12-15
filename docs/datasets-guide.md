@@ -554,11 +554,17 @@ from the header, it first asks which cached dataset to show.
 **Checkpoints**
 
 Lists the training run folders (`{output folder}/{LoRA name}_{model}`; several
-jobs that use the same name share one folder), filtered to the dataset when
-opened from a card. Open a run to see its resume states (`checkpoint-NNNNNN`,
-`final`) and the LoRA weights saved at each step, with sizes, the validation
-score nearest each step where the run measured one, and a **resume** mark on
-the state a resume would use.
+jobs that use the same name share one folder), each with its full path and the
+ids of its jobs, so two runs of one name under different output folders stay
+apart. Opened from a card, it shows the runs trained on that dataset: the
+datasets each run's saved resume states recorded, or, where none can be read,
+the datasets its jobs were created with. Open a run to see its resume states
+(`checkpoint-NNNNNN`, `final`) and the LoRA weights saved at each step
+(`{name}_NNNNNN.safetensors`; a two-expert model such as Wan 2.2 saves a
+`{name}_NNNNNN_high_noise.safetensors` and a `…_low_noise.safetensors` pair,
+which go or stay together), with sizes, the validation score nearest each step
+where the run measured one, and a **resume** mark on the state a resume would
+use. An entry that can't be read shows why; it is never deleted.
 
 Pick a preset and press **Preview** to see what it would delete and how much
 it frees; nothing is touched until you press **Delete** and confirm:
@@ -577,13 +583,20 @@ resume can use, and any state a job was resumed from. Samples, logs, the
 validation history and the job records are never deleted here.
 
 A run folder can't be cleaned while one of its jobs is pending, running or
-paused, or while a trainer process of one of its jobs may still be alive;
-the run shows why, and a job can't start on a folder while a cleanup runs on
-it. If the folder changed between the preview and the delete (a new
-checkpoint was saved, a job's name was edited), the delete is refused: preview
-again. A file that is locked (for example by an antivirus scan) is reported
-by name and the rest still go. Links inside a run folder are never followed
-or deleted.
+paused, while a trainer process of one of its jobs may still be alive, or
+while an active job's settings can't be read; the run shows why. While a
+cleanup runs on a folder, no job can start on it, be created or edited onto
+it, resume from it or delete its files.
+
+The confirm names the folder, the number of items and the space freed. On
+**Delete** the server reads the jobs and the folder again and recomputes the
+plan: if the items it would delete differ from the preview (a new checkpoint
+was saved, a job now resumes from one of them, a job moved away), or any of
+them is no longer the same file (its identity or change time differs), the
+delete is refused or that item is skipped: preview again. A change to an item
+the preview keeps does not refuse the delete. A file that is locked (for
+example by an antivirus scan) is reported by name and the rest still go.
+Links inside a run folder are never followed, sized or deleted.
 
 ### Mass caption
 

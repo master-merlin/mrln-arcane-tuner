@@ -193,7 +193,22 @@ class JobHistoryRepository:
             "SELECT id, status, config, created_at, pid, output_dir "
             "FROM job_history ORDER BY created_at DESC"
         ).fetchall()
-        return [self._from_row(r) for r in rows]
+        lora_files: dict[str, list[str]] = {}
+        for job_id, lora_file in conn.execute(
+            "SELECT job_id, lora_file FROM checkpoints WHERE lora_file IS NOT NULL AND lora_file != '' "
+            "ORDER BY id"
+        ).fetchall():
+            lora_files.setdefault(job_id, []).append(lora_file)
+        dataset_names: dict[str, list[str]] = {}
+        for job_id, name in conn.execute("SELECT job_id, dataset_name FROM job_datasets").fetchall():
+            dataset_names.setdefault(job_id, []).append(name)
+        out = []
+        for r in rows:
+            d = self._from_row(r)
+            d["lora_files"] = lora_files.get(d["id"], [])
+            d["dataset_names"] = dataset_names.get(d["id"], [])
+            out.append(d)
+        return out
 
     def get_by_lora_name(self, lora_name: str) -> list[dict[str, Any]]:
         conn = get_db().connection()

@@ -229,3 +229,143 @@ def test_list_for_storage_returns_every_row():
     found = {r["id"]: r for r in repo.list_for_storage()}
     assert set(ids) <= set(found)
     assert found[ids[0]]["config"] == {"output_dir": "o"}
+
+
+def test_list_for_storage_carries_lora_files_and_datasets():
+    from app.core.db.repositories.checkpoint_repo import CheckpointRepository
+
+    repo = JobHistoryRepository()
+    job_id, bare = f"storage-{uuid.uuid4()}", f"storage-{uuid.uuid4()}"
+    repo.create({"id": job_id, "lora_name": "x", "definition_id": "flux/dev", "status": "completed",
+                 "config": {"output_dir": "o"}, "created_at": 1.0,
+                 "datasets_config": [{"dataset_name": "old"}, {"dataset_name": "older"}]})
+    repo.create({"id": bare, "lora_name": "x", "definition_id": "flux/dev", "status": "completed",
+                 "config": {"output_dir": "o"}, "created_at": 2.0})
+    for step, lora_file in ((100, "o/x_dev/x_000100.safetensors"), (200, None)):
+        CheckpointRepository().add({"job_id": job_id, "step": step, "path": "o/x_dev", "lora_file": lora_file})
+    found = {r["id"]: r for r in repo.list_for_storage()}
+    assert found[job_id]["lora_files"] == ["o/x_dev/x_000100.safetensors"]
+    assert sorted(found[job_id]["dataset_names"]) == ["old", "older"]
+    assert (found[bare]["lora_files"], found[bare]["dataset_names"]) == ([], [])
+
+
+@pytest.mark.parametrize("status,blocks", [("pending", True), ("running", True), ("completed", False)])
+def test_an_unreadable_active_config_blocks_every_run(tmp_path, rows, status, blocks):
+    mgr = JobManager()
+    job = mgr.create_job("flux/dev", _config(tmp_path))
+    job.status = JobStatus.COMPLETED
+    broken = str(uuid.uuid4())
+    rows.append({"id": broken, "status": status, "config": "{not json", "created_at": 2.0,
+                 "pid": None, "output_dir": None})
+    refs = mgr.storage_job_refs()
+    ref = next(r for r in refs if r.id == broken)
+    assert ref.config == {} and ref.config_error
+    assert [r.run_name for r in mgr.storage_runs(refs) if broken in {j.id for j in r.jobs}] == []
+    reason = mgr.unreadable_active_reason(refs)
+    assert (reason is not None) is blocks
+    if blocks:
+        assert broken in reason
+
+
+def _pending_on(mgr: JobManager, root, lora: str):
+    job = mgr.create_job("flux/dev", _config(root, lora))
+    job.status = JobStatus.PENDING
+    return job
+
+
+def test_create_and_edit_refuse_a_held_folder(tmp_path, rows):
+    mgr, _job, run, run_dir = _held_setup(tmp_path)
+    other = _pending_on(mgr, tmp_path, "run2")
+    with patch.object(mgr, "schedule_advance_queue"):
+        with mgr.hold_run_folder(run, NO_TRAINERS):
+            with pytest.raises(ValueError, match="storage cleanup"):
+                mgr.create_job("flux/dev", _config(tmp_path))
+            with pytest.raises(ValueError, match="storage cleanup"):
+                mgr.update_job_config(other.id, _config(tmp_path))
+            resume = {**_config(tmp_path, "run2"),
+                      "resume_from_checkpoint": str(tmp_path / "run2_dev" / ".." / "run1_dev" / "checkpoint-000100")}
+            with pytest.raises(ValueError, match="storage cleanup"):
+                mgr.update_job_config(other.id, resume)
+    assert other.config["lora_name"] == "run2" and "resume_from_checkpoint" not in other.config
+    assert sum(1 for j in mgr.list_jobs() if j.config.get("lora_name") == "run1") == 1
+
+
+def test_a_job_being_admitted_cannot_be_edited(tmp_path, rows):
+    mgr = JobManager()
+    job = _pending_on(mgr, tmp_path, "run1")
+    with mgr._admit_run_folder(job):
+        with pytest.raises(ValueError, match="the job is starting"):
+            mgr.update_job_config(job.id, _config(tmp_path, "run2"))
+    assert job.config["lora_name"] == "run1"
+
+
+@pytest.mark.parametrize("spelling", ["dotdot", "link"])
+@patch("app.core.job_manager.plugin_manager")
+def test_a_launch_resuming_from_a_held_folder_is_refused(mock_pm, tmp_path, rows, spelling):
+    from tests.support.links import make_link
+
+    plugin = MagicMock()
+    mock_pm.get_plugin.return_value = plugin
+    mgr, _job, run, run_dir = _held_setup(tmp_path)
+    if spelling == "link":
+        make_link("junction" if __import__("os").name == "nt" else "symlink_dir", tmp_path / "alias", run_dir)
+        target = tmp_path / "alias" / "checkpoint-000100"
+    else:
+        target = tmp_path / "run2_dev" / ".." / "run1_dev" / "checkpoint-000100"
+    other = mgr.create_job("flux/dev", {**_config(tmp_path, "run2"), "resume_from_checkpoint": str(target)})
+    other.status = JobStatus.PENDING
+    with pytest.raises(JobConflictError, match="is pending"):  # an active job resuming from it blocks the hold
+        with mgr.hold_run_folder(run, NO_TRAINERS):
+            pytest.fail("the hold must not be granted")
+    other.status = JobStatus.STOPPED
+    with patch.object(mgr, "schedule_advance_queue"), \
+            patch.object(mgr, "_require_available_definition"), \
+            patch.object(mgr, "_preflight_download"):
+        with mgr.hold_run_folder(run, NO_TRAINERS):
+            other.status = JobStatus.PENDING
+            with pytest.raises(ValueError, match="storage cleanup"):
+                mgr.start_job(other.id)
+            assert mgr._claim_next_pending() is None
+    plugin.start_training.assert_not_called()
+
+
+def test_a_config_moved_onto_the_folder_while_the_hold_is_taken_never_shares_it(tmp_path, rows):
+    mgr, _job, run, _ = _held_setup(tmp_path)
+    mover = _pending_on(mgr, tmp_path, "run2")
+    real_key, moved = JobManager.run_folder_key, []
+
+    def key_then_move(config):
+        key = real_key(config)
+        if config.get("job_id") == mover.id and not moved:
+            moved.append(True)
+            edit = threading.Thread(target=lambda: _quiet(mgr.update_job_config, mover.id, _config(tmp_path)))
+            edit.start()
+            edit.join(1)
+        return key
+
+    with patch.object(JobManager, "run_folder_key", side_effect=key_then_move), \
+            patch.object(mgr, "schedule_advance_queue"):
+        try:
+            with mgr.hold_run_folder(run, NO_TRAINERS):
+                assert mover.config["lora_name"] == "run2", "an active job moved onto a held folder"
+        except JobConflictError:
+            pass
+
+
+def _quiet(fn, *args):
+    try:
+        fn(*args)
+    except ValueError:
+        pass
+
+
+def test_auto_resume_and_file_delete_refuse_a_held_folder(tmp_path, rows):
+    mgr, job, run, run_dir = _held_setup(tmp_path)
+    with patch.object(mgr, "schedule_advance_queue"):
+        with mgr.hold_run_folder(run, NO_TRAINERS):
+            assert mgr._select_resumable_checkpoint(job) == (None, [])
+            outcome = mgr.delete_job(job.id, delete_files=True)
+    assert outcome["files_deleted"] is False and "storage cleanup" in outcome["files_error"]
+    assert (run_dir / "keep.txt").is_file()
+    assert (run_dir / UNFINISHED).is_dir()
+    assert not (run_dir / "checkpoint-000300").exists()

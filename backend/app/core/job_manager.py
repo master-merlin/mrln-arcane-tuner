@@ -197,6 +197,7 @@ class JobManager:
         # cleanup on one folder are one decision, never two that interleave.
         self._cleanup_holds: set[str] = set()
         self._launching: dict[str, int] = {}
+        self._admitted_jobs: dict[str, int] = {}  # job ids being launched: no config edit
 
     def set_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         """Store the main event loop for cross-thread broadcasts."""
@@ -561,6 +562,7 @@ class JobManager:
         job = Job.create(plugin_id, config)
         job.config["job_id"] = job.id
         with self._lock:
+            self._refuse_held(job.config)
             self._jobs[job.id] = job
 
         try:
@@ -687,8 +689,13 @@ class JobManager:
         self._apply_video_contract(new_config, new_config.get("definition_id"))
         self._apply_capability_allowlist(new_config, new_config.get("definition_id"))
 
-        if job is not None:
-            with self._lock:
+        with self._lock:
+            # One decision with ``hold_run_folder`` and ``_admit_run_folder``:
+            # never move a job onto a folder being cleaned, nor edit one starting.
+            if self._admitted_jobs.get(job_id):
+                raise ValueError("the job is starting")
+            self._refuse_held(new_config)
+            if job is not None:
                 job.config = new_config
 
         repo.update_config(job_id, new_config)
@@ -955,7 +962,11 @@ class JobManager:
             if job is None:
                 files_error = "no job record, so its output folder could not be located"
             else:
-                files_deleted, files_error = self._delete_job_output_dir(job)
+                try:
+                    with self._admit_run_folder(job):
+                        files_deleted, files_error = self._delete_job_output_dir(job)
+                except ValueError as exc:
+                    files_error = str(exc)
         return {"files_deleted": files_deleted, "files_error": files_error}
 
     # ── Log Tailer Dispatcher ────────────────────────────────────────
@@ -1265,7 +1276,11 @@ class JobManager:
     ) -> tuple[tuple[str, int] | None, list[tuple[str, str]]]:
         """Newest ``(dir_name, rank)`` under the run that VALIDATES as intact
         (manifest + zip central directories), or None. Newer folders that fail
-        are skipped with a logged warning naming the folder and the reason."""
+        are skipped with a logged warning naming the folder and the reason.
+
+        The selection restores ``.replaced-*`` backups, so it runs admitted on
+        the run folder; while a storage cleanup holds it, nothing is selected.
+        """
         try:
             run_dir = self._get_job_output_dir(job)
         except Exception:
@@ -1276,7 +1291,12 @@ class JobManager:
         # not pay for at import time.
         from app.engine.components.checkpoints import select_resumable_checkpoint
 
-        best, skipped = select_resumable_checkpoint(run_dir)
+        try:
+            with self._admit_run_folder(job):
+                best, skipped = select_resumable_checkpoint(run_dir)
+        except ValueError:
+            logger.warning("auto_resume_deferred_storage_cleanup", job_id=job.id)
+            return None, []
         for folder, reason in skipped:
             logger.warning(
                 "checkpoint_skipped_not_resumable",
@@ -1760,7 +1780,7 @@ class JobManager:
                     if j.status == JobStatus.PENDING
                     and not (
                         self._cleanup_holds
-                        and self.run_folder_key(j.config) in self._cleanup_holds
+                        and self._folder_keys(j.config) & self._cleanup_holds
                     )
                 ),
                 key=lambda j: (j.priority, j.created_at),
@@ -2007,6 +2027,9 @@ class JobManager:
                 pids=pids,
                 stored_status=stored_status,
                 stored_output_dir=row.get("output_dir") or None,
+                lora_files=tuple(row.get("lora_files") or ()),
+                dataset_names=tuple(row.get("dataset_names") or ()),
+                config_error=None if isinstance(config, dict) else f"the stored config of job {job_id} cannot be read",
             ))
         return refs
 
@@ -2018,7 +2041,9 @@ class JobManager:
         a config edit, so a job whose config moved still holds its old folder;
         that folder's root is its parent.
         """
-        dirs = [(self.run_dir_of_config(ref.config), self.output_root_of_config(ref.config), True)]
+        dirs = []
+        if ref.config_error is None:  # an unreadable config names no folder
+            dirs.append((self.run_dir_of_config(ref.config), self.output_root_of_config(ref.config), True))
         if ref.stored_output_dir:
             stored = ref.stored_output_dir
             if not os.path.isabs(stored):
@@ -2035,6 +2060,33 @@ class JobManager:
         if status in ("pending", "running", "paused"):
             return f"job {job_id} is {status}"
         return None
+
+    def unreadable_active_reason(self, refs: list[JobRef]) -> str | None:
+        """Why no run may be cleaned now: an active job whose config can't be
+        read could write to any folder."""
+        for ref in refs:
+            active = self._active_reason(ref.id, ref.status) or self._active_reason(ref.id, ref.stored_status)
+            if ref.config_error and active:
+                return f"{active} and {ref.config_error}"
+        return None
+
+    @classmethod
+    def _folder_keys(cls, config: dict) -> set[str]:
+        """The run-folder keys a config acts on: the folder it writes, and the
+        real parent of the checkpoint it resumes from."""
+        keys = {cls.run_folder_key(config)}
+        target = config.get("resume_from_checkpoint")
+        if isinstance(target, str) and target:
+            keys.add(os.path.dirname(run_key(target)))
+        return keys
+
+    def _refuse_held(self, config: dict) -> None:
+        """Raise ``ValueError`` when a cleanup holds a folder the config acts on.
+
+        Called under ``self._lock``, in one decision with ``hold_run_folder``.
+        """
+        if self._cleanup_holds and self._folder_keys(config) & self._cleanup_holds:
+            raise ValueError("storage cleanup is running on this run folder")
 
     def run_folder_block(self, run: RunFolder, trainers: Trainers) -> str | None:
         """Why the run folder must not be cleaned now, or None.
@@ -2060,20 +2112,22 @@ class JobManager:
         the body ends. Nesting (``restart_job`` calling ``start_job``) counts
         again.
         """
-        key = self.run_folder_key(job.config)
         with self._lock:
-            if key in self._cleanup_holds:
+            # Keys are read here, from the config as it is now: an edit
+            # between a read outside and this decision would slip past.
+            keys = self._folder_keys(job.config)
+            if keys & self._cleanup_holds:
                 raise ValueError("storage cleanup is running on this run folder")
-            self._launching[key] = self._launching.get(key, 0) + 1
+            for key in keys:
+                self._launching[key] = self._launching.get(key, 0) + 1
+            self._admitted_jobs[job.id] = self._admitted_jobs.get(job.id, 0) + 1
         try:
             yield
         finally:
             with self._lock:
-                left = self._launching.get(key, 1) - 1
-                if left > 0:
-                    self._launching[key] = left
-                else:
-                    self._launching.pop(key, None)
+                for key in keys:
+                    _decrement(self._launching, key)
+                _decrement(self._admitted_jobs, job.id)
 
     @contextmanager
     def hold_run_folder(self, run: RunFolder, trainers: Trainers) -> Iterator[None]:
@@ -2090,16 +2144,16 @@ class JobManager:
             raise JobConflictError(reason)
         key = run_key(run.run_dir)
         with self._lock:
-            snapshot = list(self._jobs.values())
-        keys = {j.id: self.run_folder_key(j.config) for j in snapshot}
-        with self._lock:
             if key in self._cleanup_holds:
                 raise JobConflictError("another cleanup is running on this run folder")
             if self._launching.get(key):
                 raise JobConflictError("a job is starting on this run folder")
+            # Each job's keys are read here, under the lock every config edit
+            # takes: a job moved onto the folder before this point is seen, one
+            # moved after it is refused by ``_refuse_held``.
             for job in self._jobs.values():
                 active = self._active_reason(job.id, job.status.value)
-                if active and (keys.get(job.id) or self.run_folder_key(job.config)) == key:
+                if active and key in self._folder_keys(job.config):
                     raise JobConflictError(active)
             self._cleanup_holds.add(key)
         try:
@@ -2709,4 +2763,12 @@ class JobManager:
 
 
 # Global instance
+def _decrement(counts: dict[str, int], key: str) -> None:
+    left = counts.get(key, 1) - 1
+    if left > 0:
+        counts[key] = left
+    else:
+        counts.pop(key, None)
+
+
 job_manager = JobManager()

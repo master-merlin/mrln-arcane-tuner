@@ -36,10 +36,12 @@ BACKEND_ROOT = Path(__file__).resolve().parents[3]
 def anchored(path: str) -> str:
     """A recorded path as the trainer meant it: a relative one joins the backend root.
 
-    Never normalised lexically: on POSIX a ``..`` after a link steps out of
-    the link's target, so only the filesystem (``run_key``) may resolve it.
+    Normalised lexically only where the OS does the same (Windows): on POSIX
+    a ``..`` after a link steps out of the link's target, so only the
+    filesystem (``run_key``) may resolve it.
     """
-    return path if os.path.isabs(path) else os.path.join(str(BACKEND_ROOT), path)
+    joined = path if os.path.isabs(path) else os.path.join(str(BACKEND_ROOT), path)
+    return os.path.normpath(joined) if os.name == "nt" else joined
 
 
 @dataclass(frozen=True)
@@ -111,10 +113,13 @@ def group_runs(
     for job in jobs:
         seen: set[str] = set()
         for path, root, from_config in resolve(job):
-            # Never abspath: it would collapse a ``..`` the filesystem
-            # resolves after a link (POSIX), and every later ``run_key`` of
-            # the run's folder must name the same one as this key.
-            run_dir = path if os.path.isabs(path) else os.path.join(os.getcwd(), path)
+            # abspath only on Windows (which collapses ``..`` itself): on POSIX
+            # it would collapse a ``..`` the filesystem resolves after a link,
+            # and every later ``run_key`` of the run's folder must match this key.
+            if os.name == "nt":
+                run_dir = os.path.abspath(path)
+            else:
+                run_dir = path if os.path.isabs(path) else os.path.join(os.getcwd(), path)
             key = run_key(run_dir)
             group = groups.setdefault(key, (run_dir, os.path.abspath(root), [], set()))
             if from_config:

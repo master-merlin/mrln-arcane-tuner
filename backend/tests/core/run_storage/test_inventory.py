@@ -534,13 +534,15 @@ def test_an_unscored_pass_still_counts_for_the_order(tmp_path):
 @pytest.mark.parametrize("relative", [False, True])
 def test_a_recorded_path_keeps_its_parent_steps_for_the_filesystem(tmp_path, monkeypatch, relative):
     """``..`` after a link is resolved by the filesystem, from the link's
-    target (POSIX): never collapsed against the spelling before it."""
+    target (POSIX): never collapsed against the spelling before it. Windows
+    collapses it itself before following a link, so there the path is."""
     from app.core.run_storage import inventory
 
     monkeypatch.setattr(inventory, "BACKEND_ROOT", tmp_path)
     spelled = os.path.join("out", "alias", "..", "checkpoint-000100")
-    path = anchored(spelled if relative else str(tmp_path / spelled))
-    assert os.path.join("alias", "..") in path
+    full = str(tmp_path / spelled)
+    path = anchored(spelled if relative else full)
+    assert path == (os.path.normpath(full) if os.name == "nt" else full)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows collapses '..' before following a link, like this code")

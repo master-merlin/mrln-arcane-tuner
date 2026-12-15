@@ -34,7 +34,7 @@ from app.core.naming import model_part_from_definition_id
 from app.core.log_tailer import LogTailer, LOG_FILENAME
 from app.core.plugin_manager import plugin_manager
 from app.core.run_storage.guards import Trainers, live_trainer_reason
-from app.core.run_storage.inventory import JobRef, RunFolder, group_runs, run_key
+from app.core.run_storage.inventory import JobRef, RunFolder, anchored, group_runs, run_key
 
 logger = structlog.get_logger(__name__)
 
@@ -695,10 +695,19 @@ class JobManager:
             if self._admitted_jobs.get(job_id):
                 raise ValueError("the job is starting")
             self._refuse_held(new_config)
+            # Until the row is written, the edit counts as a launch on the
+            # folders it names: a hold reading the rows meanwhile would miss it.
+            keys = self._folder_keys(new_config)
+            for key in keys:
+                self._launching[key] = self._launching.get(key, 0) + 1
             if job is not None:
                 job.config = new_config
-
-        repo.update_config(job_id, new_config)
+        try:
+            repo.update_config(job_id, new_config)
+        finally:
+            with self._lock:
+                for key in keys:
+                    _decrement(self._launching, key)
 
         loop = self._loop
         if loop is not None:
@@ -1281,18 +1290,20 @@ class JobManager:
         The selection restores ``.replaced-*`` backups, so it runs admitted on
         the run folder; while a storage cleanup holds it, nothing is selected.
         """
-        try:
-            run_dir = self._get_job_output_dir(job)
-        except Exception:
-            return None, []
-        if not run_dir or not os.path.isdir(run_dir):
-            return None, []
         # Lazy: the checkpoint module pulls torch, which the API process must
         # not pay for at import time.
         from app.engine.components.checkpoints import select_resumable_checkpoint
 
         try:
             with self._admit_run_folder(job):
+                # The folder is read under the admission: one read before it
+                # could name a folder the job's config has left since.
+                try:
+                    run_dir = self._get_job_output_dir(job)
+                except Exception:
+                    return None, []
+                if not run_dir or not os.path.isdir(run_dir):
+                    return None, []
                 best, skipped = select_resumable_checkpoint(run_dir)
         except ValueError:
             logger.warning("auto_resume_deferred_storage_cleanup", job_id=job.id)
@@ -2017,7 +2028,10 @@ class JobManager:
         for job_id in rows.keys() | live.keys():
             row, job = rows.get(job_id) or {}, live.get(job_id)
             stored_status = str(row["status"]) if row.get("status") else None
-            config = copy.deepcopy(job.config) if job else row.get("config")
+            # A row whose stored config can't be read stays unreadable even
+            # where hydration gave the loaded job an empty one.
+            row_unreadable = bool(row) and not isinstance(row.get("config"), dict)
+            config = copy.deepcopy(job.config) if job and not row_unreadable else row.get("config")
             pids = tuple(dict.fromkeys(p for p in (job.pid if job else None, row.get("pid")) if p))
             refs.append(JobRef(
                 job_id,
@@ -2077,7 +2091,7 @@ class JobManager:
         keys = {cls.run_folder_key(config)}
         target = config.get("resume_from_checkpoint")
         if isinstance(target, str) and target:
-            keys.add(os.path.dirname(run_key(target)))
+            keys.add(os.path.dirname(run_key(anchored(target))))
         return keys
 
     def _refuse_held(self, config: dict) -> None:

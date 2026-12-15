@@ -1,6 +1,7 @@
 """A run folder in use is never cleaned; a folder being cleaned is never launched on."""
 from __future__ import annotations
 
+import os
 import threading
 import uuid
 from unittest.mock import MagicMock, patch
@@ -369,3 +370,82 @@ def test_auto_resume_and_file_delete_refuse_a_held_folder(tmp_path, rows):
     assert (run_dir / "keep.txt").is_file()
     assert (run_dir / UNFINISHED).is_dir()
     assert not (run_dir / "checkpoint-000300").exists()
+
+
+def test_a_db_only_edit_in_flight_refuses_the_hold(tmp_path, rows):
+    mgr, _job, run, _ = _held_setup(tmp_path)
+    stored = str(uuid.uuid4())
+    rows.append({"id": stored, "status": "completed", "config": _config(tmp_path, "run2"),
+                 "created_at": 1.0, "pid": None, "output_dir": None})
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_write(self, job_id, config):
+        entered.set()
+        release.wait(10)
+
+    target = {**_config(tmp_path, "run2"), "resume_from_checkpoint": str(tmp_path / "run1_dev" / "checkpoint-000100")}
+    with patch.object(JobHistoryRepository, "get_by_id", return_value={"id": stored, "status": "completed"}), \
+            patch.object(JobHistoryRepository, "update_config", slow_write):
+        editor = threading.Thread(target=lambda: mgr.update_job_config(stored, target))
+        editor.start()
+        try:
+            assert entered.wait(10)
+            with pytest.raises(JobConflictError, match="starting"):
+                with mgr.hold_run_folder(run, NO_TRAINERS):
+                    pytest.fail("the hold must not be granted while the edit is written")
+        finally:
+            release.set()
+            editor.join(10)
+    assert not mgr._launching and not mgr._cleanup_holds
+
+
+def test_a_hydrated_job_keeps_its_unreadable_stored_config(tmp_path, rows):
+    mgr = JobManager()
+    job = mgr.create_job("flux/dev", {})
+    job.status = JobStatus.PENDING
+    rows.append({"id": job.id, "status": "pending", "config": "{not json", "created_at": 1.0,
+                 "pid": None, "output_dir": None})
+    ref = next(r for r in mgr.storage_job_refs() if r.id == job.id)
+    assert ref.config_error
+    assert job.id in (mgr.unreadable_active_reason(mgr.storage_job_refs()) or "")
+
+
+def test_auto_resume_reads_the_folder_under_admission(tmp_path, rows):
+    mgr, job, run, run_dir = _held_setup(tmp_path)
+    real_admit = mgr._admit_run_folder
+
+    def admit_after_a_move(j):
+        j.config = _config(tmp_path, "run2")  # edited between the path read and the admission
+        return real_admit(j)
+
+    (tmp_path / "run2_dev").mkdir()
+    selected = []
+    with patch.object(mgr, "_admit_run_folder", side_effect=admit_after_a_move), \
+            patch("app.engine.components.checkpoints.select_resumable_checkpoint",
+                  side_effect=lambda folder: (selected.append(os.path.basename(folder)), (None, []))[1]):
+        mgr._select_resumable_checkpoint(job)
+    assert selected == ["run2_dev"], "a folder read before the admission was selected under it"
+
+
+def test_a_running_job_resuming_from_the_folder_refuses_the_hold(tmp_path, rows):
+    mgr, _job, run, _ = _held_setup(tmp_path)
+    runner = mgr.create_job("flux/dev", {**_config(tmp_path, "run2"),
+                                         "resume_from_checkpoint": str(tmp_path / "run1_dev" / "checkpoint-000100")})
+    runner.status = JobStatus.RUNNING
+    with pytest.raises(JobConflictError, match="is running"):
+        with mgr.hold_run_folder(run, NO_TRAINERS):
+            pytest.fail("the hold must not be granted")
+
+
+def test_a_relative_resume_target_is_the_backend_roots(tmp_path, rows, monkeypatch):
+    from app.core.run_storage import inventory
+
+    monkeypatch.setattr(inventory, "BACKEND_ROOT", tmp_path)
+    monkeypatch.chdir(tmp_path / "..")
+    mgr, _job, run, _ = _held_setup(tmp_path)
+    runner = mgr.create_job("flux/dev", {**_config(tmp_path, "run2"),
+                                         "resume_from_checkpoint": os.path.join("run1_dev", "checkpoint-000100")})
+    runner.status = JobStatus.PENDING
+    with pytest.raises(JobConflictError, match="is pending"):
+        with mgr.hold_run_folder(run, NO_TRAINERS):
+            pytest.fail("the hold must not be granted")

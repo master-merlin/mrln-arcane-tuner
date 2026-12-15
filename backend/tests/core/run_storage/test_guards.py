@@ -190,6 +190,29 @@ def test_a_new_attempt_clears_the_stored_finish(mock_pm, tmp_path, rows):
         assert (status, None) in written, written
 
 
+@pytest.mark.parametrize("trainer", ["unreadable", "readable", "unreadable-config"])
+def test_a_surviving_trainer_resuming_from_the_run_blocks_it(tmp_path, rows, trainer):
+    """A stopped job of another run may still have a trainer reading its
+    resume checkpoint here: that trainer counts for this run too."""
+    mgr = JobManager()
+    owner = mgr.create_job("flux/dev", _config(tmp_path))
+    owner.status = JobStatus.COMPLETED
+    source = tmp_path / "run1_dev" / "checkpoint-000100"
+    source.mkdir(parents=True)
+    resumer = mgr.create_job("flux/dev", dict(_config(tmp_path, "run2"), resume_from_checkpoint=str(source)))
+    resumer.status, resumer.pid = JobStatus.STOPPED, 4242
+    if trainer == "unreadable-config":
+        mgr._jobs.pop(resumer.id)
+        rows.append({"id": resumer.id, "status": "stopped", "config": "{not json", "created_at": CREATED,
+                     "pid": 4242, "output_dir": None})
+    if trainer == "readable":
+        proc = _Proc(4242, ["python", "run_trainer.py", "--config", f'{{"job_id": "{resumer.id}"}}'])
+    else:
+        born = CREATED if trainer == "unreadable-config" else resumer.created_at
+        proc = _Proc(4242, None, create_time=born + 10)
+    assert mgr.run_folder_block(_run_of(mgr, owner.id), scan_trainers(_listing(proc)))
+
+
 def _held_setup(tmp_path):
     mgr = JobManager()
     job = mgr.create_job("flux/dev", _config(tmp_path))

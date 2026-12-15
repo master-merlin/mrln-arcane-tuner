@@ -2180,7 +2180,20 @@ class JobManager:
         if self._cleanup_holds and self._folder_keys(config) & self._cleanup_holds:
             raise ValueError("storage cleanup is running on this run folder")
 
-    def run_folder_block(self, run: RunFolder, trainers: Trainers) -> str | None:
+    def _acting_refs(self, run: RunFolder, refs: list[JobRef] | None) -> list[JobRef]:
+        """The run's jobs, plus every job of any run that may act on its
+        folder (``_folder_keys``: e.g. one resuming from a checkpoint here),
+        and every job whose config can't be read (it names no folder, so it
+        may act on any)."""
+        key = run_key(run.run_dir)
+        own = {r.id for r in run.jobs}
+        others = [
+            r for r in (self.storage_job_refs() if refs is None else refs)
+            if r.id not in own and (r.config_error is not None or key in self._folder_keys(r.config))
+        ]
+        return [*run.jobs, *others]
+
+    def run_folder_block(self, run: RunFolder, trainers: Trainers, refs: list[JobRef] | None = None) -> str | None:
         """Why the run folder must not be cleaned now, or None.
 
         A job counts as active by its in-memory status or by its row's; a
@@ -2188,13 +2201,16 @@ class JobManager:
         pid whose command line can't be read counts too (a backend restart
         can mark a job stopped while its trainer lives on), until its start
         time falls outside the job's lifetime: then the OS reused the pid.
+        Trainers of jobs on other runs that act on this folder count too
+        (``refs``: every job record; None reads them).
         """
-        for ref in run.jobs:
+        jobs = self._acting_refs(run, refs)
+        for ref in jobs:
             reason = self._ref_active(ref)
             if reason:
                 return reason
         lifetimes: dict[int, tuple[float | None, float | None]] = {}
-        for ref in run.jobs:
+        for ref in jobs:
             for pid in ref.pids:
                 # A pid recorded for two jobs: the widest lifetime of the two.
                 created, finished = lifetimes.get(pid, (ref.created_at or None, ref.finished_at))
@@ -2202,7 +2218,7 @@ class JobManager:
                     None if created is None or not ref.created_at else min(created, ref.created_at),
                     None if finished is None or ref.finished_at is None else max(finished, ref.finished_at),
                 )
-        return live_trainer_reason(trainers, [r.id for r in run.jobs], list(lifetimes), lifetimes)
+        return live_trainer_reason(trainers, [r.id for r in jobs], list(lifetimes), lifetimes)
 
     @contextmanager
     def _admit_run_folder(self, job: Job, config: dict | None = None) -> Iterator[None]:

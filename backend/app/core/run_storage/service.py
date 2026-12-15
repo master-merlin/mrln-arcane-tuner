@@ -106,7 +106,7 @@ def _inventory(run: RunFolder, path: Path | None, refs: list[JobRef], *, sizes: 
 
 def _blocked(manager, run: RunFolder, refs: list[JobRef], trainers: Trainers) -> str | None:  # noqa: ANN001
     return (manager.unreadable_active_reason(refs) or manager.acting_job_reason(run, refs)
-            or manager.run_folder_block(run, trainers))
+            or manager.run_folder_block(run, trainers, refs))
 
 
 Located = tuple[Path | None, str | None, Inventory | None]  # folder, refusal, inventory

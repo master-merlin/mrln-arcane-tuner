@@ -602,6 +602,28 @@ def test_apply_checks_the_block_from_the_row(client, mgr, tmp_path, monkeypatch)
     assert _listing(tmp_path) == before
 
 
+@pytest.mark.parametrize("proc", ["readable", "unreadable"])
+def test_a_stopped_resumers_live_trainer_blocks_the_apply(client, mgr, tmp_path, monkeypatch, proc):
+    """A stopped job of another run whose trainer survives still reads its
+    resume checkpoint here: the apply is refused and nothing is removed."""
+    done = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    plan = _preview(client, _rid(done), "delete_all")
+    resumer = mgr.create_job("flux/dev", {"output_dir": str(tmp_path), "lora_name": "run2", "definition_id": "flux/dev",
+                                          "resume_from_checkpoint": str(run / "checkpoint-000100")})
+    resumer.status, resumer.pid = JobStatus.STOPPED, 4242
+    info = ({"pid": 4242, "cmdline": ["python", "run_trainer.py", resumer.id], "status": "running", "create_time": None}
+            if proc == "readable" else
+            {"pid": 4242, "cmdline": None, "status": "running", "create_time": resumer.created_at + 1})
+    listing = [type("P", (), {"info": info})()]
+    monkeypatch.setattr(service, "scan_trainers", lambda: guards.scan_trainers(lambda attrs=None: iter(listing)))
+    removed = []
+    monkeypatch.setattr(service, "remove_tree_verified", lambda target: removed.append(target) or (True, None))
+    r = _apply(client, _rid(done), "delete_all", plan)
+    assert r.status_code == 409, r.text
+    assert removed == [] and (run / "checkpoint-000100").is_dir()
+
+
 @pytest.mark.parametrize("status", ["pending", "running", "paused"])
 def test_a_row_only_job_resuming_from_the_run_blocks_every_surface(client, mgr, tmp_path, monkeypatch, status):
     """A job known only from its row, writing to another run while resuming

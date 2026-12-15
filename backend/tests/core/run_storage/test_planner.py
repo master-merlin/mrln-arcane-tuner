@@ -210,13 +210,63 @@ def test_presets_on_a_real_shaped_run(preset):
     assert (_names(plan.delete), plan.bytes_freed) == (names, freed)
 
 
+def _expert(stem: str, expert: str, size: int = 100) -> RunItem:
+    step = None if stem == "final" else int(stem)
+    return RunItem(f"run1_{stem}_{expert}_noise.safetensors", "weights", step, stem == "final", size)
+
+
+# Fixture W: a dual-expert run; step 200 saved only its high-noise expert. 8 items, 3500 bytes.
+W = [
+    _state(100), _state(200), FINAL_STATE,
+    _expert("000100", "high"), _expert("000100", "low"), _expert("000200", "high"),
+    _expert("final", "high"), _expert("final", "low"),
+]
+W_PAIR_100 = {"run1_000100_high_noise.safetensors", "run1_000100_low_noise.safetensors"}
+W_STATES = {"checkpoint-000100", "checkpoint-000200"}
+
+
+@pytest.mark.parametrize("preset,every_n,names,freed", [
+    ("keep_last", None, W_STATES | W_PAIR_100 | {"run1_000200_high_noise.safetensors"}, 2300),
+    ("keep_final", None, W_STATES | W_PAIR_100 | {"run1_000200_high_noise.safetensors"}, 2300),
+    ("keep_weights_last_state", None, W_STATES, 2000),
+    ("keep_every_nth", 2, {"checkpoint-000100"} | W_PAIR_100, 1200),
+])
+def test_expert_files_of_a_step_go_together(preset, every_n, names, freed):
+    assert (len(W), sum(i.bytes for i in W)) == (8, 3500)
+    plan = plan_cleanup(W, preset, every_n=every_n, protected={"final": "resume"})
+    assert (_names(plan.delete), plan.bytes_freed) == (names, freed)
+    plan = plan_cleanup(W, "delete_all", protected={"final": "resume"})
+    assert (len(plan.delete), plan.bytes_freed) == (8, 3500)
+
+
+def _replaced(items, name: str, **changes) -> list[RunItem]:
+    return [RunItem(**{**i.__dict__, **changes}) if i.name == name else i for i in items]
+
+
+def test_a_link_or_problem_in_a_step_keeps_its_group():
+    linked = _replaced(W, "run1_000100_low_noise.safetensors", link=True)
+    plan = plan_cleanup(linked, "keep_last")
+    kept = {i.name: why for i, why in plan.keep}
+    assert {n: kept.get(n) for n in W_PAIR_100} == {n: "link" for n in W_PAIR_100}
+    assert not W_PAIR_100 & _names(plan.delete)
+    broken = _replaced(W, "checkpoint-000100", problem="unreadable: x")
+    for preset in PRESETS:
+        if preset == "keep_best_validation":
+            continue
+        plan = plan_cleanup(broken, preset, every_n=2)
+        kept = {i.name: why for i, why in plan.keep}
+        assert kept.get("checkpoint-000100") == "unreadable: x", preset
+
+
 UNAVAILABLE = {("keep_final", "B"), ("keep_final", "C"),
-               ("keep_best_validation", "A"), ("keep_best_validation", "B")}
+               ("keep_best_validation", "A"), ("keep_best_validation", "B"),
+               ("keep_best_validation", "W")}
 
 
 def _cases():
     for preset in PRESETS:
-        for name, items, scores in (("A", A, {}), ("B", B, {}), ("C", C, C_SCORES), ("D", D, D_SCORES)):
+        for name, items, scores in (("A", A, {}), ("B", B, {}), ("C", C, C_SCORES), ("D", D, D_SCORES),
+                                    ("W", W, {})):
             yield pytest.param(preset, name, items, scores, id=f"{preset}-{name}")
 
 

@@ -37,6 +37,7 @@ class RunItem:
     is_final: bool
     bytes: int
     link: bool = False
+    problem: str | None = None
 
 
 @dataclass(frozen=True)
@@ -164,6 +165,26 @@ def _preset_keeps(
     raise ValueError(f"unknown preset: {preset}")
 
 
+def _held(item: RunItem) -> str | None:
+    return "link" if item.link else item.problem
+
+
+def _group_holds(items: Sequence[RunItem]) -> dict[tuple[int | None, bool], str]:
+    """Weights of one step go or stay together: a held member keeps the group."""
+    holds: dict[tuple[int | None, bool], str] = {}
+    for item in items:
+        reason = _held(item)
+        if item.kind == "weights" and reason:
+            holds.setdefault((item.step, item.is_final), reason)
+    return holds
+
+
+def _hold(item: RunItem, groups: Mapping[tuple[int | None, bool], str]) -> str | None:
+    if reason := _held(item):
+        return reason
+    return groups.get((item.step, item.is_final)) if item.kind == "weights" else None
+
+
 def plan_cleanup(
     items: Sequence[RunItem],
     preset: str,
@@ -174,17 +195,19 @@ def plan_cleanup(
 ) -> CleanupPlan:
     """Split ``items`` into what ``preset`` deletes and what stays, with why.
 
-    A link is never deleted (reason ``"link"``). A ``protected`` name keeps its
-    given reason under every preset except ``delete_all``. ``final`` (folder
-    and file) goes only under ``delete_all``.
+    A link is never deleted (reason ``"link"``), nor an item with a ``problem``
+    (reason the problem); either keeps every weights file of its step. A
+    ``protected`` name keeps its given reason under every preset except
+    ``delete_all``. ``final`` (folder and file) goes only under ``delete_all``.
     """
     protected = protected or {}
     keeps = _preset_keeps(items, preset, every_n, scores or {})
+    groups = _group_holds(items)
     delete: list[RunItem] = []
     keep: list[tuple[RunItem, str]] = []
     for item in items:
-        if item.link:
-            keep.append((item, "link"))
+        if reason := _hold(item, groups):
+            keep.append((item, reason))
         elif preset != "delete_all" and item.name in protected:
             keep.append((item, protected[item.name]))
         elif keeps(item):

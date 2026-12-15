@@ -15,6 +15,8 @@ import re
 import signal
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import structlog
@@ -31,6 +33,8 @@ from app.core.job import (
 from app.core.naming import model_part_from_definition_id
 from app.core.log_tailer import LogTailer, LOG_FILENAME
 from app.core.plugin_manager import plugin_manager
+from app.core.run_storage.guards import live_trainer_reason
+from app.core.run_storage.inventory import JobRef, RunFolder, group_runs, run_key
 
 logger = structlog.get_logger(__name__)
 
@@ -187,6 +191,12 @@ class JobManager:
         # Guard: a queue-advance launch is in flight (status hasn't flipped to
         # RUNNING yet). Prevents two terminal events from each starting a job.
         self._starting: bool = False
+        # Storage cleanup: run-folder keys a cleanup holds (no launch may start
+        # on them), and keys a launch is being admitted on (no cleanup may
+        # hold them). Both change only under self._lock, so a launch and a
+        # cleanup on one folder are one decision, never two that interleave.
+        self._cleanup_holds: set[str] = set()
+        self._launching: dict[str, int] = {}
 
     def set_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         """Store the main event loop for cross-thread broadcasts."""
@@ -1532,7 +1542,34 @@ class JobManager:
                 those WS events. The crash-recovery ``relaunch_paused`` path
                 passes ``False``: a resumed run is already cached, and recovery
                 may run on the event loop where a blocking download is unsafe.
+
+        Every launch path funnels through here, so this is where a storage
+        cleanup's hold on the run folder is honoured: the folder is checked
+        and the launch admitted in one critical section, before any status
+        change, and the admission lasts until the launch has finished.
         """
+        job = self.get_job(job_id)
+        if not job:
+            raise ValueError("Job not found")
+        key = self.run_folder_key(job.config)
+        with self._lock:
+            if key in self._cleanup_holds:
+                raise ValueError("storage cleanup is running on this run folder")
+            self._launching[key] = self._launching.get(key, 0) + 1
+        try:
+            self._start_job_admitted(job_id, clear_stale_signal, preflight)
+        finally:
+            with self._lock:
+                left = self._launching.get(key, 1) - 1
+                if left > 0:
+                    self._launching[key] = left
+                else:
+                    self._launching.pop(key, None)
+
+    def _start_job_admitted(
+        self, job_id: str, clear_stale_signal: bool, preflight: bool,
+    ) -> None:
+        """``start_job`` once the run folder admitted the launch."""
         job = self.get_job(job_id)
         if not job:
             raise ValueError("Job not found")
@@ -1727,8 +1764,17 @@ class JobManager:
                 for j in self._jobs.values()
             ):
                 return None
+            # A job whose run folder a storage cleanup holds is passed over:
+            # start_job would refuse it, and the queue must not spin on it.
             pending = sorted(
-                (j for j in self._jobs.values() if j.status == JobStatus.PENDING),
+                (
+                    j for j in self._jobs.values()
+                    if j.status == JobStatus.PENDING
+                    and not (
+                        self._cleanup_holds
+                        and self.run_folder_key(j.config) in self._cleanup_holds
+                    )
+                ),
                 key=lambda j: (j.priority, j.created_at),
             )
             if not pending:
@@ -1950,6 +1996,96 @@ class JobManager:
             config.get("output_dir", "outputs"), JobManager.run_dir_of_config(config)
         )
 
+    # ── Storage cleanup: run folders, their block and their hold ─────────
+
+    @staticmethod
+    def absolute_run_dir(config: dict) -> str:
+        """The config's run folder as an absolute path, anchored like the trainer's."""
+        return str(JobManager._anchored(JobManager.run_dir_of_config(config)))
+
+    @staticmethod
+    def run_folder_key(config: dict) -> str:
+        """The identity of the config's run folder (see ``inventory.run_key``)."""
+        return run_key(JobManager.absolute_run_dir(config))
+
+    def storage_job_refs(self) -> list[JobRef]:
+        """Every job, from its row and, where it is loaded, from memory (memory wins)."""
+        from app.core.db.repositories.job_repo import JobHistoryRepository
+
+        refs: dict[str, JobRef] = {}
+        for row in JobHistoryRepository().list_for_storage():
+            config = row.get("config")
+            refs[row["id"]] = JobRef(
+                row["id"], str(row.get("status") or ""),
+                config if isinstance(config, dict) else {},
+                float(row.get("created_at") or 0.0), row.get("pid"),
+            )
+        with self._lock:
+            live = list(self._jobs.values())
+        for job in live:
+            refs[job.id] = JobRef(
+                job.id, job.status.value, copy.deepcopy(job.config),
+                float(job.created_at or 0.0), job.pid,
+            )
+        return list(refs.values())
+
+    def storage_runs(self) -> list[RunFolder]:
+        """Every run folder a job resolves to, with the jobs sharing it."""
+        return group_runs(self.storage_job_refs(), self.absolute_run_dir)
+
+    def _active_reason(self, job_id: str, status: str) -> str | None:
+        if status in ("pending", "running", "paused"):
+            return f"job {job_id} is {status}"
+        return None
+
+    def run_folder_block(self, run: RunFolder) -> str | None:
+        """Why the run folder must not be cleaned now, or None."""
+        for ref in run.jobs:
+            live = self.get_job(ref.id)
+            status = live.status.value if live else ref.status
+            reason = self._active_reason(ref.id, status)
+            if reason:
+                return reason
+        pids = [r.pid for r in run.jobs if r.pid]
+        return live_trainer_reason([r.id for r in run.jobs], pids)
+
+    def _refuse_if_held(self, job: Job) -> None:
+        key = self.run_folder_key(job.config)
+        with self._lock:
+            if key in self._cleanup_holds:
+                raise ValueError("storage cleanup is running on this run folder")
+
+    @contextmanager
+    def hold_run_folder(self, run: RunFolder) -> Iterator[None]:
+        """Keep every launch off ``run``'s folder for the body; refuse if it is in use.
+
+        The slow part (rows, the process list) runs first, outside the lock,
+        which is not reentrant. Under it, in one critical section: no other
+        hold, no launch being admitted, no active job in memory on the folder
+        (including one created after the refs were read), then the hold.
+        Raises ``JobConflictError`` with the reason.
+        """
+        reason = self.run_folder_block(run)
+        if reason:
+            raise JobConflictError(reason)
+        key = run_key(run.run_dir)
+        with self._lock:
+            if key in self._cleanup_holds:
+                raise JobConflictError("another cleanup is running on this run folder")
+            if self._launching.get(key):
+                raise JobConflictError("a job is starting on this run folder")
+            for job in self._jobs.values():
+                active = self._active_reason(job.id, job.status.value)
+                if active and self.run_folder_key(job.config) == key:
+                    raise JobConflictError(active)
+            self._cleanup_holds.add(key)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._cleanup_holds.discard(key)
+            self.schedule_advance_queue()
+
     def _delete_job_output_dir(self, job: Job) -> tuple[bool, str | None]:
         """Delete a run's output folder. Returns ``(removed, error)``.
 
@@ -2066,6 +2202,8 @@ class JobManager:
 
         if job.status in [JobStatus.RUNNING, JobStatus.PENDING]:
             raise ValueError(f"Cannot restart job in state {job.status}")
+        # Before the fresh wipe or any state change; start_job checks again.
+        self._refuse_if_held(job)
 
         logger.info("restarting_job", job_id=job_id, fresh=fresh)
 
@@ -2185,6 +2323,8 @@ class JobManager:
             raise ValueError(f"Cannot resume job in state {job.status}")
         if checkpoint_dir is not None and not _RESUMABLE_DIR_RE.match(checkpoint_dir):
             raise ValueError(f"Invalid checkpoint directory: {checkpoint_dir}")
+        # Before select_resumable_checkpoint, which renames backups in the folder.
+        self._refuse_if_held(job)
 
         from app.engine.components.checkpoints import (
             CheckpointUnreadable,

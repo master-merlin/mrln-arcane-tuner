@@ -180,6 +180,21 @@ class JobHistoryRepository:
         ).fetchall()
         return [self._from_row(r) for r in rows]
 
+    def list_for_storage(self) -> list[dict[str, Any]]:
+        """Every row's run-folder inputs, unbounded, newest first.
+
+        Completeness is required, not a nicety: storage cleanup decides which
+        jobs share a run folder (and whether one of them is active) from this
+        list, so a recency window that dropped an old row would let a folder
+        be cleaned while a job it dropped still points at it.
+        """
+        conn = get_db().connection()
+        rows = conn.execute(
+            "SELECT id, status, config, created_at, pid, output_dir "
+            "FROM job_history ORDER BY created_at DESC"
+        ).fetchall()
+        return [self._from_row(r) for r in rows]
+
     def get_by_lora_name(self, lora_name: str) -> list[dict[str, Any]]:
         conn = get_db().connection()
         rows = conn.execute(

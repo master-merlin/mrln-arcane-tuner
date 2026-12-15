@@ -43,8 +43,18 @@ class RunFolder:
 
 
 def run_key(path: str) -> str:
-    """The identity of a run folder: case- and form-normalised absolute path."""
-    return os.path.normcase(os.path.abspath(path))
+    """The identity of a run folder: its resolved parent plus its own name.
+
+    The parent is resolved, so a root reached through a link or written two
+    ways is one folder; the name is not, so a run folder that is itself a
+    link keeps its own identity instead of taking its target's.
+    """
+    p = Path(os.path.abspath(path))
+    try:
+        parent = p.parent.resolve()
+    except (OSError, RuntimeError):
+        parent = p.parent
+    return os.path.normcase(str(parent / p.name))
 
 
 def group_runs(jobs: Iterable[JobRef], resolve: Callable[[dict], str]) -> list[RunFolder]:

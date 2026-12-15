@@ -15,15 +15,22 @@ from pathlib import Path
 RETRY_DELAY_S = 0.2
 
 
-def _gone(path: Path) -> bool:
-    """True only when the path is shown absent; an error looking is not absence."""
+_lstat = os.lstat  # the look afterwards; a seam for tests of a failing look
+
+
+def _look(path: Path) -> tuple[bool, str | None]:
+    """``(gone, error)``: gone only when lstat says the path does not exist.
+
+    Any other error is no proof of absence (``isdir`` and ``lexists`` would
+    read it as absent): it comes back as ``"not verified: ..."``.
+    """
     try:
-        os.lstat(path)
+        _lstat(path)
     except FileNotFoundError:
-        return True
-    except OSError:
-        return False
-    return False
+        return True, None
+    except OSError as exc:
+        return False, f"not verified: {exc}"
+    return False, None
 
 
 def remove_tree_verified(target: Path) -> tuple[bool, str | None]:
@@ -39,9 +46,12 @@ def remove_tree_verified(target: Path) -> tuple[bool, str | None]:
             retry_errors.append(f"{err_path}: {retry_exc}")
 
     shutil.rmtree(target, onexc=_on_error)
-    if not _gone(Path(target)):
-        return False, retry_errors[0] if retry_errors else "the folder is still on disk"
-    return True, None
+    gone, look_error = _look(Path(target))
+    if gone:
+        return True, None
+    if look_error:
+        return False, look_error
+    return False, retry_errors[0] if retry_errors else "the folder is still on disk"
 
 
 def remove_file_verified(target: Path) -> tuple[bool, str | None]:
@@ -60,6 +70,9 @@ def remove_file_verified(target: Path) -> tuple[bool, str | None]:
         except OSError as exc:
             error = str(exc)
             break
-    if _gone(Path(target)):
+    gone, look_error = _look(Path(target))
+    if gone:
         return True, None
+    if look_error:
+        return False, look_error
     return False, error or "the file is still on disk"

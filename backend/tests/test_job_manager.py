@@ -19,6 +19,8 @@ from app.engine.models.registry import registry
 
 # ── Helpers ──────────────────────────────────────────────────────────────
 
+_BACKEND_ROOT = str(pathlib.Path(__file__).resolve().parents[1])
+
 def _make_config(**overrides) -> dict:
     """Build a minimal training config."""
     defaults = {
@@ -504,7 +506,9 @@ class TestOutputDirResolution:
         job = mgr.create_job("flux/dev", _make_config())
 
         result = mgr._get_job_output_dir(job)
-        assert result == os.path.join("outputs", "test_lora_dev")
+        # A relative output_dir is where the trainer puts it: under the backend
+        # root it runs in, never this process's CWD.
+        assert result == os.path.join(_BACKEND_ROOT, "outputs", "test_lora_dev")
 
     def test_output_dir_with_colons_in_definition(self):
         """Colons in definition_id should be replaced with underscores."""
@@ -512,7 +516,8 @@ class TestOutputDirResolution:
         job = mgr.create_job("sdxl/base", _make_config(definition_id="sdxl/base:v1.0"))
 
         result = mgr._get_job_output_dir(job)
-        assert ":" not in result
+        # The run folder's own name; the anchored root may carry a drive colon.
+        assert ":" not in os.path.basename(result)
         assert "base_v1.0" in result
 
     def test_output_dir_default_values(self):
@@ -521,7 +526,7 @@ class TestOutputDirResolution:
         job = mgr.create_job("flux/dev", {})
 
         result = mgr._get_job_output_dir(job)
-        assert result == os.path.join("outputs", "untitled_")
+        assert result == os.path.join(_BACKEND_ROOT, "outputs", "untitled_")
 
 
 # ── Pause / Resume ───────────────────────────────────────────────────────

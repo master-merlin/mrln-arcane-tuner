@@ -1,4 +1,4 @@
-"""One run-folder resolver, containment by resolved path, deletes verified on disk."""
+"""One anchored run-folder resolver, containment by resolved path, deletes verified on disk."""
 from __future__ import annotations
 
 import os
@@ -7,8 +7,11 @@ from pathlib import Path
 import pytest
 
 from app.core.job_manager import JobManager
+from app.core.run_storage import cleanup
 from app.core.run_storage.cleanup import remove_file_verified, remove_tree_verified
 from tests.support.links import make_link
+
+BACKEND_ROOT = Path(__file__).resolve().parents[3]
 
 
 def _config(root, lora: str = "run1") -> dict:
@@ -23,18 +26,21 @@ def test_the_job_resolver_delegates_to_the_config_resolver(tmp_path):
     assert mgr._get_job_output_dir(job) == expected
 
 
+def test_a_relative_output_dir_is_anchored_on_the_backend_root_not_cwd(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    plain = {"lora_name": "run1", "definition_id": "flux/dev"}
+    assert JobManager.output_root_of_config(plain) == str(BACKEND_ROOT / "outputs")
+    assert JobManager.run_dir_of_config(plain) == str(BACKEND_ROOT / "outputs" / "run1_dev")
+    sub = {**plain, "output_dir": "outputs/sub"}
+    assert JobManager.run_dir_of_config(sub) == str(BACKEND_ROOT / "outputs" / "sub" / "run1_dev")
+    absolute = _config(tmp_path / "abs")
+    assert JobManager.run_dir_of_config(absolute) == str(tmp_path / "abs" / "run1_dev")
+
+
 def test_a_contained_run_dir_is_the_resolved_child(tmp_path):
-    path, error = JobManager.contained_run_dir(_config(tmp_path))
+    path, error = JobManager.contained_run_dir(str(tmp_path / "run1_dev"), str(tmp_path))
     assert error is None
     assert path == tmp_path.resolve() / "run1_dev"
-
-
-def test_a_relative_output_root_is_the_trainers_not_the_cwd(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    backend_root = Path(__file__).resolve().parents[3]
-    path, error = JobManager.contained_run_dir({"lora_name": "run1", "definition_id": "flux/dev"})
-    assert error is None
-    assert path == backend_root / "outputs" / "run1_dev"
 
 
 @pytest.mark.parametrize("kind", ["symlink_dir", "junction"])
@@ -51,24 +57,30 @@ def test_a_run_folder_that_is_a_link_is_refused(tmp_path, kind):
     assert removed is False
     assert "refused" in (error or "")
     assert (outside / "keep.txt").exists()
-    path, refusal = JobManager.contained_run_dir(_config(root))
+    path, refusal = JobManager.contained_run_dir(str(root / "run1_dev"), str(root))
     assert path is None and "refused" in (refusal or "")
 
 
-@pytest.mark.parametrize("lora", ["a/b", "..\\x", "../x"])
-def test_a_run_name_with_a_separator_or_dots_is_refused(tmp_path, lora):
+def test_a_run_path_that_is_not_a_plain_child_is_refused(tmp_path):
     root = tmp_path / "outputs"
-    root.mkdir()
-    (tmp_path / "x_dev").mkdir()
     (root / "a" / "b_dev").mkdir(parents=True)
-    path, error = JobManager.contained_run_dir(_config(root, lora))
-    assert path is None
-    assert (error or "").startswith("refused")
+    (tmp_path / "x_dev").mkdir()
+    for target in (
+        os.path.join(str(root), "a", "b_dev"),
+        os.path.join(str(root), "..", "x_dev"),
+        str(root),
+        os.path.join(str(root), "."),
+    ):
+        path, error = JobManager.contained_run_dir(target, str(root))
+        assert path is None, target
+        assert (error or "").startswith("refused"), target
     mgr = JobManager()
-    job = mgr.create_job("flux/dev", _config(root, lora))
-    removed, _ = mgr._delete_job_output_dir(job)
-    assert removed is False
-    assert (tmp_path / "x_dev").is_dir() and (root / "a" / "b_dev").is_dir()
+    job = mgr.create_job("flux/dev", _config(root, "../x"))
+    assert mgr._delete_job_output_dir(job)[0] is False
+    assert (tmp_path / "x_dev").is_dir()
+    dots = JobManager.run_dir_of_config(_config(root, ".."))
+    path, error = JobManager.contained_run_dir(dots, str(root))
+    assert error is None and path == root.resolve() / ".._dev"
 
 
 @pytest.mark.parametrize("kind", ["symlink_dir", "junction"])
@@ -104,6 +116,27 @@ def test_a_locked_file_is_reported_not_claimed(tmp_path, monkeypatch):
     assert "locked" in (reason or "")
     assert len(calls) == 2
     assert target.exists()
+
+
+@pytest.mark.parametrize("helper", ["tree", "file"])
+def test_an_unverifiable_target_is_not_reported_removed(tmp_path, monkeypatch, helper):
+    if helper == "tree":
+        target = tmp_path / "checkpoint-000100"
+        target.mkdir()
+        (target / "a.bin").write_bytes(b"x")
+    else:
+        target = tmp_path / "run1_000100.safetensors"
+        target.write_bytes(b"x")
+
+    def unreadable(path, *args, **kwargs):
+        raise PermissionError(13, "access denied")
+
+    remove = remove_tree_verified if helper == "tree" else remove_file_verified
+    # The removal itself works; only the look afterwards (an lstat) fails.
+    monkeypatch.setattr(cleanup, "_lstat", unreadable)
+    removed, reason = remove(target)
+    assert removed is False
+    assert (reason or "").startswith("not verified")
 
 
 def test_a_tree_and_a_file_are_removed_and_verified(tmp_path):

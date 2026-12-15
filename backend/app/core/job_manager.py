@@ -1939,37 +1939,39 @@ class JobManager:
         return _parse_persisted_log_lines(log_path, limit=limit)
 
     @staticmethod
+    def output_root_of_config(config: dict) -> str:
+        """The config's output root, as the trainer sees it.
+
+        The trainer runs with the backend root as its working directory
+        (``StandardPlugin.start_training``), so a relative ``output_dir`` such
+        as the default ``"outputs"`` lives there, never under this process's
+        CWD (ARCHITECTURE D10.9).
+        """
+        output_dir = config.get("output_dir", "outputs")
+        if os.path.isabs(output_dir):
+            return output_dir
+        return os.path.normpath(os.path.join(str(_BACKEND_ROOT), output_dir))
+
+    @staticmethod
     def run_dir_of_config(config: dict) -> str:
         """The run folder a training config writes into: the one resolver.
 
         Must match the path logic in the trainers:
         All families: {output_root}/{lora_name}_{definition_id}
         """
-        output_dir = config.get("output_dir", "outputs")
         lora_name = config.get("lora_name", "untitled")
         definition_id = config.get("definition_id", "")
         model_part = model_part_from_definition_id(definition_id)
         run_name = f"{lora_name}_{model_part}"
-        return os.path.join(output_dir, run_name)
+        return os.path.join(JobManager.output_root_of_config(config), run_name)
 
     def _get_job_output_dir(self, job: Job) -> str:
         """Resolve the output directory for a job from its config."""
         return self.run_dir_of_config(job.config)
 
     @staticmethod
-    def _anchored(path: str) -> Path:
-        """A relative path the trainer was given, as the trainer sees it.
-
-        The trainer runs with the backend root as its working directory
-        (``StandardPlugin.start_training``), so a relative ``output_dir`` such
-        as the default ``"outputs"`` lives there, not under this process's CWD.
-        """
-        p = Path(path)
-        return p if p.is_absolute() else _BACKEND_ROOT / p
-
-    @staticmethod
-    def _contain(output_dir: str, run_dir: str) -> tuple[Path | None, str | None]:
-        """``run_dir`` as one real child folder of ``output_dir``, or a refusal.
+    def contained_run_dir(run_dir: str, root: str) -> tuple[Path | None, str | None]:
+        """``run_dir`` as one real child folder of ``root``, or a refusal.
 
         The root is resolved (it may be reached through a link); the run folder
         must not itself be a link or junction, its name must be one plain path
@@ -1977,36 +1979,24 @@ class JobManager:
         path is the one to use: never the unresolved input.
         """
         try:
-            root = JobManager._anchored(output_dir).resolve()
-            target = JobManager._anchored(run_dir)
+            resolved_root = Path(root).resolve()
+            target = Path(run_dir)
             name = target.name
             if name in ("", ".", "..") or target.is_symlink() or target.is_junction():
                 return None, "refused: the run folder is a link or not a plain name"
             resolved = target.resolve()
         except (OSError, RuntimeError, ValueError) as exc:
             return None, f"refused: the run folder cannot be resolved ({exc})"
-        if resolved != root / name or resolved.parent != root:
+        if resolved != resolved_root / name or resolved.parent != resolved_root:
             return None, "refused: that path is not a run folder inside the output root"
         return resolved, None
-
-    @staticmethod
-    def contained_run_dir(config: dict) -> tuple[Path | None, str | None]:
-        """The config's run folder, contained in its output root, or a refusal."""
-        return JobManager._contain(
-            config.get("output_dir", "outputs"), JobManager.run_dir_of_config(config)
-        )
 
     # ── Storage cleanup: run folders, their block and their hold ─────────
 
     @staticmethod
-    def absolute_run_dir(config: dict) -> str:
-        """The config's run folder as an absolute path, anchored like the trainer's."""
-        return str(JobManager._anchored(JobManager.run_dir_of_config(config)))
-
-    @staticmethod
     def run_folder_key(config: dict) -> str:
         """The identity of the config's run folder (see ``inventory.run_key``)."""
-        return run_key(JobManager.absolute_run_dir(config))
+        return run_key(JobManager.run_dir_of_config(config))
 
     def storage_job_refs(self) -> list[JobRef]:
         """Every job, from its row and, where it is loaded, from memory (memory wins)."""
@@ -2032,7 +2022,7 @@ class JobManager:
 
     def storage_runs(self) -> list[RunFolder]:
         """Every run folder a job resolves to, with the jobs sharing it."""
-        return group_runs(self.storage_job_refs(), lambda ref: [self.absolute_run_dir(ref.config)])
+        return group_runs(self.storage_job_refs(), lambda ref: [self.run_dir_of_config(ref.config)])
 
     def _active_reason(self, job_id: str, status: str) -> str | None:
         if status in ("pending", "running", "paused"):
@@ -2107,14 +2097,14 @@ class JobManager:
         from app.core.run_storage.cleanup import remove_tree_verified
 
         output_dir = self._get_job_output_dir(job)
-        if not output_dir or not os.path.lexists(self._anchored(output_dir)):
+        if not output_dir or not os.path.lexists(output_dir):
             return False, None
 
         # Never delete the output ROOT, only a run folder inside it, and never
         # through a link: a run folder that is a symlink or junction would take
         # its target's files with it. This call is reachable from a user
         # clicking Delete, not just from a restart.
-        target, refusal = self._contain(job.config.get("output_dir", "outputs"), output_dir)
+        target, refusal = self.contained_run_dir(output_dir, self.output_root_of_config(job.config))
         if target is None:
             logger.error(
                 "refusing_to_delete_job_output_dir",

@@ -663,6 +663,28 @@ def test_recorded_prefixes_reach_the_row_detail_and_apply(client, mgr, tmp_path,
     assert sorted(p.name for p in run.iterdir()) == []
 
 
+TRAINER_FOLDERS = ("lora_sdxl_base_1.0", "untitled_sdxl_base_1.0")
+
+
+def test_a_pending_job_without_naming_fields_blocks_the_trainers_folder(client, mgr, tmp_path):
+    # The trainer fills a missing lora_name and definition_id with its own
+    # defaults: its checkpoints and its log go to these folders.
+    pending = mgr.create_job("flux/dev", {"output_dir": str(tmp_path)})
+    assert pending.status == JobStatus.PENDING
+    for name in TRAINER_FOLDERS:
+        _state(tmp_path / name, 100)
+        _state(tmp_path / name, 200)
+    rows = {r["run_name"]: r for r in _mine(client.get("/api/storage/runs").json(), pending)}
+    for name in TRAINER_FOLDERS:
+        assert rows[name]["exists"] and "pending" in rows[name]["blocked"], rows.keys()
+        plan = _preview(client, rows[name]["run_id"], "keep_last")
+        assert [d["name"] for d in plan["delete"]] == ["checkpoint-000100"]
+        before = _listing(tmp_path)
+        r = _apply(client, rows[name]["run_id"], "keep_last", plan)
+        assert r.status_code == 409 and "pending" in r.json()["detail"], r.text
+        assert _listing(tmp_path) == before
+
+
 def test_an_unreadable_active_config_blocks_every_surface(client, mgr, tmp_path, monkeypatch):
     job = _job(mgr, tmp_path)
     _fixture(tmp_path, FIX_B)

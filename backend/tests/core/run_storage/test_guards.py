@@ -449,3 +449,20 @@ def test_a_relative_resume_target_is_the_backend_roots(tmp_path, rows, monkeypat
     with pytest.raises(JobConflictError, match="is pending"):
         with mgr.hold_run_folder(run, NO_TRAINERS):
             pytest.fail("the hold must not be granted")
+
+
+@pytest.mark.parametrize("lora", ["lora", "untitled"])
+def test_a_job_without_naming_fields_meets_the_hold_on_each_trainer_folder(tmp_path, rows, lora):
+    mgr = JobManager()
+    done = mgr.create_job("flux/dev", {"output_dir": str(tmp_path), "lora_name": lora,
+                                       "definition_id": "sdxl_base_1.0"})
+    done.status = JobStatus.COMPLETED
+    run = _run_of(mgr, done.id)
+    with patch.object(mgr, "schedule_advance_queue"):
+        with mgr.hold_run_folder(run, NO_TRAINERS):
+            with pytest.raises(ValueError, match="storage cleanup"):
+                mgr.create_job("flux/dev", {"output_dir": str(tmp_path)})
+        mgr.create_job("flux/dev", {"output_dir": str(tmp_path)})
+        with pytest.raises(JobConflictError, match="is pending"):
+            with mgr.hold_run_folder(run, NO_TRAINERS):
+                pytest.fail("the hold must not be granted")

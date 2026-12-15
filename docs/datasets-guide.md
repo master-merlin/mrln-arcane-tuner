@@ -584,7 +584,9 @@ validation history and the job records are never deleted here.
 
 A run folder can't be cleaned while one of its jobs is pending, running or
 paused, while a trainer process of one of its jobs may still be alive, or
-while an active job's settings can't be read; the run shows why. While a
+while an active job's settings can't be read; the run shows why. A job whose
+settings leave out the LoRA name or the model counts for every folder the
+trainer may fill them in with (`lora_…`, `untitled_…`, `…_sdxl_base_1.0`). While a
 cleanup runs on a folder, no job can start on it, be created or edited onto
 it, resume from it or delete its files.
 

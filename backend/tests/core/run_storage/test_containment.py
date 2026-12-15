@@ -37,6 +37,51 @@ def test_a_relative_output_dir_is_anchored_on_the_backend_root_not_cwd(tmp_path,
     assert JobManager.run_dir_of_config(absolute) == str(tmp_path / "abs" / "run1_dev")
 
 
+def _launch_definition(monkeypatch, config: dict) -> str:
+    """The definition id the plugin passes the trainer for ``config``."""
+    from unittest.mock import MagicMock
+
+    from app.engine.models import training_plugin as tp
+
+    argv: list[str] = []
+
+    def popen(cmd, **kwargs):  # noqa: ANN001
+        argv.extend(cmd)
+        if hasattr(kwargs.get("stdout"), "close"):
+            kwargs["stdout"].close()
+        return MagicMock()
+
+    monkeypatch.setattr(tp.subprocess, "Popen", popen)
+    tp.StandardPlugin().start_training(dict(config))
+    return argv[argv.index("--definition_id") + 1]
+
+
+@pytest.mark.parametrize("named", [{}, {"lora_name": "x"}, {"definition_id": "org/m:v"}])
+def test_the_run_folders_of_a_config_hold_every_writers_folder(tmp_path, monkeypatch, named):
+    import run_trainer
+    from app.api.training.job_routes import _resolve_sample_dir
+    from app.core.naming import model_part_from_definition_id
+    from app.engine.components.checkpoints import resolve_lora_name
+
+    config = {"output_dir": str(tmp_path), **named}
+    definition = _launch_definition(monkeypatch, config)
+    part = model_part_from_definition_id(definition)
+    writers = {
+        f"{resolve_lora_name(config)}_{part}",  # checkpoints and samples (the trainer's default name)
+        os.path.basename(run_trainer._resolve_output_dir(config, definition)),  # the trainer's log
+        os.path.basename(JobManager.run_dir_of_config(config)),  # logs read, reattach, restart
+        _resolve_sample_dir(type("J", (), {"config": config})()).parent.name,  # the samples route
+    }
+    folders = JobManager.run_dirs_of_config(config)
+    assert folders[0] == JobManager.run_dir_of_config(config)
+    assert {os.path.dirname(f) for f in folders} == {str(tmp_path)}
+    assert writers <= {os.path.basename(f) for f in folders}
+    # One field named: one folder per default of the other; none: all four.
+    assert len(folders) == (2 if named else 4)
+    named_both = {"output_dir": str(tmp_path), "lora_name": "x", "definition_id": "org/m:v"}
+    assert JobManager.run_dirs_of_config(named_both) == [JobManager.run_dir_of_config(named_both)]
+
+
 def test_a_contained_run_dir_is_the_resolved_child(tmp_path):
     path, error = JobManager.contained_run_dir(str(tmp_path / "run1_dev"), str(tmp_path))
     assert error is None

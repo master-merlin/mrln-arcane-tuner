@@ -93,6 +93,13 @@ _MIRROR_LEVEL = {"log": "info", "warning": "warning"}
 # the clear) — set-site and clear-compare must never drift apart.
 _PREFLIGHT_DOWNLOAD_LABEL = "Downloading base model…"
 
+# The defaults the writers give a config that leaves a naming field out
+# (``run_dirs_of_config``): this resolver's and ``run_trainer``'s lora name,
+# then the trainer's (``pipeline_optimization``, ``sampling``); and the
+# definition ``StandardPlugin.start_training`` launches with.
+_LORA_NAME_DEFAULTS = ("untitled", "lora")
+_LAUNCH_DEFINITION_DEFAULT = "sdxl_base_1.0"
+
 # Training-state folder names a job can resume from (mirrors the saver +
 # the validation regex in job_routes.py). Anchored, so it also blocks path
 # traversal in the user-supplied checkpoint_dir.
@@ -1984,6 +1991,24 @@ class JobManager:
         run_name = f"{lora_name}_{model_part}"
         return os.path.join(JobManager.output_root_of_config(config), run_name)
 
+    @staticmethod
+    def run_dirs_of_config(config: dict) -> list[str]:
+        """Every run folder a job of this config may write, ``run_dir_of_config``'s first.
+
+        A config may leave ``lora_name`` or ``definition_id`` out, and each
+        writer fills it with its own default: this resolver and the trainer's
+        log ``"untitled"``, the trainer's checkpoints and samples ``"lora"``;
+        the launch passes ``"sdxl_base_1.0"`` where this resolver uses ``""``.
+        None is renamed (folders on disk carry them), so a cleanup treats the
+        job as using each of them.
+        """
+        names = (config["lora_name"],) if "lora_name" in config else _LORA_NAME_DEFAULTS
+        ids = (config["definition_id"],) if config.get("definition_id") else ("", _LAUNCH_DEFINITION_DEFAULT)
+        root = JobManager.output_root_of_config(config)
+        dirs = [JobManager.run_dir_of_config(config)]
+        dirs += [os.path.join(root, f"{n}_{model_part_from_definition_id(d)}") for n in names for d in ids]
+        return list(dict.fromkeys(dirs))
+
     def _get_job_output_dir(self, job: Job) -> str:
         """Resolve the output directory for a job from its config."""
         return self.run_dir_of_config(job.config)
@@ -2053,11 +2078,16 @@ class JobManager:
 
         The row's ``output_dir`` is written by the trainer and never changed by
         a config edit, so a job whose config moved still holds its old folder;
-        that folder's root is its parent.
+        that folder's root is its parent. A writer's folder for a naming
+        field the config leaves out (``run_dirs_of_config``) counts where it
+        exists: a run nothing wrote is not listed.
         """
         dirs = []
         if ref.config_error is None:  # an unreadable config names no folder
-            dirs.append((self.run_dir_of_config(ref.config), self.output_root_of_config(ref.config), True))
+            root = self.output_root_of_config(ref.config)
+            first, *others = self.run_dirs_of_config(ref.config)
+            dirs.append((first, root, True))
+            dirs += [(d, root, True) for d in others if os.path.lexists(d)]
         if ref.stored_output_dir:
             stored = ref.stored_output_dir
             if not os.path.isabs(stored):
@@ -2086,9 +2116,10 @@ class JobManager:
 
     @classmethod
     def _folder_keys(cls, config: dict) -> set[str]:
-        """The run-folder keys a config acts on: the folder it writes, and the
-        real parent of the checkpoint it resumes from."""
-        keys = {cls.run_folder_key(config)}
+        """The run-folder keys a config acts on: every folder it may write
+        (``run_dirs_of_config``), and the real parent of the checkpoint it
+        resumes from."""
+        keys = {run_key(d) for d in cls.run_dirs_of_config(config)}
         target = config.get("resume_from_checkpoint")
         if isinstance(target, str) and target:
             keys.add(os.path.dirname(run_key(anchored(target))))

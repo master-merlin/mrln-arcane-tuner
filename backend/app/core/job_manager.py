@@ -2067,6 +2067,7 @@ class JobManager:
                 lora_files=tuple(row.get("lora_files") or ()),
                 dataset_names=tuple(row.get("dataset_names") or ()),
                 config_error=None if isinstance(config, dict) else f"the stored config of job {job_id} cannot be read",
+                finished_at=(job.finished_at if job else row.get("finished_at")) or None,
             ))
         return refs
 
@@ -2140,17 +2141,25 @@ class JobManager:
         """Why the run folder must not be cleaned now, or None.
 
         A job counts as active by its in-memory status or by its row's; a
-        trainer counts until the process table shows it gone.
+        trainer counts until the process table shows it gone. A recorded
+        pid whose command line can't be read counts too (a backend restart
+        can mark a job stopped while its trainer lives on), until its start
+        time falls outside the job's lifetime: then the OS reused the pid.
         """
         for ref in run.jobs:
             reason = self._ref_active(ref)
             if reason:
                 return reason
-        # A finished job's pid may since name another process (pids are
-        # reused): only an active job's pids count; a finished job's trainer
-        # still alive is caught by its command line, which names the job.
-        pids = [p for r in run.jobs if self._ref_active(r) for p in r.pids]
-        return live_trainer_reason(trainers, [r.id for r in run.jobs], pids)
+        lifetimes: dict[int, tuple[float | None, float | None]] = {}
+        for ref in run.jobs:
+            for pid in ref.pids:
+                # A pid recorded for two jobs: the widest lifetime of the two.
+                created, finished = lifetimes.get(pid, (ref.created_at or None, ref.finished_at))
+                lifetimes[pid] = (
+                    None if created is None or not ref.created_at else min(created, ref.created_at),
+                    None if finished is None or ref.finished_at is None else max(finished, ref.finished_at),
+                )
+        return live_trainer_reason(trainers, [r.id for r in run.jobs], list(lifetimes), lifetimes)
 
     @contextmanager
     def _admit_run_folder(self, job: Job) -> Iterator[None]:

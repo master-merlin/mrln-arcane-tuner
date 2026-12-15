@@ -7,10 +7,15 @@ Failing to look is never read as "gone".
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Collection
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass, field
 
 TRAINER_SCRIPT = "run_trainer"
+# Seconds a process start may lie outside its job's lifetime and still be its
+# trainer: both clocks are the wall clock, read at slightly different moments.
+CLOCK_SLACK = 2.0
+
+Lifetime = tuple[float | None, float | None]  # (job created, job finished); None: unknown, not over
 
 
 @dataclass(frozen=True)
@@ -20,11 +25,13 @@ class Trainers:
     ``cmdlines``: ``(pid, command line)`` of each readable process that runs
     the trainer script. ``unreadable``: pids whose command line can't be read
     and that are not shown gone or zombie. ``error``: the listing failed.
+    ``started``: the start time of each unreadable pid whose start could be read.
     """
 
     cmdlines: tuple[tuple[int, str], ...]
     unreadable: frozenset[int]
     error: str | None
+    started: Mapping[int, float] = field(default_factory=dict)
 
 
 def scan_trainers(process_iter: Callable | None = None) -> Trainers:
@@ -34,8 +41,9 @@ def scan_trainers(process_iter: Callable | None = None) -> Trainers:
     listing = process_iter or psutil.process_iter
     cmdlines: list[tuple[int, str]] = []
     unreadable: set[int] = set()
+    started: dict[int, float] = {}
     try:
-        for proc in listing(["pid", "cmdline", "status"]):
+        for proc in listing(["pid", "cmdline", "status", "create_time"]):
             pid = proc.info.get("pid")
             cmdline = proc.info.get("cmdline")
             if cmdline:
@@ -44,13 +52,30 @@ def scan_trainers(process_iter: Callable | None = None) -> Trainers:
                     cmdlines.append((pid, text))
             elif proc.info.get("status") != psutil.STATUS_ZOMBIE:
                 unreadable.add(pid)
+                if isinstance(proc.info.get("create_time"), (int, float)):
+                    started[pid] = float(proc.info["create_time"])
     except (psutil.Error, OSError) as exc:
         return Trainers((), frozenset(), f"the process list cannot be read ({exc})")
-    return Trainers(tuple(cmdlines), frozenset(unreadable), None)
+    return Trainers(tuple(cmdlines), frozenset(unreadable), None, started)
+
+
+def _reused(start: float | None, lifetime: Lifetime | None) -> bool:
+    """Whether a process that started at ``start`` is shown not to be the
+    trainer of a job alive over ``lifetime``: it began before the job or
+    after the job ended. Anything unknown proves nothing."""
+    if start is None or lifetime is None:
+        return False
+    created, finished = lifetime
+    if created is not None and start < created - CLOCK_SLACK:
+        return True
+    return finished is not None and start > finished + CLOCK_SLACK
 
 
 def live_trainer_reason(
-    trainers: Trainers, job_ids: Collection[str], pids: Collection[int]
+    trainers: Trainers,
+    job_ids: Collection[str],
+    pids: Collection[int],
+    lifetimes: Mapping[int, Lifetime] | None = None,
 ) -> str | None:
     """A reason the folder must stay untouched, or None when no trainer is alive.
 
@@ -58,7 +83,9 @@ def live_trainer_reason(
     included (``StandardPlugin.start_training``), so a readable command line
     names its job. A process whose command line can't be read (another user's,
     access denied) counts only when its pid is one held for these jobs, so an
-    ordinary host's unreadable system processes don't block every folder.
+    ordinary host's unreadable system processes don't block every folder;
+    and, the job finished, only until its start time shows the pid reused
+    (``lifetimes``: each pid's job lifetime).
     """
     if trainers.error:
         return trainers.error
@@ -68,6 +95,6 @@ def live_trainer_reason(
         if hit:
             return f"a trainer of job {hit} is still running (pid {pid})"
     for pid in pids:
-        if pid in trainers.unreadable:
+        if pid in trainers.unreadable and not _reused(trainers.started.get(pid), (lifetimes or {}).get(pid)):
             return f"process {pid} of this run cannot be inspected and may still be alive"
     return None

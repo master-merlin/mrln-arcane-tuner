@@ -51,6 +51,7 @@ class JobRef:
     lora_files: tuple[str, ...] = ()  # the weights its record lists (checkpoints rows)
     dataset_names: tuple[str, ...] = ()  # the datasets its record lists (job_datasets rows)
     config_error: str | None = None  # the stored config could not be read
+    finished_at: float | None = None  # when its last run ended; None: unknown or not over
 
 
 @dataclass(frozen=True)

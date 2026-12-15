@@ -35,8 +35,8 @@ def _run_of(mgr: JobManager, job_id: str):
 
 
 class _Proc:
-    def __init__(self, pid, cmdline, status="running"):
-        self.info = {"pid": pid, "cmdline": cmdline, "status": status}
+    def __init__(self, pid, cmdline, status="running", create_time=None):
+        self.info = {"pid": pid, "cmdline": cmdline, "status": status, "create_time": create_time}
 
 
 def _listing(*procs):
@@ -111,23 +111,33 @@ def test_a_trainer_shown_gone_does_not_block(listing, pids):
     assert live_trainer_reason(scan_trainers(listing), ["J1"], pids) is None
 
 
+CREATED, FINISHED = 1_000.0, 2_000.0
+
+
+@pytest.mark.parametrize("status", [JobStatus.STOPPED, JobStatus.COMPLETED, JobStatus.FAILED])
 @pytest.mark.parametrize(
-    "status,blocked",
-    [(JobStatus.STOPPED, False), (JobStatus.COMPLETED, False), (JobStatus.FAILED, False),
-     (JobStatus.RUNNING, True)],
+    "where,started,blocked",
+    [
+        ("row", None, True),  # its start can't be read: it may be the trainer
+        ("row", 1_500.0, True),  # started while the job ran: it may be the trainer
+        ("row", 3_000.0, False),  # started after the job ended: the pid was reused
+        ("row", 500.0, False),  # older than the job: never its trainer
+        ("memory", None, True),
+        ("memory", 3_000.0, False),
+    ],
 )
-def test_only_an_active_jobs_unreadable_pid_blocks_its_folder(tmp_path, rows, status, blocked):
-    """A finished job's pid may since name another process (the OS reuses
-    pids): one whose command line can't be read must not block forever."""
+def test_a_finished_jobs_unreadable_pid_blocks_until_shown_reused(tmp_path, rows, status, where, started, blocked):
+    """A backend restart can mark a job stopped while its trainer lives on, so
+    an unreadable recorded pid counts; one whose process began outside the
+    job's lifetime is another process (the OS reuses pids) and never blocks."""
     mgr = JobManager()
     job = mgr.create_job("flux/dev", _config(tmp_path))
-    job.status = status
-    job.pid = None
-    rows.append({"id": job.id, "status": status.value, "config": _config(tmp_path),
-                 "created_at": 1.0, "pid": 4242, "output_dir": None})
+    job.status, job.created_at, job.finished_at = status, CREATED, FINISHED
+    job.pid = 4242 if where == "memory" else None
+    rows.append({"id": job.id, "status": status.value, "config": _config(tmp_path), "created_at": CREATED,
+                 "finished_at": FINISHED, "pid": 4242 if where == "row" else None, "output_dir": None})
     run = _run_of(mgr, job.id)
-    assert 4242 in run.jobs[0].pids
-    trainers = scan_trainers(_listing(_Proc(4242, None)))
+    trainers = scan_trainers(_listing(_Proc(4242, None, create_time=started)))
     assert bool(mgr.run_folder_block(run, trainers)) is blocked
 
 

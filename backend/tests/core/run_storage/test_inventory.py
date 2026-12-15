@@ -16,7 +16,7 @@ from app.core.run_storage.inventory import (
     read_validation_records,
     run_datasets,
     run_key,
-    recorded_datasets,
+    read_recorded,
     run_prefixes,
     scan_run_folder,
 )
@@ -229,8 +229,8 @@ def test_a_state_folder_holding_a_link_is_marked_and_never_validated(tmp_path, m
     import app.engine.components.checkpoints as ckpt
 
     seen = []
-    real = ckpt.checkpoint_resumable
-    monkeypatch.setattr(ckpt, "checkpoint_resumable", lambda f: (seen.append(Path(f).name), real(f))[1])
+    real = ckpt._checkpoint_content_intact
+    monkeypatch.setattr(ckpt, "_checkpoint_content_intact", lambda f: (seen.append(Path(f).name), real(f))[1])
     items = {i.name: i for i in scan_run_folder(run, {"run1"})}
     assert items["checkpoint-000200"].link and items["checkpoint-000200"].bytes == 0
     assert protected_folders(run, list(items.values()), []) == {"checkpoint-000100": "resume"}
@@ -302,7 +302,8 @@ def test_a_moved_job_keeps_its_old_prefix_and_datasets(tmp_path):
     assert run_prefixes(run) == {"run1"}
     assert [i.name for i in scan_run_folder(old, run_prefixes(run))] == ["run1_000100.safetensors"]
     assert run_datasets(run) == ["old"]
-    assert run_datasets(runs["run2_dev"]) == ["new"]
+    # The job's own record wins over its current config on every folder.
+    assert run_datasets(runs["run2_dev"]) == ["old"]
 
 
 def test_an_unreadable_folder_or_entry_is_never_read_as_empty(tmp_path, monkeypatch):
@@ -339,7 +340,7 @@ def test_a_link_target_is_never_stat_ed(tmp_path, monkeypatch):
     (outside / "big.bin").write_bytes(b"x" * 5000)
     make_link("junction" if os.name == "nt" else "symlink_dir", run / "checkpoint-000100", outside)
     followed: list[str] = []
-    real_stat, real_path_stat, real_size = os.stat, Path.stat, os.path.getsize
+    real_stat, real_path_stat, real_size, real_real = os.stat, Path.stat, os.path.getsize, os.path.realpath
 
     def note(path, follow) -> None:
         if follow:
@@ -360,14 +361,21 @@ def test_a_link_target_is_never_stat_ed(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "stat", stat)
     monkeypatch.setattr(Path, "stat", path_stat)
     monkeypatch.setattr(os.path, "getsize", getsize)
+    monkeypatch.setattr(os.path, "realpath", lambda path, **kw: (note(path, True), real_real(path, **kw))[1])
     items = scan_run_folder(run, {"run1"})
+    resumer = _ref("J2", "run2", tmp_path, 1.0, resume_from_checkpoint=str(tmp_path / "run2_dev" / "checkpoint-000100"))
+    protected = protected_folders(run, items, [resumer])
+    read_recorded(run, items)
     monkeypatch.undo()
+    assert protected == {}
     assert [(i.name, i.kind, i.link, i.bytes) for i in items] == [("checkpoint-000100", "state", True, 0)]
-    assert not [p for p in followed if str(outside) in p or os.path.basename(p) == "checkpoint-000100"]
+    link = os.path.normcase(str(run / "checkpoint-000100"))
+    assert not [p for p in followed if str(outside) in p or os.path.normcase(p) == link]
 
 
 @pytest.mark.parametrize(
-    "name", ["C:x.bin", "\\\\srv\\share\\x", "/abs", "a/../../x", "..\\x", "", "adapter/D:/x.bin"]
+    "name", ["C:x.bin", "\\\\srv\\share\\x", "/abs", "a/../../x", "..\\x", "", "adapter/D:/x.bin",
+             "adapter/\\outside.pt"]
 )
 def test_manifest_names_that_leave_the_folder(tmp_path, name):
     folder = _state_dir(tmp_path / "checkpoint-000100")
@@ -460,6 +468,73 @@ def test_a_run_is_listed_under_the_datasets_it_was_trained_on(tmp_path):
     edited = _ref("J1", "run1", tmp_path, 1.0, datasets=[{"dataset_name": "edited"}])
     runs = group_runs([edited], _resolve)
     items = scan_run_folder(run, {"run1"})
-    assert recorded_datasets(run, items) == {"first", "second"}
-    assert run_datasets(runs[0], recorded_datasets(run, items)) == ["first", "second"]
-    assert run_datasets(runs[0], recorded_datasets(tmp_path / "none", [])) == ["edited"]
+    recorded = read_recorded(run, items)
+    assert recorded.datasets == {"first", "second"}
+    assert run_datasets(runs[0], recorded.datasets) == ["first", "second"]
+    assert run_datasets(runs[0], read_recorded(tmp_path / "none", []).datasets) == ["edited"]
+
+
+def test_the_fallback_prefers_the_jobs_record(tmp_path):
+    def ref(job_id, rows, stored=None):
+        return JobRef(job_id, "completed", {"output_dir": str(tmp_path), "lora_name": "run1",
+                                            "definition_id": "flux/dev", "datasets": [{"dataset_name": "B"}]},
+                      1.0, stored_output_dir=stored, dataset_names=rows)
+
+    assert run_datasets(group_runs([ref("J1", ("A",))], _resolve)[0]) == ["A"]
+    assert run_datasets(group_runs([ref("J2", ())], _resolve)[0]) == ["B"]
+    moved = {r.run_name: r for r in group_runs([ref("J3", ("A",), str(tmp_path / "old_dev"))], _resolve)}
+    assert run_datasets(moved["old_dev"]) == ["A"]
+
+
+def _record(folder: Path, lora: str, *datasets: str) -> None:
+    config = {"lora_name": lora, "datasets": [{"dataset_name": d} for d in datasets]}
+    (folder / "training_state.json").write_text(json.dumps({"global_step": 100, "config": config}))
+
+
+def test_a_moved_dual_expert_job_keeps_its_prefix_from_the_record(tmp_path):
+    run = tmp_path / "run1_dev"
+    _record(_state_dir(run / "checkpoint-000100"), "run1", "A")
+    for name in ("run1_000100_high_noise.safetensors", "run1_000100_low_noise.safetensors"):
+        (run / name).write_bytes(b"x" * 100)
+    moved = _ref("J1", "run2", tmp_path, 1.0, stored=str(run))
+    folder = {r.run_name: r for r in group_runs([moved], _resolve)}["run1_dev"]
+    assert run_prefixes(folder) == set()
+    recorded = read_recorded(run, scan_run_folder(run, set()))
+    assert recorded.prefixes == {"run1"}
+    names = {i.name for i in scan_run_folder(run, run_prefixes(folder, recorded.prefixes))}
+    assert names == {"checkpoint-000100", "run1_000100_high_noise.safetensors", "run1_000100_low_noise.safetensors"}
+
+
+def test_a_linked_training_state_is_never_read(tmp_path, monkeypatch):
+    run = tmp_path / "run1_dev"
+    folder = _state_dir(run / "checkpoint-000100")
+    (folder / "training_state.json").unlink()
+    outside = tmp_path / "outside.json"
+    outside.write_text(json.dumps({"config": {"lora_name": "evil", "datasets": [{"dataset_name": "X"}]}}))
+    make_link("symlink_file", folder / "training_state.json", outside)
+    read = []
+    real = Path.read_text
+    monkeypatch.setattr(Path, "read_text", lambda self, *a, **k: (read.append(str(self)), real(self, *a, **k))[1])
+    recorded = read_recorded(run, scan_run_folder(run, {"run1"}))
+    assert recorded.datasets is None and recorded.prefixes == set()
+    assert not [p for p in read if p.endswith("training_state.json")]
+
+
+def test_an_unscored_pass_still_counts_for_the_order(tmp_path):
+    _metrics(tmp_path / "r", {"step": 100, "mean": 0.5}, {"step": 300, "mean": None}, {"step": 200, "mean": 0.4})
+    assert read_validation_records(tmp_path / "r").problem
+
+
+def test_relative_paths_in_records_are_the_backend_roots(tmp_path, monkeypatch):
+    from app.core.run_storage import inventory
+
+    monkeypatch.setattr(inventory, "BACKEND_ROOT", tmp_path)
+    monkeypatch.chdir(tmp_path / "..")
+    run = tmp_path / "outputs" / "run1_dev"
+    _state_dir(run / "checkpoint-000100")
+    _state_dir(run / "checkpoint-000200")
+    ref = JobRef("J1", "completed", {"resume_from_checkpoint": os.path.join("outputs", "run1_dev", "checkpoint-000100")},
+                 1.0, stored_output_dir=str(run), lora_files=(os.path.join("outputs", "run1_dev", "old_000100.safetensors"),))
+    folder = group_runs([ref], lambda r: [(r.stored_output_dir, str(tmp_path / "outputs"), False)])[0]
+    assert run_prefixes(folder) == {"old"}
+    assert protected_folders(run, scan_run_folder(run, set()), [ref]).get("checkpoint-000100") == "resume"

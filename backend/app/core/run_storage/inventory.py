@@ -26,6 +26,17 @@ from app.engine.components import run_history
 from app.engine.components.run_history import is_step
 
 METRICS_FILE = "validation_metrics.jsonl"
+STATE_FILE = "training_state.json"
+# The trainer runs with the backend root as its working directory: a relative
+# path in a record (a resume target, a weights file) is relative to it.
+BACKEND_ROOT = Path(__file__).resolve().parents[3]
+
+
+def anchored(path: str) -> str:
+    """A recorded path as the trainer meant it: a relative one joins the backend root."""
+    if os.path.isabs(path):
+        return os.path.abspath(path)
+    return os.path.normpath(os.path.join(str(BACKEND_ROOT), path))
 MANIFEST_FILE = "checkpoint_manifest.json"
 
 
@@ -116,21 +127,23 @@ def group_runs(
 _LORA_FILE_RE = re.compile(r"^(.+)_(?:final|\d{6,})(?:_high_noise|_low_noise)?\.safetensors$")
 
 
-def run_prefixes(run: RunFolder) -> set[str]:
+def run_prefixes(run: RunFolder, recorded: Collection[str] = ()) -> set[str]:
     """The weight-file name prefixes written into this folder.
 
-    The resolved lora names of the jobs whose config names the folder, plus
-    the prefixes of the weights any of its jobs' records list inside it (a job
-    whose config was renamed since keeps its old files).
+    The resolved lora names of the jobs whose config names the folder, the
+    prefixes of the weights any of its jobs' records list inside it, and the
+    ones its saves recorded (``read_recorded``): a job whose config was
+    renamed since keeps its old files.
     """
     from app.engine.components.checkpoints import resolve_lora_name
 
     out = {resolve_lora_name(j.config) for j in run.jobs if j.id in run.config_jobs}
+    out.update(recorded)
     here = run_key(run.run_dir)
     for job in run.jobs:
         for path in job.lora_files:
             m = _LORA_FILE_RE.match(os.path.basename(path))
-            if m and run_key(os.path.dirname(os.path.abspath(path))) == here:
+            if m and run_key(os.path.dirname(anchored(path))) == here:
                 out.add(m.group(1))
     return out
 
@@ -142,38 +155,56 @@ def _config_datasets(config: object) -> set[str]:
     return {str(d["dataset_name"]) for d in datasets if isinstance(d, dict) and d.get("dataset_name")}
 
 
-def recorded_datasets(run_dir: Path, items: Sequence[RunItem]) -> set[str] | None:
-    """The datasets the run's saves were trained on, from each state folder's
-    recorded training config; None when no state folder could be read."""
-    names: set[str] | None = None
+@dataclass(frozen=True)
+class Recorded:
+    """What the run's saves recorded of their training: datasets (None when no
+    record could be read) and the weight prefixes their configs name."""
+
+    datasets: set[str] | None
+    prefixes: set[str]
+
+
+def read_recorded(run_dir: Path, items: Sequence[RunItem]) -> Recorded:
+    """The training config each state folder recorded (``training_state.json``).
+
+    A state folder that is (or holds) a link, has a problem, or whose record
+    is itself a link is never read.
+    """
+    from app.engine.components.checkpoints import resolve_lora_name
+
+    datasets: set[str] | None = None
+    prefixes: set[str] = set()
     for item in items:
         if item.kind != "state" or item.link or item.problem:
             continue
+        path = Path(run_dir) / item.name / STATE_FILE
         try:
-            state = json.loads((Path(run_dir) / item.name / "training_state.json").read_text(encoding="utf-8"))
+            if is_link(path):
+                continue
+            state = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if isinstance(state, dict) and isinstance(state.get("config"), dict):
-            names = (names or set()) | _config_datasets(state["config"])
-    return names
+        config = state.get("config") if isinstance(state, dict) else None
+        if isinstance(config, dict):
+            datasets = (datasets or set()) | _config_datasets(config)
+            prefixes.add(resolve_lora_name(config))
+    return Recorded(datasets, prefixes)
 
 
 def run_datasets(run: RunFolder, recorded: Collection[str] | None = None) -> list[str]:
     """Datasets the run trained on.
 
-    The ones its saves recorded (``recorded_datasets``) when there are any;
-    else, as a fallback, config datasets of jobs whose config names the
-    folder (a config can be edited after the training) and the recorded rows
-    of jobs attached by their persisted folder.
+    The ones its saves recorded (``read_recorded``) when there are any; else,
+    as a fallback, each job's own record (``job_datasets`` rows) when it has
+    one, its current config's datasets otherwise (a config can be edited
+    after the training).
     """
     if recorded:
         return sorted(recorded)
     names: set[str] = set()
     for job in run.jobs:
-        if job.id not in run.config_jobs:
-            names.update(n for n in job.dataset_names if n)
-            continue
-        names |= _config_datasets(job.config)
+        rows = {n for n in job.dataset_names if n}
+        names |= rows or _config_datasets(job.config)
     return sorted(names)
 
 
@@ -214,8 +245,9 @@ def _name_leaves(rel: object) -> bool:
     if win.drive or win.root or posix.is_absolute() or ".." in win.parts or ".." in posix.parts:
         return True
     # The resume check joins the name's ``/`` parts one by one: a part that
-    # holds a drive (``adapter/D:/x.bin``) would restart the path there.
-    return any(PureWindowsPath(part).drive for part in text.split("/"))
+    # holds a drive (``adapter/D:/x.bin``) or is rooted (``adapter/\\x.pt``)
+    # would restart the path there.
+    return any(PureWindowsPath(part).drive or PureWindowsPath(part).root for part in text.split("/"))
 
 
 def manifest_check(folder: Path) -> tuple[bool, str | None]:
@@ -392,15 +424,13 @@ def read_validation_records(run_dir: Path) -> ValidationHistory | None:
         return ValidationHistory([], f"{METRICS_FILE} is unreadable ({exc})")
     passes = [r for r in map(_record, text.splitlines()) if r is not None]
     records = [s for s in map(_score, passes) if s is not None]
-    for (prev, _), (step, _) in zip(records, records[1:]):
+    # Every pass counts for the order, an unscored one (a null mean) too.
+    steps = [(r["step"], None) for r in passes]
+    for (prev, _), (step, _) in zip(steps, steps[1:]):
         if step <= prev:
             problem = f"{METRICS_FILE} is mixed: step {step} follows step {prev}"
             return ValidationHistory(records, problem)
     return ValidationHistory(records, _lineage_problem(passes))
-
-
-def _rank(item: RunItem) -> int:
-    return 10**12 if item.is_final else (item.step or 0)
 
 
 def protected_folders(run_dir: Path, items: Sequence[RunItem], all_jobs: Sequence[JobRef]) -> dict[str, str]:
@@ -409,10 +439,13 @@ def protected_folders(run_dir: Path, items: Sequence[RunItem], all_jobs: Sequenc
     ``all_jobs`` is every job record, not only this run's: a job on another
     folder may resume from a checkpoint in this one.
     """
-    from app.engine.components.checkpoints import _checkpoint_content_intact
+    from app.engine.components.checkpoints import _checkpoint_content_intact, _checkpoint_rank
 
     out: dict[str, str] = {}
-    states = sorted((i for i in items if i.kind == "state" and not (i.link or i.problem)), key=_rank, reverse=True)
+    states = sorted(
+        (i for i in items if i.kind == "state" and not (i.link or i.problem)),
+        key=lambda i: _checkpoint_rank(i.name), reverse=True,
+    )
     for item in states:
         try:
             intact = _checkpoint_content_intact(str(Path(run_dir) / item.name))[0]
@@ -423,12 +456,13 @@ def protected_folders(run_dir: Path, items: Sequence[RunItem], all_jobs: Sequenc
         if intact:
             out[item.name] = "resume"
             break
-    by_key = {run_key(str(Path(run_dir) / i.name)): i.name for i in items if i.kind == "state"}
+    # A link item is never resolved (that would read its target); it stays anyway.
+    by_key = {run_key(str(Path(run_dir) / i.name)): i.name for i in items if i.kind == "state" and not i.link}
     for job in all_jobs:
         target = job.config.get("resume_from_checkpoint")
         if not isinstance(target, str) or not target:
             continue
-        name = by_key.get(run_key(target))
+        name = by_key.get(run_key(anchored(target)))
         if name is not None:
             out[name] = "resume"
     return out

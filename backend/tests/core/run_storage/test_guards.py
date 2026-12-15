@@ -490,6 +490,47 @@ def test_a_relative_resume_target_is_the_backend_roots(tmp_path, rows, monkeypat
             pytest.fail("the hold must not be granted")
 
 
+def test_a_null_definition_id_names_the_folders_the_trainer_may_write(tmp_path, rows):
+    mgr = JobManager()
+    job = mgr.create_job("flux/dev", {"output_dir": str(tmp_path), "lora_name": "x", "definition_id": None})
+    job.status = JobStatus.PENDING
+    dirs = {os.path.basename(d) for d in JobManager.run_dirs_of_config(job.config)}
+    assert "x_sdxl_base_1.0" in dirs  # the launch's default for a falsey id
+    assert mgr.storage_runs() and JobManager._folder_keys(job.config)
+
+
+def test_a_definition_id_that_is_no_string_is_refused_and_a_stored_one_still_lists(tmp_path, rows):
+    mgr = JobManager()
+    odd = {"output_dir": str(tmp_path), "lora_name": "x", "definition_id": 7}
+    with pytest.raises(ValueError, match="definition_id"):
+        mgr.create_job("flux/dev", odd)
+    rows.append({"id": str(uuid.uuid4()), "status": "pending", "config": odd, "created_at": 1.0,
+                 "pid": None, "output_dir": None})
+    assert mgr.storage_runs()
+
+
+class _Spun(BaseException):
+    """Raised past ``advance_queue``'s own handler once it is plainly looping."""
+
+
+def test_a_launch_that_fails_before_its_status_changes_is_tried_once_per_pass(tmp_path, rows):
+    mgr = JobManager()
+    for lora in ("a", "b"):
+        mgr.create_job("flux/dev", _config(tmp_path, lora))
+    calls = []
+
+    def fails(job, *args):
+        calls.append(job.id)
+        if len(calls) > 10:
+            raise _Spun
+        raise RuntimeError("admission failed")
+
+    with patch.object(JobManager, "_auto_queue_enabled", return_value=True), \
+            patch.object(mgr, "_start_job_admitted", side_effect=fails):
+        mgr.advance_queue()
+    assert len(calls) == 2 and len(set(calls)) == 2
+
+
 @pytest.mark.parametrize("lora", ["lora", "untitled"])
 def test_a_job_without_naming_fields_meets_the_hold_on_each_trainer_folder(tmp_path, rows, lora):
     mgr = JobManager()

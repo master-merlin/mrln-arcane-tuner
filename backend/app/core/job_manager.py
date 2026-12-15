@@ -16,7 +16,7 @@ import signal
 import threading
 import time
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -99,6 +99,22 @@ _PREFLIGHT_DOWNLOAD_LABEL = "Downloading base model…"
 # definition ``StandardPlugin.start_training`` launches with.
 _LORA_NAME_DEFAULTS = ("untitled", "lora")
 _LAUNCH_DEFINITION_DEFAULT = "sdxl_base_1.0"
+
+
+def _definition_id_of(config: dict) -> str:
+    """The config's ``definition_id`` as the folder resolvers read it: a
+    missing or null one is ``""`` (``run_dirs_of_config`` adds the launch's
+    default), any other value its text, so a stored row never breaks a listing."""
+    value = config.get("definition_id")
+    return "" if value is None else str(value)
+
+
+def _check_naming_fields(config: dict) -> None:
+    """Refuse a ``definition_id`` that is neither missing, null nor text: the
+    launch passes it to the trainer as a command-line argument."""
+    value = config.get("definition_id")
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f"definition_id must be text, not {type(value).__name__}")
 
 # Training-state folder names a job can resume from (mirrors the saver +
 # the validation regex in job_routes.py). Anchored, so it also blocks path
@@ -561,6 +577,7 @@ class JobManager:
 
     def create_job(self, plugin_id: str, config: dict[str, Any]) -> Job:
         """Create a new pending job and register it."""
+        _check_naming_fields(config)
         # Availability gate FIRST: refuse before any contract derivation, DB row
         # or broadcast, so a gated definition leaves no trace behind.
         self._require_available_definition(config.get("definition_id") or plugin_id)
@@ -690,6 +707,7 @@ class JobManager:
         if status not in self._CONFIG_EDITABLE_STATES:
             raise ValueError(f"Cannot edit the config of a {status} job")
 
+        _check_naming_fields(new_config)
         # Keep the self-reference the rest of the pipeline relies on.
         new_config = dict(new_config)
         new_config["job_id"] = job_id
@@ -1779,7 +1797,7 @@ class JobManager:
             logger.warning("auto_queue_setting_read_failed", error=str(e))
             return False
 
-    def _claim_next_pending(self) -> str | None:
+    def _claim_next_pending(self, skip: Collection[str] = ()) -> str | None:
         """Atomically pick the next pending job to launch, or None.
 
         Returns None (taking no action) when a launch is already in flight, a
@@ -1801,6 +1819,7 @@ class JobManager:
                 (
                     j for j in self._jobs.values()
                     if j.status == JobStatus.PENDING
+                    and j.id not in skip
                     and not (
                         self._cleanup_holds
                         and self._folder_keys(j.config) & self._cleanup_holds
@@ -1885,17 +1904,22 @@ class JobManager:
         # Self-heal first: drop any phantom "active" job (dead/orphaned trainer)
         # so it stops blocking the single-GPU guard before we pick what to run.
         self._reconcile_active_jobs()
+        # A launch can fail before it changes the job's status (its admission,
+        # a bad config): such a job stays PENDING, so each is tried once per
+        # pass, never claimed again in a loop.
+        tried: set[str] = set()
         while True:
-            next_id = self._claim_next_pending()
+            next_id = self._claim_next_pending(skip=tried)
             if next_id is None:
                 return
+            tried.add(next_id)
             try:
                 logger.info("auto_queue_advancing", job_id=next_id)
                 self.start_job(next_id)
                 return  # one job is now launching/running — done
             except Exception as e:
-                # start_job already marked the job FAILED; drop the guard and
-                # try the next pending job on the loop's next pass.
+                # Drop the guard and try the next pending job on the loop's
+                # next pass.
                 logger.error("auto_queue_start_failed", job_id=next_id, error=str(e))
             finally:
                 with self._lock:
@@ -1989,8 +2013,7 @@ class JobManager:
         All families: {output_root}/{lora_name}_{definition_id}
         """
         lora_name = config.get("lora_name", "untitled")
-        definition_id = config.get("definition_id", "")
-        model_part = model_part_from_definition_id(definition_id)
+        model_part = model_part_from_definition_id(_definition_id_of(config))
         run_name = f"{lora_name}_{model_part}"
         return os.path.join(JobManager.output_root_of_config(config), run_name)
 
@@ -2006,7 +2029,7 @@ class JobManager:
         job as using each of them.
         """
         names = (config["lora_name"],) if "lora_name" in config else _LORA_NAME_DEFAULTS
-        ids = (config["definition_id"],) if config.get("definition_id") else ("", _LAUNCH_DEFINITION_DEFAULT)
+        ids = (_definition_id_of(config),) if config.get("definition_id") else ("", _LAUNCH_DEFINITION_DEFAULT)
         root = JobManager.output_root_of_config(config)
         dirs = [JobManager.run_dir_of_config(config)]
         dirs += [os.path.join(root, f"{n}_{model_part_from_definition_id(d)}") for n in names for d in ids]

@@ -7,13 +7,16 @@ processes.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
 import threading
+import time
 from pathlib import Path
 
 import pytest
+from fastapi import HTTPException
 
 from app.api import storage_routes
 from app.core.db.repositories.job_repo import JobHistoryRepository
@@ -423,6 +426,44 @@ def test_a_fifth_concurrent_scan_is_refused(client, mgr):
     finally:
         for _ in range(taken):
             storage_routes._in_flight.release()
+
+
+def test_a_cancelled_request_keeps_its_slot_until_its_work_ends():
+    """The slot follows the executor work, not the coroutine awaiting it."""
+    entered, release = threading.Event(), threading.Event()
+
+    def parked():
+        entered.set()
+        release.wait(10)
+
+    async def scenario():
+        task = asyncio.ensure_future(storage_routes._run(parked))
+        while not entered.is_set():
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        taken = 0
+        try:
+            for _ in range(3):
+                assert storage_routes._in_flight.acquire(blocking=False)
+                taken += 1
+            with pytest.raises(HTTPException) as refused:
+                await storage_routes._run(lambda: None)
+            assert refused.value.status_code == 503
+        finally:
+            release.set()
+            for _ in range(taken):
+                storage_routes._in_flight.release()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        release.set()
+    deadline = time.monotonic() + 10
+    while storage_routes._in_flight._value < 4 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert storage_routes._in_flight._value == 4, "the slot never came back after the work ended"
 
 
 def test_bad_requests_use_the_error_envelope(client, mgr, tmp_path):

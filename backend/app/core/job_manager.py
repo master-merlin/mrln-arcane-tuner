@@ -205,6 +205,8 @@ class JobManager:
         self._cleanup_holds: set[str] = set()
         self._launching: Counter[str] = Counter()
         self._admitted_jobs: Counter[str] = Counter()  # job ids being launched: no config edit
+        # FAILED jobs whose auto-resume met a cleanup hold: retried once as a hold ends.
+        self._deferred_auto_resume: set[str] = set()
 
     def set_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         """Store the main event loop for cross-thread broadcasts."""
@@ -1311,6 +1313,9 @@ class JobManager:
                     return None, []
                 best, skipped = select_resumable_checkpoint(run_dir)
         except ValueError:
+            # Tried again once when a cleanup hold ends (``hold_run_folder``).
+            with self._lock:
+                self._deferred_auto_resume.add(job.id)
             logger.warning("auto_resume_deferred_storage_cleanup", job_id=job.id)
             return None, []
         for folder, reason in skipped:
@@ -1328,7 +1333,11 @@ class JobManager:
             return False
         if not self._is_gpu_fault_error(error):
             return False
+        with self._lock:
+            self._deferred_auto_resume.discard(job.id)
         ckpt, skipped = self._select_resumable_checkpoint(job)
+        if not ckpt and job.id in self._deferred_auto_resume:
+            return False  # a cleanup holds the folder: tried again when it ends
         if not ckpt:
             logger.warning("auto_resume_no_checkpoint", job_id=job.id)
             if skipped:
@@ -2137,7 +2146,10 @@ class JobManager:
             reason = self._ref_active(ref)
             if reason:
                 return reason
-        pids = [p for r in run.jobs for p in r.pids]
+        # A finished job's pid may since name another process (pids are
+        # reused): only an active job's pids count; a finished job's trainer
+        # still alive is caught by its command line, which names the job.
+        pids = [p for r in run.jobs if self._ref_active(r) for p in r.pids]
         return live_trainer_reason(trainers, [r.id for r in run.jobs], pids)
 
     @contextmanager
@@ -2196,7 +2208,25 @@ class JobManager:
         finally:
             with self._lock:
                 self._cleanup_holds.discard(key)
+                deferred, self._deferred_auto_resume = self._deferred_auto_resume, set()
+            self._retry_deferred_auto_resume(deferred)
             self.schedule_advance_queue()
+
+    def _retry_deferred_auto_resume(self, job_ids: set[str]) -> None:
+        """Try once more the auto-resume of each FAILED job a hold deferred.
+
+        One try per deferral: a job whose folder another hold still keeps is
+        deferred again, to the end of that hold.
+        """
+        for job_id in job_ids:
+            job = self.get_job(job_id)
+            if job is None or job.status != JobStatus.FAILED:
+                continue
+            logger.info("auto_resume_retry_after_storage_cleanup", job_id=job_id)
+            try:
+                self._maybe_auto_resume(job, job.error)
+            except Exception as exc:
+                logger.error("auto_resume_retry_failed", job_id=job_id, error=str(exc))
 
     def _delete_job_output_dir(self, job: Job) -> tuple[bool, str | None]:
         """Delete a run's output folder. Returns ``(removed, error)``.

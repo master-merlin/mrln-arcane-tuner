@@ -41,14 +41,26 @@ def get_job_manager():
     return job_manager
 
 
+def _holding_a_slot(work) -> Any:  # noqa: ANN001
+    """Run ``work`` and free its in-flight slot when it ends, not when its
+    awaiting request does: a cancelled request leaves the work running."""
+    try:
+        return work()
+    finally:
+        _in_flight.release()
+
+
 async def _run(fn, *args, **kwargs) -> Any:  # noqa: ANN001
     if not _in_flight.acquire(blocking=False):
         raise HTTPException(status_code=503, detail="Storage is busy; try again shortly")
     try:
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(_storage_executor, partial(fn, *args, **kwargs))
-    finally:
-        _in_flight.release()
+        future = asyncio.get_running_loop().run_in_executor(
+            _storage_executor, _holding_a_slot, partial(fn, *args, **kwargs),
+        )
+    except BaseException:
+        _in_flight.release()  # never submitted: nothing else frees the slot
+        raise
+    return await future
 
 
 @router.get("/storage/runs", response_model=StorageRunList)

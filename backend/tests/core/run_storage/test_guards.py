@@ -111,17 +111,24 @@ def test_a_trainer_shown_gone_does_not_block(listing, pids):
     assert live_trainer_reason(scan_trainers(listing), ["J1"], pids) is None
 
 
-def test_a_pid_cleared_in_memory_still_counts_from_the_row(tmp_path, rows):
+@pytest.mark.parametrize(
+    "status,blocked",
+    [(JobStatus.STOPPED, False), (JobStatus.COMPLETED, False), (JobStatus.FAILED, False),
+     (JobStatus.RUNNING, True)],
+)
+def test_only_an_active_jobs_unreadable_pid_blocks_its_folder(tmp_path, rows, status, blocked):
+    """A finished job's pid may since name another process (the OS reuses
+    pids): one whose command line can't be read must not block forever."""
     mgr = JobManager()
     job = mgr.create_job("flux/dev", _config(tmp_path))
-    job.status = JobStatus.STOPPED
+    job.status = status
     job.pid = None
-    rows.append({"id": job.id, "status": "stopped", "config": _config(tmp_path),
+    rows.append({"id": job.id, "status": status.value, "config": _config(tmp_path),
                  "created_at": 1.0, "pid": 4242, "output_dir": None})
     run = _run_of(mgr, job.id)
     assert 4242 in run.jobs[0].pids
     trainers = scan_trainers(_listing(_Proc(4242, None)))
-    assert mgr.run_folder_block(run, trainers)
+    assert bool(mgr.run_folder_block(run, trainers)) is blocked
 
 
 def _held_setup(tmp_path):
@@ -373,6 +380,25 @@ def test_auto_resume_and_file_delete_refuse_a_held_folder(tmp_path, rows):
     assert (run_dir / "keep.txt").is_file()
     assert (run_dir / UNFINISHED).is_dir()
     assert not (run_dir / "checkpoint-000300").exists()
+
+
+def test_an_auto_resume_deferred_by_a_hold_is_tried_once_when_it_ends(tmp_path, rows):
+    mgr, job, run, _ = _held_setup(tmp_path)
+    job.status = JobStatus.FAILED
+    job.error = "CUDA error: device lost"
+    with patch.object(JobManager, "_auto_resume_enabled", return_value=True), \
+            patch.object(mgr, "_is_gpu_fault_error", return_value=True), \
+            patch("app.engine.components.checkpoints.select_resumable_checkpoint",
+                  return_value=(("checkpoint-000100", 100), [])), \
+            patch.object(mgr, "_schedule_auto_resume") as scheduled, \
+            patch.object(mgr, "schedule_advance_queue"):
+        with mgr.hold_run_folder(run, NO_TRAINERS):
+            assert mgr._maybe_auto_resume(job, job.error) is False
+            scheduled.assert_not_called()
+        scheduled.assert_called_once_with(job.id, "checkpoint-000100")
+        with mgr.hold_run_folder(run, NO_TRAINERS):
+            pass
+    scheduled.assert_called_once()
 
 
 def test_a_db_only_edit_in_flight_refuses_the_hold(tmp_path, rows):

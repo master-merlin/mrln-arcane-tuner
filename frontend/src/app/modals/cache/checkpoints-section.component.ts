@@ -115,13 +115,16 @@ function errorText(err: HttpError): string {
                         </select>
                         @if (preset() === 'keep_every_nth') {
                             <label class="cp-sub">N <input class="input cp-n" type="number" min="2" max="1000"
-                                   [value]="everyN()" (change)="setEveryN(+$any($event.target).value)"></label>
+                                   [value]="everyN()" (change)="setEveryN($any($event.target))"></label>
                         }
                         <button class="btn sm" type="button" data-action="preview"
                                 [disabled]="!!d.blocked || !presetAvailable()" (click)="preview()">Preview</button>
                     </div>
                     @if (plan(); as p) {
                         <div class="cp-preview">
+                            @if (p.blocked) {
+                                <div class="cp-blocked"><app-ico name="Info" [size]="13"/> {{ p.blocked }}</div>
+                            }
                             @if (p.delete.length === 0) {
                                 Nothing to delete with this preset.
                             } @else {
@@ -142,7 +145,7 @@ function errorText(err: HttpError): string {
         </div>
 
         <div class="modal-foot">
-            @if (plan()?.delete?.length && !detail()?.blocked) {
+            @if (plan()?.delete?.length && !plan()?.blocked && !detail()?.blocked) {
                 <button class="btn danger-out" type="button" data-action="delete"
                         style="margin-right: auto;" (click)="confirmDelete()">
                     <app-ico name="Trash2" [size]="13"/> Delete
@@ -278,8 +281,11 @@ export class CheckpointsSectionComponent implements OnInit {
         this.clearPlan();
     }
 
-    protected setEveryN(n: number): void {
+    protected setEveryN(input: HTMLInputElement): void {
+        const n = +input.value;
         this.everyN.set(Number.isFinite(n) ? Math.min(1000, Math.max(2, Math.round(n))) : 2);
+        // An unchanged signal re-renders nothing: the input would keep the raw text.
+        input.value = String(this.everyN());
         this.clearPlan();
     }
 

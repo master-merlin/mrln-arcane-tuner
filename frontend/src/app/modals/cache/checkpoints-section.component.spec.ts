@@ -177,6 +177,25 @@ describe('CheckpointsSectionComponent — apply', () => {
         expect(storage.listRuns).toHaveBeenCalledTimes(2);
     });
 
+    it('a preview that answers blocked shows its reason and no Delete', () => {
+        storage.cleanupRun = vi.fn().mockReturnValue(of({ ...PREVIEW, blocked: 'job J1 is running' }));
+        const fixture = previewed();
+        expect(fixture.nativeElement.querySelector('[data-action="delete"]')).toBeNull();
+        expect(text(fixture)).toContain('job J1 is running');
+    });
+
+    it('an N below the minimum is shown clamped after blur', () => {
+        const fixture = setup({ runId: 'J1' });
+        (fixture.componentInstance as any).setPreset('keep_every_nth');
+        fixture.detectChanges();
+        const input = fixture.nativeElement.querySelector('input[type="number"]') as HTMLInputElement;
+        expect(input.value).toBe('2');
+        input.value = '1';
+        input.dispatchEvent(new Event('change'));
+        fixture.detectChanges();
+        expect(input.value).toBe('2');
+    });
+
     it('changing the preset clears the preview so Delete is gone', () => {
         const fixture = previewed();
         expect(fixture.nativeElement.querySelector('[data-action="delete"]')).not.toBeNull();

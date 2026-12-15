@@ -18,7 +18,7 @@ RETRY_DELAY_S = 0.2
 _lstat = os.lstat  # the look afterwards; a seam for tests of a failing look
 
 
-def _look(path: Path) -> tuple[bool, str | None]:
+def look(path: Path) -> tuple[bool, str | None]:
     """``(gone, error)``: gone only when lstat says the path does not exist.
 
     Any other error is no proof of absence (``isdir`` and ``lexists`` would
@@ -46,7 +46,7 @@ def remove_tree_verified(target: Path) -> tuple[bool, str | None]:
             retry_errors.append(f"{err_path}: {retry_exc}")
 
     shutil.rmtree(target, onexc=_on_error)
-    gone, look_error = _look(Path(target))
+    gone, look_error = look(Path(target))
     if gone:
         return True, None
     if look_error:
@@ -70,7 +70,7 @@ def remove_file_verified(target: Path) -> tuple[bool, str | None]:
         except OSError as exc:
             error = str(exc)
             break
-    gone, look_error = _look(Path(target))
+    gone, look_error = look(Path(target))
     if gone:
         return True, None
     if look_error:

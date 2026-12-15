@@ -149,3 +149,18 @@ def test_a_tree_and_a_file_are_removed_and_verified(tmp_path):
     f.write_bytes(b"x")
     assert remove_file_verified(f) == (True, None)
     assert not f.exists()
+
+
+def test_an_unreadable_job_folder_is_not_reported_absent(tmp_path, monkeypatch):
+    mgr = JobManager()
+    job = mgr.create_job("flux/dev", _config(tmp_path))
+    (tmp_path / "run1_dev").mkdir()
+
+    def unreadable(path):
+        raise PermissionError(13, "Access is denied", str(path))
+
+    monkeypatch.setattr(cleanup, "_lstat", unreadable)
+    removed, error = mgr._delete_job_output_dir(job)
+    assert removed is False
+    assert (error or "").startswith("not verified: ")
+    assert (tmp_path / "run1_dev").is_dir()

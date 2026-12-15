@@ -2123,11 +2123,15 @@ class JobManager:
         A missing folder is not a failure: there is nothing to remove and the
         post-condition the caller cares about already holds.
         """
-        from app.core.run_storage.cleanup import remove_tree_verified
+        from app.core.run_storage.cleanup import look, remove_tree_verified
 
         output_dir = self._get_job_output_dir(job)
-        if not output_dir or not os.path.lexists(output_dir):
+        if not output_dir:
             return False, None
+        # A failed look is no proof of absence: it is "not verified", never "gone".
+        gone, look_error = look(Path(output_dir))
+        if gone or look_error:
+            return False, look_error
 
         # Never delete the output ROOT, only a run folder inside it, and never
         # through a link: a run folder that is a symlink or junction would take

@@ -1,5 +1,6 @@
 import { ChangeDetectionStrategy, Component, inject, signal } from '@angular/core';
 import { OverlayStore } from '../../state/overlay.store';
+import { CheckpointsSectionComponent } from './checkpoints-section.component';
 import { LatentCacheSectionComponent } from './latent-cache-section.component';
 
 export type StorageSectionId = 'latent' | 'checkpoints';
@@ -8,6 +9,8 @@ interface StorageModalData {
     datasetName?: string;
     datasetId?: string;
     section?: StorageSectionId;
+    /** The run open in the checkpoints section (any job id on it). */
+    runJobId?: string;
 }
 
 /** The modal's sections, in tab order: a new section is one more entry here. */
@@ -26,7 +29,7 @@ export const SECTIONS: readonly { id: StorageSectionId; label: string }[] = [
 @Component({
     selector: 'app-modal-cache',
     standalone: true,
-    imports: [LatentCacheSectionComponent],
+    imports: [LatentCacheSectionComponent, CheckpointsSectionComponent],
     changeDetection: ChangeDetectionStrategy.OnPush,
     template: `
         <div class="modal-head">
@@ -49,7 +52,7 @@ export const SECTIONS: readonly { id: StorageSectionId; label: string }[] = [
                 <app-latent-cache-section [datasetName]="data.datasetName"/>
             }
             @case ('checkpoints') {
-                <div class="modal-body"></div>
+                <app-checkpoints-section [datasetName]="data.datasetName" [runJobId]="data.runJobId"/>
             }
         }
     `,

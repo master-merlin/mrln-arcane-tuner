@@ -1,0 +1,203 @@
+"""The checkpoint retention planner: pure, no disk.
+
+Expected delete sets are written out by hand from the preset rules, never
+computed by the planner under test.
+"""
+from __future__ import annotations
+
+import pytest
+
+from app.core.run_storage.planner import (
+    PRESETS,
+    CleanupPlan,
+    PresetUnavailable,
+    RunItem,
+    Score,
+    nearest_scores,
+    plan_cleanup,
+    preset_availability,
+)
+
+
+def _state(step: int, size: int = 1000) -> RunItem:
+    return RunItem(f"checkpoint-{step:06d}", "state", step, False, size)
+
+
+def _weights(step: int, size: int = 100) -> RunItem:
+    return RunItem(f"run1_{step:06d}.safetensors", "weights", step, False, size)
+
+
+FINAL_STATE = RunItem("final", "state", None, True, 1000)
+FINAL_WEIGHTS = RunItem("run1_final.safetensors", "weights", None, True, 100)
+
+
+def _numbered(steps) -> list[RunItem]:
+    items: list[RunItem] = []
+    for step in steps:
+        items += [_state(step), _weights(step)]
+    return items
+
+
+# Fixture A: steps 100..1000 by 100 plus a final: 22 items.
+A = _numbered(range(100, 1001, 100)) + [FINAL_STATE, FINAL_WEIGHTS]
+# Fixture B: steps 100..500, no final: 10 items.
+B = _numbered(range(100, 501, 100))
+# Fixture C: steps 250, 500, 750, 1000, no final, with three validation records.
+C = _numbered([250, 500, 750, 1000])
+C_RECORDS = [(200, 0.50), (400, 0.30), (800, 0.40)]
+C_SCORES = {
+    250: Score(0.50, 200),
+    500: Score(0.30, 400),
+    750: Score(0.30, 400),
+    1000: Score(0.40, 800),
+}
+# Scores for fixture A, so the validation preset can run on it: step 400 wins.
+A_SCORES = {s: Score(1.0 if s != 400 else 0.1, s) for s in range(100, 1001, 100)}
+
+
+def _names(items) -> set[str]:
+    return {i.name for i in items}
+
+
+def _step_names(*steps: int) -> set[str]:
+    return {f"checkpoint-{s:06d}" for s in steps} | {f"run1_{s:06d}.safetensors" for s in steps}
+
+
+def _kwargs(preset: str, scores=None) -> dict:
+    if preset == "keep_every_nth":
+        return {"every_n": 3}
+    if preset == "keep_best_validation":
+        return {"scores": scores if scores is not None else A_SCORES}
+    return {}
+
+
+def test_keep_last_keeps_only_final_when_there_is_one():
+    plan = plan_cleanup(A, "keep_last")
+    assert len(plan.delete) == 20
+    assert _names(plan.delete) == _step_names(*range(100, 1001, 100))
+    assert plan.bytes_freed == 11000
+    plan_b = plan_cleanup(B, "keep_last")
+    assert {i.name for i, _ in plan_b.keep} == _step_names(500)
+    assert len(plan_b.delete) == 8
+
+
+def test_keep_weights_last_state():
+    plan = plan_cleanup(A, "keep_weights_last_state")
+    assert _names(plan.delete) == {f"checkpoint-{s:06d}" for s in range(100, 1001, 100)}
+    assert plan.bytes_freed == 10000
+    kept = {i.name for i, _ in plan.keep}
+    assert kept == {f"run1_{s:06d}.safetensors" for s in range(100, 1001, 100)} | {
+        "run1_final.safetensors",
+        "final",
+    }
+
+
+def test_keep_final_deletes_the_twin_and_is_unavailable_without_a_final():
+    plan = plan_cleanup(A, "keep_final")
+    assert len(plan.delete) == 20
+    assert "checkpoint-001000" in _names(plan.delete)
+    assert {i.name for i, _ in plan.keep} == {"final", "run1_final.safetensors"}
+    with pytest.raises(PresetUnavailable):
+        plan_cleanup(B, "keep_final")
+    reason = preset_availability(B, {})["keep_final"]
+    assert isinstance(reason, str) and reason
+    assert preset_availability(A, {})["keep_final"] is None
+
+
+def test_keep_every_nth():
+    plan = plan_cleanup(A, "keep_every_nth", every_n=3)
+    assert _names(plan.delete) == _step_names(100, 200, 400, 500, 700, 800)
+    assert len(plan.delete) == 12
+    assert plan.bytes_freed == 6600
+    assert {"final", "run1_final.safetensors"} <= {i.name for i, _ in plan.keep}
+    plan_b = plan_cleanup(B, "keep_every_nth", every_n=2)
+    assert _names(plan_b.delete) == _step_names(100, 300)
+    assert len(plan_b.delete) == 4
+    for bad in (1, 0, None):
+        with pytest.raises(ValueError):
+            plan_cleanup(A, "keep_every_nth", every_n=bad)
+
+
+def test_nearest_scores_takes_the_newest_record_at_or_before_the_step():
+    assert nearest_scores([250, 500, 750, 1000], C_RECORDS) == C_SCORES
+    assert nearest_scores([100], C_RECORDS) == {}
+
+
+def test_keep_best_validation_breaks_a_tie_toward_the_lower_step():
+    plan = plan_cleanup(C, "keep_best_validation", scores=C_SCORES)
+    assert {i.name for i, _ in plan.keep} == _step_names(500)
+    assert len(plan.delete) == 6
+    with pytest.raises(PresetUnavailable):
+        plan_cleanup(C, "keep_best_validation", scores={})
+    assert isinstance(preset_availability(C, {})["keep_best_validation"], str)
+    assert preset_availability(C, C_SCORES)["keep_best_validation"] is None
+
+
+@pytest.mark.parametrize("preset", [p for p in PRESETS if p != "delete_all"])
+def test_every_preset_keeps_protected_folders_except_delete_all(preset):
+    protected = {"checkpoint-000100": "resume"}
+    plan = plan_cleanup(A, preset, protected=protected, **_kwargs(preset))
+    assert "checkpoint-000100" not in _names(plan.delete)
+    assert (_state(100), "resume") in plan.keep
+
+
+def test_the_validation_preset_keeps_a_protected_folder_on_c():
+    plan = plan_cleanup(
+        C,
+        "keep_best_validation",
+        scores=C_SCORES,
+        protected={"checkpoint-001000": "resume"},
+    )
+    assert len(plan.delete) == 5
+    assert plan.bytes_freed == 2300
+    assert _names(plan.delete) == _step_names(250, 750) | {"run1_001000.safetensors"}
+
+
+def test_delete_all_ignores_protection():
+    plan = plan_cleanup(A, "delete_all", protected={"checkpoint-000100": "resume"})
+    assert len(plan.delete) == 22
+    assert plan.bytes_freed == 12100
+
+
+@pytest.mark.parametrize("preset", PRESETS)
+def test_final_goes_only_under_delete_all(preset):
+    plan = plan_cleanup(A, preset, **_kwargs(preset))
+    finals = {"final", "run1_final.safetensors"} & _names(plan.delete)
+    if preset == "delete_all":
+        assert finals == {"final", "run1_final.safetensors"}
+    else:
+        assert finals == set()
+
+
+@pytest.mark.parametrize("preset", PRESETS)
+def test_a_link_item_is_never_in_a_delete_set(preset):
+    link = RunItem("checkpoint-000050", "state", 50, False, 0, link=True)
+    plan = plan_cleanup([link, *A], preset, **_kwargs(preset))
+    assert link not in plan.delete
+    assert (link, "link") in plan.keep
+
+
+def _cases():
+    for preset in PRESETS:
+        for name, items, scores in (("A", A, A_SCORES), ("B", B, {}), ("C", C, C_SCORES)):
+            yield pytest.param(preset, items, scores, id=f"{preset}-{name}")
+
+
+@pytest.mark.parametrize("preset,items,scores", list(_cases()))
+def test_delete_and_keep_partition_the_items(preset, items, scores):
+    try:
+        plan = plan_cleanup(items, preset, **_kwargs(preset, scores))
+    except PresetUnavailable:
+        assert preset_availability(items, scores)[preset]
+        return
+    assert isinstance(plan, CleanupPlan)
+    deleted = list(plan.delete)
+    kept = [i for i, _ in plan.keep]
+    assert not set(deleted) & set(kept)
+    assert sorted(deleted + kept, key=lambda i: i.name) == sorted(items, key=lambda i: i.name)
+    assert plan.bytes_freed == sum(i.bytes for i in deleted)
+
+
+def test_an_unknown_preset_is_refused():
+    with pytest.raises(ValueError):
+        plan_cleanup(A, "keep_everything")

@@ -59,6 +59,14 @@ def scan_trainers(process_iter: Callable | None = None) -> Trainers:
     return Trainers(tuple(cmdlines), frozenset(unreadable), None, started)
 
 
+def attempt_finish(finished: float | None, starts: Collection[float | None]) -> float | None:
+    """When the job's latest attempt ended: ``finished``, unless an attempt
+    started after it (a relaunch whose end is not known yet): then None."""
+    if finished is None or any(s is not None and s > finished for s in starts):
+        return None
+    return finished
+
+
 def _reused(start: float | None, lifetime: Lifetime | None) -> bool:
     """Whether a process that started at ``start`` is shown not to be the
     trainer of a job alive over ``lifetime``: it began before the job or

@@ -141,6 +141,55 @@ def test_a_finished_jobs_unreadable_pid_blocks_until_shown_reused(tmp_path, rows
     assert bool(mgr.run_folder_block(run, trainers)) is blocked
 
 
+@pytest.mark.parametrize("where", ["memory", "row"])
+def test_a_finish_before_the_latest_start_proves_no_reuse(tmp_path, rows, where):
+    """A relaunch's trainer starts after the previous attempt's finish: that
+    stale finish never shows its pid reused."""
+    mgr = JobManager()
+    job = mgr.create_job("flux/dev", _config(tmp_path))
+    rows.append({"id": job.id, "status": "stopped", "config": _config(tmp_path), "created_at": CREATED,
+                 "started_at": 2_500.0, "finished_at": FINISHED, "pid": 4242, "output_dir": None})
+    if where == "memory":
+        job.status, job.created_at, job.started_at, job.finished_at = JobStatus.STOPPED, CREATED, 2_500.0, FINISHED
+        job.pid = 4242
+    else:
+        mgr._jobs.pop(job.id)
+    trainers = scan_trainers(_listing(_Proc(4242, None, create_time=2_600.0)))
+    assert mgr.run_folder_block(_run_of(mgr, job.id), trainers)
+
+
+@pytest.mark.parametrize("status", ["running", "paused"])
+def test_a_hydrated_attempt_keeps_no_previous_finish(tmp_path, rows, status):
+    """A row still running when the backend went down is mid-attempt: a
+    finish time it holds is an earlier attempt's, never this one's."""
+    mgr = JobManager()
+    row = {"id": str(uuid.uuid4()), "status": status, "config": _config(tmp_path), "created_at": CREATED,
+           "started_at": CREATED, "finished_at": FINISHED, "pid": 4242, "output_dir": None}
+    with patch.object(mgr, "_is_trainer_process", return_value=False):
+        mgr._hydrate_row(dict(row), MagicMock())
+    assert mgr._jobs[row["id"]].finished_at is None
+    rows.append(dict(row, status="stopped"))
+    trainers = scan_trainers(_listing(_Proc(4242, None, create_time=3_000.0)))
+    assert mgr.run_folder_block(_run_of(mgr, row["id"]), trainers)
+
+
+@patch("app.core.job_manager.plugin_manager")
+def test_a_new_attempt_clears_the_stored_finish(mock_pm, tmp_path, rows):
+    mock_pm.get_plugin.return_value = MagicMock(start_training=MagicMock(return_value=MagicMock(pid=4242)))
+    mgr = JobManager()
+    job = mgr.create_job("flux/dev", _config(tmp_path))
+    job.status, job.started_at, job.finished_at = JobStatus.STOPPED, CREATED, FINISHED
+    with patch.object(mgr, "_require_available_definition"), \
+            patch.object(mgr, "_persist_status") as persist, \
+            patch.object(mgr, "schedule_advance_queue"), \
+            patch.object(mgr, "_start_pid_watchdog"), \
+            patch("app.core.job_manager.LogTailer"):
+        mgr.restart_job(job.id, fresh=False)
+    written = [(c.args[1], c.kwargs.get("finished_at", "absent")) for c in persist.call_args_list]
+    for status in ("pending", "running"):
+        assert (status, None) in written, written
+
+
 def _held_setup(tmp_path):
     mgr = JobManager()
     job = mgr.create_job("flux/dev", _config(tmp_path))

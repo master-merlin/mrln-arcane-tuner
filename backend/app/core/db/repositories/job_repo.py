@@ -190,7 +190,7 @@ class JobHistoryRepository:
         """
         conn = get_db().connection()
         rows = conn.execute(
-            "SELECT id, status, config, created_at, finished_at, pid, output_dir "
+            "SELECT id, status, config, created_at, started_at, finished_at, pid, output_dir "
             "FROM job_history ORDER BY created_at DESC"
         ).fetchall()
         lora_files: dict[str, list[str]] = {}

@@ -34,7 +34,7 @@ from app.core.job import (
 from app.core.naming import model_part_from_definition_id
 from app.core.log_tailer import LogTailer, LOG_FILENAME
 from app.core.plugin_manager import plugin_manager
-from app.core.run_storage.guards import TRAINER_SCRIPT, Trainers, live_trainer_reason
+from app.core.run_storage.guards import TRAINER_SCRIPT, Trainers, attempt_finish, live_trainer_reason
 from app.core.run_storage.inventory import JobRef, RunFolder, anchored, group_runs, run_key
 
 logger = structlog.get_logger(__name__)
@@ -284,6 +284,9 @@ class JobManager:
 
         status_str = row.get("status", "pending")
         stored_pid = row.get("pid")
+        # A row still running or paused is mid-attempt: a finish time it holds
+        # is an earlier attempt's, never this one's.
+        finished_at = None if status_str in ("running", "paused") else row.get("finished_at")
 
         # For running/paused jobs, check if OUR trainer subprocess survived.
         # Identity-match (not bare pid_exists) so a reused PID — or an
@@ -322,7 +325,9 @@ class JobManager:
                     # Running job whose process died → stopped
                     status_str = "stopped"
                     try:
-                        repo.update_status(row["id"], status="stopped", error="Interrupted by system restart")
+                        repo.update_status(
+                            row["id"], status="stopped", error="Interrupted by system restart", finished_at=None,
+                        )
                     except Exception as e:
                         logger.warning("failed_to_update_interrupted_job_status", error=str(e))
 
@@ -338,7 +343,7 @@ class JobManager:
             status=JobStatus(status_str),
             created_at=row.get("created_at", 0),
             started_at=row.get("started_at"),
-            finished_at=row.get("finished_at"),
+            finished_at=finished_at,
             error=row.get("error"),
             pid=stored_pid,
             priority=row.get("priority") or 0,
@@ -1729,6 +1734,7 @@ class JobManager:
             job.status = JobStatus.RUNNING
             if job.started_at is None:
                 job.started_at = time.time()
+            job.finished_at = None  # an earlier attempt's finish is not this one's
             # Base model is cached now; hand the status line back to the trainer
             # (it emits its own "Loading"/"Training"/… labels). Clearing avoids a
             # stale download label lingering until the first trainer status
@@ -1738,7 +1744,7 @@ class JobManager:
             # first status line naturally supersedes it.
             if job.status_label == _PREFLIGHT_DOWNLOAD_LABEL:
                 job.status_label = None
-            self._persist_status(job_id, "running", started_at=job.started_at)
+            self._persist_status(job_id, "running", started_at=job.started_at, finished_at=None)
 
             # Broadcast start
             if self._loop:
@@ -2090,7 +2096,10 @@ class JobManager:
                 lora_files=tuple(row.get("lora_files") or ()),
                 dataset_names=tuple(row.get("dataset_names") or ()),
                 config_error=None if isinstance(config, dict) else f"the stored config of job {job_id} cannot be read",
-                finished_at=(job.finished_at if job else row.get("finished_at")) or None,
+                finished_at=attempt_finish(
+                    (job.finished_at if job else row.get("finished_at")) or None,
+                    (job.started_at if job else None, row.get("started_at")),
+                ),
             ))
         return refs
 
@@ -2480,7 +2489,9 @@ class JobManager:
         # Persist the new pending status AND the recomputed priority so a
         # restart-queued run keeps its place behind existing pending jobs even
         # across a backend restart.
-        self._persist_status(job_id, "pending", error=None, priority=job.priority)
+        self._persist_status(
+            job_id, "pending", error=None, priority=job.priority, started_at=None, finished_at=None,
+        )
 
         if gpu_busy:
             # Stay queued; auto-queue (or a manual Start) launches it when the

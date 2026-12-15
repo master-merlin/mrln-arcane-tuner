@@ -8,58 +8,66 @@ Failing to look is never read as "gone".
 from __future__ import annotations
 
 from collections.abc import Callable, Collection
+from dataclasses import dataclass
 
 TRAINER_SCRIPT = "run_trainer"
 
 
-def _zombie_or_gone(proc) -> bool | None:  # noqa: ANN001
-    """True when the process is gone or a zombie, False when alive, None unknown."""
+@dataclass(frozen=True)
+class Trainers:
+    """One look at the process table, shared by every run it is checked against.
+
+    ``cmdlines``: ``(pid, command line)`` of each readable process that runs
+    the trainer script. ``unreadable``: pids whose command line can't be read
+    and that are not shown gone or zombie. ``error``: the listing failed.
+    """
+
+    cmdlines: tuple[tuple[int, str], ...]
+    unreadable: frozenset[int]
+    error: str | None
+
+
+def scan_trainers(process_iter: Callable | None = None) -> Trainers:
+    """List the processes once; psutil is imported here, never at startup."""
     import psutil
 
+    listing = process_iter or psutil.process_iter
+    cmdlines: list[tuple[int, str]] = []
+    unreadable: set[int] = set()
     try:
-        return proc.status() == psutil.STATUS_ZOMBIE
-    except psutil.NoSuchProcess:
-        return True
-    except psutil.Error:
-        return None
+        for proc in listing(["pid", "cmdline", "status"]):
+            pid = proc.info.get("pid")
+            cmdline = proc.info.get("cmdline")
+            if cmdline:
+                text = " ".join(str(a) for a in cmdline)
+                if TRAINER_SCRIPT in text:
+                    cmdlines.append((pid, text))
+            elif proc.info.get("status") != psutil.STATUS_ZOMBIE:
+                unreadable.add(pid)
+    except (psutil.Error, OSError) as exc:
+        return Trainers((), frozenset(), f"the process list cannot be read ({exc})")
+    return Trainers(tuple(cmdlines), frozenset(unreadable), None)
 
 
 def live_trainer_reason(
-    job_ids: Collection[str],
-    stored_pids: Collection[int],
-    *,
-    process_iter: Callable | None = None,
+    trainers: Trainers, job_ids: Collection[str], pids: Collection[int]
 ) -> str | None:
     """A reason the folder must stay untouched, or None when no trainer is alive.
 
     The trainer's command line carries the job's config as JSON, job id
     included (``StandardPlugin.start_training``), so a readable command line
     names its job. A process whose command line can't be read (another user's,
-    access denied) counts only when its pid is one stored for these jobs, so
-    an ordinary host's unreadable system processes don't block every folder.
+    access denied) counts only when its pid is one held for these jobs, so an
+    ordinary host's unreadable system processes don't block every folder.
     """
-    import psutil
-
-    listing = process_iter or psutil.process_iter
+    if trainers.error:
+        return trainers.error
     ids = [j for j in job_ids if j]
-    stored = set(stored_pids)
-    try:
-        for proc in listing(["pid", "cmdline"]):
-            pid, cmdline = proc.info.get("pid"), proc.info.get("cmdline")
-            if cmdline:
-                args = [str(a) for a in cmdline]
-                if any(TRAINER_SCRIPT in a for a in args):
-                    hit = next((j for j in ids if any(j in a for a in args)), None)
-                    if hit:
-                        return f"a trainer of job {hit} is still running (pid {pid})"
-            elif pid in stored:
-                gone = _zombie_or_gone(proc)
-                if gone is None:
-                    return f"process {pid} of this run cannot be inspected"
-                if not gone:
-                    return f"process {pid} of this run is still alive"
-    except psutil.Error as exc:
-        return f"the process list cannot be read ({exc})"
-    except OSError as exc:
-        return f"the process list cannot be read ({exc})"
+    for pid, text in trainers.cmdlines:
+        hit = next((j for j in ids if j in text), None)
+        if hit:
+            return f"a trainer of job {hit} is still running (pid {pid})"
+    for pid in pids:
+        if pid in trainers.unreadable:
+            return f"process {pid} of this run cannot be inspected and may still be alive"
     return None

@@ -360,6 +360,25 @@ def _stat_mode(path: str) -> int:
         return 0
 
 
+def _state_problem(path: str) -> str | None:
+    """Why ``load_checkpoint`` would refuse this ``training_state.json``, or None.
+
+    A lock proves nothing: its ``PermissionError`` is raised to the caller.
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+    except PermissionError:
+        raise
+    except (OSError, ValueError) as e:
+        return f"is truncated or unreadable ({type(e).__name__})"
+    if not isinstance(meta, dict):
+        return "is not a JSON object"
+    if not is_step(meta.get("global_step", 0)):
+        return f"has global_step {meta.get('global_step')!r}, not a step number"
+    return None
+
+
 def _checkpoint_content_intact(folder: str) -> tuple[bool, str]:
     """``checkpoint_resumable`` without its check of the folder's name.
 
@@ -404,8 +423,12 @@ def _checkpoint_content_intact(folder: str) -> tuple[bool, str]:
                     pt_files.add(str(rel))
         # else: legacy (unversioned size map) — validated like no manifest.
 
-    if not stat.S_ISREG(_stat_mode(os.path.join(folder, "training_state.json"))):
+    state_path = os.path.join(folder, "training_state.json")
+    if not stat.S_ISREG(_stat_mode(state_path)):
         return False, "training_state.json is missing"
+    problem = _state_problem(state_path)
+    if problem:
+        return False, f"training_state.json {problem}"
     try:
         for entry in os.listdir(folder):
             if entry.endswith(".pt") and stat.S_ISREG(_stat_mode(os.path.join(folder, entry))):

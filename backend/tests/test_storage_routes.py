@@ -109,6 +109,20 @@ def _fixture_e(root: Path) -> Path:
     return run
 
 
+def _fixture_f(root: Path) -> Path:
+    """Two real saves; the newest one's training_state.json is garbage of the same size."""
+    from tests.engine.test_checkpoint_truncated_resume import _save
+
+    run = root / RUN
+    run.mkdir(parents=True, exist_ok=True)
+    _save(run, 100)
+    state = _save(run, 200) / "training_state.json"
+    state.write_bytes(b"{" * state.stat().st_size)
+    for step in (100, 200):
+        _weights(run, step)
+    return run
+
+
 def _listing(path: Path) -> list[tuple[str, int]]:
     out = []
     for dirpath, _dirs, files in os.walk(path):
@@ -383,6 +397,7 @@ def _resume_cases():
         "C": (lambda r: _fixture(r, FIX_C, records=C_RECORDS), every + ["keep_best_validation"]),
         "D": (_fixture_d, every + ["keep_final", "keep_best_validation"]),
         "E": (_fixture_e, every),
+        "F": (_fixture_f, every),
     }
     for fix, (build, presets) in cases.items():
         for preset in presets:
@@ -402,8 +417,12 @@ def test_resume_still_selects_a_checkpoint_after_each_preset(client, mgr, tmp_pa
     assert r.status_code == 200, r.text
     after = select_resumable_checkpoint(run)[0]
     assert after is not None and after == before
-    if fix == "E":
+    if fix in ("E", "F"):
         assert after == ("checkpoint-000100", 100)
+    if fix == "F":
+        from app.engine.components.checkpoints import CheckpointManager
+
+        assert CheckpointManager(str(run)).load_checkpoint(str(run / after[0])).global_step == 100
 
 
 def test_routes_run_on_the_storage_executor(client, mgr, monkeypatch):

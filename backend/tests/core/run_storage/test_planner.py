@@ -177,19 +177,58 @@ def test_a_link_item_is_never_in_a_delete_set(preset):
     assert (link, "link") in plan.keep
 
 
+# Fixture D, shaped like a real run: step 300's save failed, older state
+# folders were pruned by the trainer, and the final save left its twin
+# checkpoint-000500 (which has no step weights: the final save writes only
+# run1_final.safetensors).
+D = [
+    _weights(100), _weights(200), _weights(400), FINAL_WEIGHTS,
+    _state(400), _state(500), FINAL_STATE,
+]
+D_SCORES = nearest_scores([100, 200, 400, 500], [(150, 0.40), (350, 0.20)])
+D_EXPECTED = {
+    "keep_last": ({"run1_000100.safetensors", "run1_000200.safetensors", "run1_000400.safetensors",
+                   "checkpoint-000400", "checkpoint-000500"}, 2300),
+    "keep_final": ({"run1_000100.safetensors", "run1_000200.safetensors", "run1_000400.safetensors",
+                    "checkpoint-000400", "checkpoint-000500"}, 2300),
+    "keep_weights_last_state": ({"checkpoint-000400", "checkpoint-000500"}, 2000),
+    "keep_every_nth": ({"run1_000100.safetensors", "run1_000400.safetensors", "checkpoint-000400"}, 1200),
+    "keep_best_validation": ({"run1_000100.safetensors", "run1_000200.safetensors",
+                              "checkpoint-000500"}, 1200),
+}
+
+
+@pytest.mark.parametrize("preset", PRESETS)
+def test_presets_on_a_real_shaped_run(preset):
+    assert sum(i.bytes for i in D) == 3400
+    kwargs = {"every_n": 2} if preset == "keep_every_nth" else {}
+    plan = plan_cleanup(D, preset, protected={"final": "resume"}, scores=D_SCORES, **kwargs)
+    if preset == "delete_all":
+        assert (len(plan.delete), plan.bytes_freed) == (7, 3400)
+        return
+    names, freed = D_EXPECTED[preset]
+    assert (_names(plan.delete), plan.bytes_freed) == (names, freed)
+
+
+UNAVAILABLE = {("keep_final", "B"), ("keep_final", "C"),
+               ("keep_best_validation", "A"), ("keep_best_validation", "B")}
+
+
 def _cases():
     for preset in PRESETS:
-        for name, items, scores in (("A", A, A_SCORES), ("B", B, {}), ("C", C, C_SCORES)):
-            yield pytest.param(preset, items, scores, id=f"{preset}-{name}")
+        for name, items, scores in (("A", A, {}), ("B", B, {}), ("C", C, C_SCORES), ("D", D, D_SCORES)):
+            yield pytest.param(preset, name, items, scores, id=f"{preset}-{name}")
 
 
-@pytest.mark.parametrize("preset,items,scores", list(_cases()))
-def test_delete_and_keep_partition_the_items(preset, items, scores):
-    try:
-        plan = plan_cleanup(items, preset, **_kwargs(preset, scores))
-    except PresetUnavailable:
+@pytest.mark.parametrize("preset,fixture,items,scores", list(_cases()))
+def test_delete_and_keep_partition_the_items(preset, fixture, items, scores):
+    kwargs = {"every_n": 3} if preset == "keep_every_nth" else {}
+    if (preset, fixture) in UNAVAILABLE:
+        with pytest.raises(PresetUnavailable):
+            plan_cleanup(items, preset, scores=scores, **kwargs)
         assert preset_availability(items, scores)[preset]
         return
+    plan = plan_cleanup(items, preset, scores=scores, **kwargs)
     assert isinstance(plan, CleanupPlan)
     deleted = list(plan.delete)
     kept = [i for i, _ in plan.keep]

@@ -588,6 +588,53 @@ def test_a_resume_onto_a_link_into_a_held_folder_changes_nothing(tmp_path, rows)
     assert not mgr._launching
 
 
+def _resume_through_parent_step(mgr, root: str) -> str:
+    job = mgr.create_job("flux/dev", {"output_dir": root, "lora_name": "A", "definition_id": "flux/dev"})
+    job.status = JobStatus.STOPPED
+    with patch.object(mgr, "restart_job"), patch.object(mgr, "_persist_config"), \
+            patch.object(mgr, "_persist_status"), \
+            patch("app.engine.components.checkpoints.select_resumable_checkpoint", return_value=(None, [])), \
+            patch("app.engine.components.checkpoints.checkpoint_resumable", return_value=(True, None)):
+        mgr.resume_from_checkpoint(job.id, "checkpoint-000100")
+    return job.config["resume_from_checkpoint"]
+
+
+@pytest.mark.parametrize("collapses", [True, False])
+def test_a_resume_stores_the_path_it_validated(tmp_path, rows, monkeypatch, collapses):
+    """Where the OS resolves ``..`` after a link (POSIX), the stored resume
+    target and the run's root keep the spelling the filesystem resolved."""
+    from app.core.run_storage import inventory
+
+    monkeypatch.setattr(inventory, "LEXICAL_PARENT", collapses)
+    (tmp_path / "out" / "alias").mkdir(parents=True)
+    (tmp_path / "out" / "A_dev" / "checkpoint-000100").mkdir(parents=True)
+    root = os.path.join(str(tmp_path), "out", "alias", "..")
+    mgr = JobManager()
+    stored = _resume_through_parent_step(mgr, root)
+    validated = os.path.join(root, "A_dev", "checkpoint-000100")
+    assert stored == (os.path.normpath(validated) if collapses else validated)
+    run = next(r for r in mgr.storage_runs() if r.run_name == "A_dev")
+    assert run.root == (os.path.abspath(root) if collapses else root)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows collapses '..' before following a link")
+def test_a_resume_through_a_root_link_and_a_parent_step_reserves_the_real_folder(tmp_path, rows):
+    from tests.support.links import make_link
+
+    real = tmp_path / "disk" / "A"
+    (real / "child").mkdir(parents=True)
+    (real / "A_dev" / "checkpoint-000100").mkdir(parents=True)
+    (tmp_path / "out").mkdir()
+    make_link("symlink_dir", tmp_path / "out" / "alias", real / "child")
+    root = str(tmp_path / "out" / "alias" / "..")
+    mgr = JobManager()
+    stored = _resume_through_parent_step(mgr, root)
+    assert os.path.realpath(stored) == os.path.realpath(real / "A_dev" / "checkpoint-000100")
+    run = next(r for r in mgr.storage_runs() if r.run_name == "A_dev")
+    path, refusal = mgr.contained_run_dir(run.run_dir, run.root)
+    assert refusal is None and path == (real / "A_dev").resolve()
+
+
 def test_a_null_definition_id_names_the_folders_the_trainer_may_write(tmp_path, rows):
     mgr = JobManager()
     job = mgr.create_job("flux/dev", {"output_dir": str(tmp_path), "lora_name": "x", "definition_id": None})

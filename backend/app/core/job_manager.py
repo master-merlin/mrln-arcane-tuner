@@ -35,7 +35,7 @@ from app.core.naming import model_part_from_definition_id
 from app.core.log_tailer import LogTailer, LOG_FILENAME
 from app.core.plugin_manager import plugin_manager
 from app.core.run_storage.guards import TRAINER_SCRIPT, Trainers, attempt_finish, live_trainer_reason
-from app.core.run_storage.inventory import JobRef, RunFolder, anchored, group_runs, run_key
+from app.core.run_storage.inventory import JobRef, RunFolder, anchored, group_runs, parent_of, run_key
 
 logger = structlog.get_logger(__name__)
 
@@ -2123,7 +2123,7 @@ class JobManager:
             stored = ref.stored_output_dir
             if not os.path.isabs(stored):
                 stored = anchored(stored)
-            dirs.append((stored, os.path.dirname(os.path.normpath(stored)), False))
+            dirs.append((stored, parent_of(stored), False))
         return dirs
 
     def storage_runs(self, refs: list[JobRef] | None = None) -> list[RunFolder]:
@@ -2582,7 +2582,9 @@ class JobManager:
                     f"{checkpoint_dir} is not resumable: {reason}; "
                     f"newest resumable: {best[0] if best else 'none'}"
                 )
-        ckpt_path = os.path.abspath(os.path.join(run_dir, checkpoint_dir))
+        # The path validated above, as the OS reads it: never a lexical
+        # ``..`` collapse that names another folder on POSIX (``anchored``).
+        ckpt_path = anchored(os.path.join(run_dir, checkpoint_dir))
 
         logger.info("resuming_job_from_checkpoint", job_id=job_id, checkpoint=ckpt_path)
 
@@ -2630,8 +2632,8 @@ class JobManager:
         keep_patterns = [p for p in raw_patterns if isinstance(p, str) and p] \
             if isinstance(raw_patterns, list) else []
 
-        run_dir = os.path.abspath(self._get_job_output_dir(job))
-        ckpt_path = os.path.abspath(os.path.join(run_dir, checkpoint_dir))
+        run_dir = anchored(self._get_job_output_dir(job))
+        ckpt_path = anchored(os.path.join(run_dir, checkpoint_dir))
         try:
             if not _RESUMABLE_DIR_RE.match(checkpoint_dir):
                 raise ValueError(f"invalid checkpoint dir {checkpoint_dir!r}")

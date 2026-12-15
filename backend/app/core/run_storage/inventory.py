@@ -31,17 +31,34 @@ STATE_FILE = "training_state.json"
 # The trainer runs with the backend root as its working directory: a relative
 # path in a record (a resume target, a weights file) is relative to it.
 BACKEND_ROOT = Path(__file__).resolve().parents[3]
+# Whether the OS collapses ``..`` lexically before following a link (Windows).
+# On POSIX a ``..`` after a link steps out of the link's target, so only the
+# filesystem (``run_key``) may resolve it: a path is never normalised there.
+LEXICAL_PARENT = os.name == "nt"
 
 
 def anchored(path: str) -> str:
     """A recorded path as the trainer meant it: a relative one joins the backend root.
 
-    Normalised lexically only where the OS does the same (Windows): on POSIX
-    a ``..`` after a link steps out of the link's target, so only the
-    filesystem (``run_key``) may resolve it.
+    Normalised lexically only where the OS does the same (``LEXICAL_PARENT``).
     """
     joined = path if os.path.isabs(path) else os.path.join(str(BACKEND_ROOT), path)
-    return os.path.normpath(joined) if os.name == "nt" else joined
+    return os.path.normpath(joined) if LEXICAL_PARENT else joined
+
+
+def absolute(path: str) -> str:
+    """``path`` made absolute against the CWD, normalised only where the OS
+    does the same (``LEXICAL_PARENT``)."""
+    if LEXICAL_PARENT:
+        return os.path.abspath(path)
+    return path if os.path.isabs(path) else os.path.join(os.getcwd(), path)
+
+
+def parent_of(path: str) -> str:
+    """The folder holding ``path``, by the OS's own reading of ``..``."""
+    if LEXICAL_PARENT:
+        return os.path.dirname(os.path.normpath(path))
+    return os.path.dirname(path.rstrip(os.sep) or path)
 
 
 @dataclass(frozen=True)
@@ -113,15 +130,12 @@ def group_runs(
     for job in jobs:
         seen: set[str] = set()
         for path, root, from_config in resolve(job):
-            # abspath only on Windows (which collapses ``..`` itself): on POSIX
-            # it would collapse a ``..`` the filesystem resolves after a link,
-            # and every later ``run_key`` of the run's folder must match this key.
-            if os.name == "nt":
-                run_dir = os.path.abspath(path)
-            else:
-                run_dir = path if os.path.isabs(path) else os.path.join(os.getcwd(), path)
+            # Never a lexical ``..`` collapse the OS doesn't make (``absolute``):
+            # every later ``run_key`` of the run's folder, and its containment
+            # in the root, must match the filesystem's reading.
+            run_dir = absolute(path)
             key = run_key(run_dir)
-            group = groups.setdefault(key, (run_dir, os.path.abspath(root), [], set()))
+            group = groups.setdefault(key, (run_dir, absolute(root), [], set()))
             if from_config:
                 group[3].add(job.id)
             if key not in seen:

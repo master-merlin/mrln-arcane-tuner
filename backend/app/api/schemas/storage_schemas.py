@@ -9,6 +9,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, RootModel, model_validator
 
+from app.core.run_storage.planner import EVERY_N_MAX, EVERY_N_MIN
+
 PresetId = Literal[
     "keep_last",
     "keep_weights_last_state",
@@ -21,7 +23,7 @@ PresetId = Literal[
 
 class CleanupRequest(BaseModel):
     preset: PresetId
-    every_n: int | None = Field(None, ge=2, le=1000)
+    every_n: int | None = Field(None, ge=EVERY_N_MIN, le=EVERY_N_MAX)
     dry_run: bool = True
     confirm_delete: list[str] | None = None
     plan_token: str | None = None

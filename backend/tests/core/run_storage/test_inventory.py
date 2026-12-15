@@ -11,7 +11,7 @@ from app.core.run_storage.inventory import (
     InventoryError,
     JobRef,
     group_runs,
-    manifest_leaves,
+    manifest_check,
     protected_folders,
     read_validation_records,
     run_datasets,
@@ -23,6 +23,11 @@ from app.core.run_storage.inventory import (
 from tests.support.links import make_link
 
 UNFINISHED = "checkpoint-000300.replaced-0123456789ab"
+
+
+def manifest_leaves(folder: Path) -> bool:
+    """True when the folder's manifest names a file that may lie outside it."""
+    return manifest_check(folder)[0]
 
 
 def _config_dir(config: dict) -> str:

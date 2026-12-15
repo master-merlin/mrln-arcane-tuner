@@ -15,6 +15,7 @@ import re
 import signal
 import threading
 import time
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -33,14 +34,13 @@ from app.core.job import (
 from app.core.naming import model_part_from_definition_id
 from app.core.log_tailer import LogTailer, LOG_FILENAME
 from app.core.plugin_manager import plugin_manager
-from app.core.run_storage.guards import Trainers, live_trainer_reason
+from app.core.run_storage.guards import TRAINER_SCRIPT, Trainers, live_trainer_reason
 from app.core.run_storage.inventory import JobRef, RunFolder, anchored, group_runs, run_key
 
 logger = structlog.get_logger(__name__)
 
-# The trainer's working directory (StandardPlugin.start_training): a relative
-# output_dir is anchored here, never on this process's CWD.
-_BACKEND_ROOT = Path(__file__).resolve().parents[2]
+# A job in one of these may still write to its run folder.
+_ACTIVE_STATUSES = tuple(s.value for s in (JobStatus.PENDING, JobStatus.RUNNING, JobStatus.PAUSED))
 
 
 class JobConflictError(Exception):
@@ -203,8 +203,8 @@ class JobManager:
         # hold them). Both change only under self._lock, so a launch and a
         # cleanup on one folder are one decision, never two that interleave.
         self._cleanup_holds: set[str] = set()
-        self._launching: dict[str, int] = {}
-        self._admitted_jobs: dict[str, int] = {}  # job ids being launched: no config edit
+        self._launching: Counter[str] = Counter()
+        self._admitted_jobs: Counter[str] = Counter()  # job ids being launched: no config edit
 
     def set_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         """Store the main event loop for cross-thread broadcasts."""
@@ -704,17 +704,15 @@ class JobManager:
             self._refuse_held(new_config)
             # Until the row is written, the edit counts as a launch on the
             # folders it names: a hold reading the rows meanwhile would miss it.
-            keys = self._folder_keys(new_config)
-            for key in keys:
-                self._launching[key] = self._launching.get(key, 0) + 1
+            keys = Counter(self._folder_keys(new_config))
+            self._launching += keys
             if job is not None:
                 job.config = new_config
         try:
             repo.update_config(job_id, new_config)
         finally:
             with self._lock:
-                for key in keys:
-                    _decrement(self._launching, key)
+                self._launching -= keys
 
         loop = self._loop
         if loop is not None:
@@ -795,7 +793,7 @@ class JobManager:
             cmdline = " ".join(psutil.Process(int(pid)).cmdline())
         except Exception:
             return False
-        return "run_trainer" in cmdline and job_id in cmdline
+        return TRAINER_SCRIPT in cmdline and job_id in cmdline
 
     @staticmethod
     def _terminate_process_tree(pid: int | None, timeout: float = 8.0) -> list[int]:
@@ -1590,15 +1588,13 @@ class JobManager:
         if not job:
             raise ValueError("Job not found")
         with self._admit_run_folder(job):
-            self._start_job_admitted(job_id, clear_stale_signal, preflight)
+            self._start_job_admitted(job, clear_stale_signal, preflight)
 
     def _start_job_admitted(
-        self, job_id: str, clear_stale_signal: bool, preflight: bool,
+        self, job: Job, clear_stale_signal: bool, preflight: bool,
     ) -> None:
         """``start_job`` once the run folder admitted the launch."""
-        job = self.get_job(job_id)
-        if not job:
-            raise ValueError("Job not found")
+        job_id = job.id
 
         # Before the RUNNING check and before any download: a job row created
         # while the definition was still ungated must not launch now.
@@ -1974,9 +1970,7 @@ class JobManager:
         CWD (ARCHITECTURE D10.9).
         """
         output_dir = config.get("output_dir", "outputs")
-        if os.path.isabs(output_dir):
-            return output_dir
-        return os.path.normpath(os.path.join(str(_BACKEND_ROOT), output_dir))
+        return output_dir if os.path.isabs(output_dir) else anchored(output_dir)
 
     @staticmethod
     def run_dir_of_config(config: dict) -> str:
@@ -2037,11 +2031,6 @@ class JobManager:
 
     # ── Storage cleanup: run folders, their block and their hold ─────────
 
-    @staticmethod
-    def run_folder_key(config: dict) -> str:
-        """The identity of the config's run folder (see ``inventory.run_key``)."""
-        return run_key(JobManager.run_dir_of_config(config))
-
     def storage_job_refs(self) -> list[JobRef]:
         """Every job, from its row and, where it is loaded, from memory (memory wins)."""
         from app.core.db.repositories.job_repo import JobHistoryRepository
@@ -2091,7 +2080,7 @@ class JobManager:
         if ref.stored_output_dir:
             stored = ref.stored_output_dir
             if not os.path.isabs(stored):
-                stored = os.path.normpath(os.path.join(str(_BACKEND_ROOT), stored))
+                stored = anchored(stored)
             dirs.append((stored, os.path.dirname(os.path.normpath(stored)), False))
         return dirs
 
@@ -2101,15 +2090,20 @@ class JobManager:
 
     @staticmethod
     def _active_reason(job_id: str, status: str | None) -> str | None:
-        if status in ("pending", "running", "paused"):
+        if status in _ACTIVE_STATUSES:
             return f"job {job_id} is {status}"
         return None
+
+    @classmethod
+    def _ref_active(cls, ref: JobRef) -> str | None:
+        """Why the ref's job is active, by its in-memory status or its row's."""
+        return cls._active_reason(ref.id, ref.status) or cls._active_reason(ref.id, ref.stored_status)
 
     def unreadable_active_reason(self, refs: list[JobRef]) -> str | None:
         """Why no run may be cleaned now: an active job whose config can't be
         read could write to any folder."""
         for ref in refs:
-            active = self._active_reason(ref.id, ref.status) or self._active_reason(ref.id, ref.stored_status)
+            active = self._ref_active(ref)
             if ref.config_error and active:
                 return f"{active} and {ref.config_error}"
         return None
@@ -2140,9 +2134,7 @@ class JobManager:
         trainer counts until the process table shows it gone.
         """
         for ref in run.jobs:
-            reason = self._active_reason(ref.id, ref.status) or self._active_reason(
-                ref.id, ref.stored_status
-            )
+            reason = self._ref_active(ref)
             if reason:
                 return reason
         pids = [p for r in run.jobs for p in r.pids]
@@ -2160,19 +2152,17 @@ class JobManager:
         with self._lock:
             # Keys are read here, from the config as it is now: an edit
             # between a read outside and this decision would slip past.
-            keys = self._folder_keys(job.config)
-            if keys & self._cleanup_holds:
+            keys = Counter(self._folder_keys(job.config))
+            if keys.keys() & self._cleanup_holds:
                 raise ValueError("storage cleanup is running on this run folder")
-            for key in keys:
-                self._launching[key] = self._launching.get(key, 0) + 1
-            self._admitted_jobs[job.id] = self._admitted_jobs.get(job.id, 0) + 1
+            self._launching += keys
+            self._admitted_jobs[job.id] += 1
         try:
             yield
         finally:
             with self._lock:
-                for key in keys:
-                    _decrement(self._launching, key)
-                _decrement(self._admitted_jobs, job.id)
+                self._launching -= keys
+                self._admitted_jobs -= Counter([job.id])
 
     @contextmanager
     def hold_run_folder(self, run: RunFolder, trainers: Trainers) -> Iterator[None]:
@@ -2327,13 +2317,10 @@ class JobManager:
         if not job:
             raise ValueError("Job not found")
         with self._admit_run_folder(job):
-            self._restart_job_admitted(job_id, fresh)
+            self._restart_job_admitted(job, fresh)
 
-    def _restart_job_admitted(self, job_id: str, fresh: bool) -> None:
-        job = self.get_job(job_id)
-        if not job:
-            raise ValueError("Job not found")
-
+    def _restart_job_admitted(self, job: Job, fresh: bool) -> None:
+        job_id = job.id
         if job.status in [JobStatus.RUNNING, JobStatus.PENDING]:
             raise ValueError(f"Cannot restart job in state {job.status}")
 
@@ -2455,12 +2442,10 @@ class JobManager:
         if not job:
             raise ValueError("Job not found")
         with self._admit_run_folder(job):
-            self._resume_admitted(job_id, checkpoint_dir)
+            self._resume_admitted(job, checkpoint_dir)
 
-    def _resume_admitted(self, job_id: str, checkpoint_dir: str | None) -> None:
-        job = self.get_job(job_id)
-        if not job:
-            raise ValueError("Job not found")
+    def _resume_admitted(self, job: Job, checkpoint_dir: str | None) -> None:
+        job_id = job.id
         if job.status in [JobStatus.RUNNING, JobStatus.PENDING]:
             raise ValueError(f"Cannot resume job in state {job.status}")
         if checkpoint_dir is not None and not _RESUMABLE_DIR_RE.match(checkpoint_dir):
@@ -2808,12 +2793,4 @@ class JobManager:
 
 
 # Global instance
-def _decrement(counts: dict[str, int], key: str) -> None:
-    left = counts.get(key, 1) - 1
-    if left > 0:
-        counts[key] = left
-    else:
-        counts.pop(key, None)
-
-
 job_manager = JobManager()

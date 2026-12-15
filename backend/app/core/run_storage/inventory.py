@@ -24,8 +24,8 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from app.core.run_storage.planner import RunItem
 from app.engine.components import run_history
 from app.engine.components.run_history import is_step
+from app.engine.core.validation_compare import METRICS_FILE
 
-METRICS_FILE = "validation_metrics.jsonl"
 STATE_FILE = "training_state.json"
 # The trainer runs with the backend root as its working directory: a relative
 # path in a record (a resume target, a weights file) is relative to it.
@@ -37,7 +37,6 @@ def anchored(path: str) -> str:
     if os.path.isabs(path):
         return os.path.abspath(path)
     return os.path.normpath(os.path.join(str(BACKEND_ROOT), path))
-MANIFEST_FILE = "checkpoint_manifest.json"
 
 
 @dataclass(frozen=True)
@@ -258,7 +257,9 @@ def manifest_check(folder: Path) -> tuple[bool, str | None]:
     part in either form, a part holding a drive). ``problem``: it exists but
     cannot be read; a missing manifest is neither.
     """
-    path = folder / MANIFEST_FILE
+    from app.engine.components.checkpoints import MANIFEST_NAME
+
+    path = folder / MANIFEST_NAME
     try:
         if not os.path.lexists(path):
             return False, None
@@ -266,26 +267,25 @@ def manifest_check(folder: Path) -> tuple[bool, str | None]:
             return True, None
         manifest = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        return False, f"unreadable: {MANIFEST_FILE} ({exc})"
+        return False, f"unreadable: {MANIFEST_NAME} ({exc})"
     files = manifest.get("files") if isinstance(manifest, dict) else None
     if not isinstance(files, dict):
         return False, None
     return any(_name_leaves(rel) for rel in files), None
 
 
-def manifest_leaves(folder: Path) -> bool:
-    """True when the folder's manifest names a file that may lie outside it."""
-    return manifest_check(folder)[0]
+Weights = re.Pattern[str] | None  # the run's weight-file names; None matches none
 
 
-def _weights_re(prefixes: Collection[str]) -> re.Pattern[str] | None:
+def weights_pattern(prefixes: Collection[str]) -> Weights:
+    """The weight-file names of these prefixes, compiled once per scan."""
     if not prefixes:
         return None
     alts = "|".join(re.escape(p) for p in sorted(prefixes, key=len, reverse=True))
     return re.compile(rf"^(?:{alts})_(final|\d{{6,}})(?:_high_noise|_low_noise)?\.safetensors$")
 
 
-def classify(name: str, is_dir: bool, prefixes: Collection[str]) -> tuple[str, int | None, bool] | None:
+def classify(name: str, is_dir: bool, weights: Weights) -> tuple[str, int | None, bool] | None:
     """``(kind, step, is_final)`` for an item name, or None when it is not one."""
     if is_dir:
         from app.engine.components.checkpoints import _RESUMABLE_NAME_RE, _checkpoint_rank
@@ -293,34 +293,33 @@ def classify(name: str, is_dir: bool, prefixes: Collection[str]) -> tuple[str, i
         if not _RESUMABLE_NAME_RE.match(name):
             return None
         return ("state", None, True) if name == "final" else ("state", _checkpoint_rank(name), False)
-    pattern = _weights_re(prefixes)
-    m = pattern.match(name) if pattern else None
+    m = weights.match(name) if weights else None
     if not m:
         return None
     return ("weights", None, True) if m.group(1) == "final" else ("weights", int(m.group(1)), False)
 
 
-def _by_name(name: str, prefixes: Collection[str]) -> tuple[str, int | None, bool] | None:
+def _by_name(name: str, weights: Weights) -> tuple[str, int | None, bool] | None:
     """What an entry is by its name alone (a link, or one whose type can't be read)."""
-    return classify(name, True, prefixes) or classify(name, False, prefixes)
+    return classify(name, True, weights) or classify(name, False, weights)
 
 
-def _unreadable(name: str, prefixes: Collection[str], exc: OSError) -> RunItem | None:
-    found = _by_name(name, prefixes)
+def _unreadable(name: str, weights: Weights, exc: OSError) -> RunItem | None:
+    found = _by_name(name, weights)
     if found is None:
         return None
     return RunItem(name, *found, 0, problem=f"unreadable: {exc}")
 
 
-def _item(entry: os.DirEntry, prefixes: Collection[str], sizes: bool) -> RunItem | None:
+def _item(entry: os.DirEntry, weights: Weights, sizes: bool) -> RunItem | None:
     path = Path(entry.path)
     try:
         link = is_link(path)
-        found = _by_name(entry.name, prefixes) if link else classify(
-            entry.name, entry.is_dir(follow_symlinks=False), prefixes
+        found = _by_name(entry.name, weights) if link else classify(
+            entry.name, entry.is_dir(follow_symlinks=False), weights
         )
     except OSError as exc:
-        return _unreadable(entry.name, prefixes, exc)
+        return _unreadable(entry.name, weights, exc)
     if found is None:
         return None
     kind, step, is_final = found
@@ -340,29 +339,35 @@ def _item(entry: os.DirEntry, prefixes: Collection[str], sizes: bool) -> RunItem
     try:
         size = entry.stat(follow_symlinks=False).st_size
     except OSError as exc:
-        return _unreadable(entry.name, prefixes, exc)
+        return _unreadable(entry.name, weights, exc)
     return RunItem(entry.name, kind, step, is_final, size)
 
 
-def scan_run_folder(run_dir: Path, prefixes: Collection[str], *, sizes: bool = True) -> list[RunItem]:
-    """The state folders and this run's weight files directly in ``run_dir``.
-
-    A missing folder has no items; one that can't be listed raises
-    ``InventoryError``; an entry that can't be read is an item with a
-    ``problem`` and no bytes, never left out.
-    """
+def list_run_folder(run_dir: Path) -> list[os.DirEntry]:
+    """The entries directly in ``run_dir``, by name: none for a missing folder;
+    ``InventoryError`` for one that can't be listed."""
     try:
-        entries = sorted(os.scandir(run_dir), key=lambda e: e.name)
+        return sorted(os.scandir(run_dir), key=lambda e: e.name)
     except FileNotFoundError:
         return []
     except OSError as exc:
         raise InventoryError(f"the run folder cannot be listed ({exc})") from exc
-    items = []
-    for entry in entries:
-        item = _item(entry, prefixes, sizes)
-        if item is not None:
-            items.append(item)
-    return items
+
+
+def items_of(entries: Iterable[os.DirEntry], prefixes: Collection[str], *, sizes: bool = True) -> list[RunItem]:
+    """The state folders and this run's weight files among ``entries``.
+
+    An entry that can't be read is an item with a ``problem`` and no bytes,
+    never left out.
+    """
+    weights = weights_pattern(prefixes)
+    return [item for entry in entries if (item := _item(entry, weights, sizes)) is not None]
+
+
+def scan_run_folder(run_dir: Path, prefixes: Collection[str], *, sizes: bool = True) -> list[RunItem]:
+    """The state folders and this run's weight files directly in ``run_dir``
+    (``list_run_folder``, then ``items_of``)."""
+    return items_of(list_run_folder(run_dir), prefixes, sizes=sizes)
 
 
 def _record(line: str) -> dict | None:
@@ -425,8 +430,8 @@ def read_validation_records(run_dir: Path) -> ValidationHistory | None:
     passes = [r for r in map(_record, text.splitlines()) if r is not None]
     records = [s for s in map(_score, passes) if s is not None]
     # Every pass counts for the order, an unscored one (a null mean) too.
-    steps = [(r["step"], None) for r in passes]
-    for (prev, _), (step, _) in zip(steps, steps[1:]):
+    steps = [r["step"] for r in passes]
+    for prev, step in zip(steps, steps[1:]):
         if step <= prev:
             problem = f"{METRICS_FILE} is mixed: step {step} follows step {prev}"
             return ValidationHistory(records, problem)

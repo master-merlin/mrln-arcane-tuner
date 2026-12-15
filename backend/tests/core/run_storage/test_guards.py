@@ -333,21 +333,24 @@ def test_a_launch_resuming_from_a_held_folder_is_refused(mock_pm, tmp_path, rows
 def test_a_config_moved_onto_the_folder_while_the_hold_is_taken_never_shares_it(tmp_path, rows):
     mgr, _job, run, _ = _held_setup(tmp_path)
     mover = _pending_on(mgr, tmp_path, "run2")
-    real_key, moved = JobManager.run_folder_key, []
+    real_keys, edits = JobManager._folder_keys, []
 
-    def key_then_move(config):
-        key = real_key(config)
-        if config.get("job_id") == mover.id and not moved:
-            moved.append(True)
+    def keys_then_move(config):
+        keys = real_keys(config)
+        if config.get("job_id") == mover.id and not edits:
             edit = threading.Thread(target=lambda: _quiet(mgr.update_job_config, mover.id, _config(tmp_path)))
+            edits.append(edit)
             edit.start()
             edit.join(1)
-        return key
+        return keys
 
-    with patch.object(JobManager, "run_folder_key", side_effect=key_then_move), \
+    with patch.object(JobManager, "_folder_keys", side_effect=keys_then_move), \
             patch.object(mgr, "schedule_advance_queue"):
         try:
             with mgr.hold_run_folder(run, NO_TRAINERS):
+                for edit in edits:
+                    edit.join(10)
+                assert edits, "the hold never read the mover's folder keys"
                 assert mover.config["lora_name"] == "run2", "an active job moved onto a held folder"
         except JobConflictError:
             pass

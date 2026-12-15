@@ -12,6 +12,7 @@ never rename one once shipped.
 """
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -73,12 +74,9 @@ def nearest_scores(
     ordered = sorted(by_step)
     out: dict[int, Score] = {}
     for step in steps:
-        best = None
-        for rec_step in ordered:
-            if rec_step > step:
-                break
-            best = rec_step
-        if best is not None:
+        pos = bisect_right(ordered, step)
+        if pos:
+            best = ordered[pos - 1]
             out[step] = Score(by_step[best], best)
     return out
 

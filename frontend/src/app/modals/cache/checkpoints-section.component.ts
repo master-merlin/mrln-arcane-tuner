@@ -11,6 +11,7 @@ import {
 import { ToastService } from '../../services/toast';
 import { OverlayStore } from '../../state/overlay.store';
 import { formatBytes } from '../../shared/format-bytes';
+import { FormatBytesPipe } from '../../shared/format-bytes.pipe';
 
 const PRESET_LABELS: Record<StoragePresetId, string> = {
     keep_last: 'Keep only the last checkpoint',
@@ -49,7 +50,7 @@ function errorText(err: HttpError): string {
 @Component({
     selector: 'app-checkpoints-section',
     standalone: true,
-    imports: [IcoComponent],
+    imports: [IcoComponent, FormatBytesPipe],
     changeDetection: ChangeDetectionStrategy.OnPush,
     template: `
         <div class="modal-body">
@@ -80,7 +81,7 @@ function errorText(err: HttpError): string {
                     <button class="btn sm ghost" type="button" (click)="closeRun()">← All runs</button>
                     <span class="mono">{{ d.run_name }}</span>
                     <span class="mono cp-sub cp-path">{{ d.run_dir }}</span>
-                    <span class="mono cp-sub">{{ format(d.bytes) }}</span>
+                    <span class="mono cp-sub">{{ d.bytes | formatBytes }}</span>
                 </div>
                 @if (d.blocked) {
                     <div class="cp-blocked"><app-ico name="Info" [size]="13"/> {{ d.blocked }}</div>
@@ -95,7 +96,7 @@ function errorText(err: HttpError): string {
                                 <tr [class.cp-doomed]="doomed().has(i.name)">
                                     <td class="mono">{{ i.name }}</td>
                                     <td>{{ i.kind === 'state' ? 'resume state' : 'weights' }}</td>
-                                    <td class="mono">{{ i.link || i.problem ? '—' : format(i.bytes) }}</td>
+                                    <td class="mono">{{ i.link || i.problem ? '—' : (i.bytes | formatBytes) }}</td>
                                     <td class="mono">{{ i.score !== null ? i.score + ' @ ' + i.score_step : '' }}</td>
                                     <td>
                                         @if (i.resume) { <span class="chip success">resume</span> }
@@ -124,7 +125,7 @@ function errorText(err: HttpError): string {
                             @if (p.delete.length === 0) {
                                 Nothing to delete with this preset.
                             } @else {
-                                <div>Deletes {{ p.delete.length }} item{{ p.delete.length === 1 ? '' : 's' }}. Frees {{ format(p.bytes_freed) }}</div>
+                                <div>Deletes {{ p.delete.length }} item{{ p.delete.length === 1 ? '' : 's' }}. Frees {{ p.bytes_freed | formatBytes }}</div>
                                 <div class="mono cp-sub">{{ deleteNames(p) }}</div>
                             }
                             @if (keptForAReason(p).length) {
@@ -341,10 +342,6 @@ export class CheckpointsSectionComponent implements OnInit {
 
     protected label(id: StoragePresetId): string {
         return PRESET_LABELS[id] ?? id;
-    }
-
-    protected format(bytes: number): string {
-        return formatBytes(bytes);
     }
 
     protected deleteNames(p: CleanupResult): string {

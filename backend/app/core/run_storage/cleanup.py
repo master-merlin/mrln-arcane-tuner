@@ -46,12 +46,7 @@ def remove_tree_verified(target: Path) -> tuple[bool, str | None]:
             retry_errors.append(f"{err_path}: {retry_exc}")
 
     shutil.rmtree(target, onexc=_on_error)
-    gone, look_error = look(Path(target))
-    if gone:
-        return True, None
-    if look_error:
-        return False, look_error
-    return False, retry_errors[0] if retry_errors else "the folder is still on disk"
+    return _verdict(target, retry_errors[0] if retry_errors else "the folder is still on disk")
 
 
 def remove_file_verified(target: Path) -> tuple[bool, str | None]:
@@ -70,9 +65,12 @@ def remove_file_verified(target: Path) -> tuple[bool, str | None]:
         except OSError as exc:
             error = str(exc)
             break
+    return _verdict(target, error or "the file is still on disk")
+
+
+def _verdict(target: Path, fallback: str) -> tuple[bool, str | None]:
+    """``(removed, error)`` as the disk shows it; ``fallback`` when the path is still there."""
     gone, look_error = look(Path(target))
     if gone:
         return True, None
-    if look_error:
-        return False, look_error
-    return False, error or "the file is still on disk"
+    return False, look_error or fallback

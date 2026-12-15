@@ -25,8 +25,11 @@ from app.core.run_storage.inventory import (
     Recorded,
     RunFolder,
     ValidationHistory,
+    Weights,
     classify,
     is_link,
+    items_of,
+    list_run_folder,
     manifest_check,
     protected_folders,
     read_recorded,
@@ -34,8 +37,8 @@ from app.core.run_storage.inventory import (
     run_datasets,
     run_key,
     run_prefixes,
-    scan_run_folder,
     tree_bytes,
+    weights_pattern,
 )
 from app.core.run_storage.planner import (
     PRESETS,
@@ -67,10 +70,6 @@ class Inventory:
     recorded: Recorded
 
 
-def _contained(manager, run: RunFolder) -> tuple[Path | None, str | None]:  # noqa: ANN001
-    return manager.contained_run_dir(run.run_dir, run.root)
-
-
 def _inventory(run: RunFolder, path: Path | None, refs: list[JobRef], *, sizes: bool = True) -> Inventory:
     """Items, protection, history and scores of a contained folder.
 
@@ -81,9 +80,12 @@ def _inventory(run: RunFolder, path: Path | None, refs: list[JobRef], *, sizes: 
     """
     if path is None or not path.is_dir():
         return Inventory([], {}, None, {}, run_prefixes(run), Recorded(None, set()))
-    recorded = read_recorded(path, scan_run_folder(path, (), sizes=False))
+    # One listing: the state folders give the recorded prefixes, then the
+    # weights are classified by every prefix.
+    entries = list_run_folder(path)
+    recorded = read_recorded(path, items_of(entries, (), sizes=False))
     prefixes = run_prefixes(run, recorded.prefixes)
-    items = scan_run_folder(path, prefixes, sizes=sizes)
+    items = items_of(entries, prefixes, sizes=sizes)
     protected = protected_folders(path, items, refs) if sizes else {}
     items = [
         dataclasses.replace(i, problem=protected[i.name])
@@ -101,14 +103,27 @@ def _blocked(manager, run: RunFolder, refs: list[JobRef], trainers: Trainers) ->
     return manager.unreadable_active_reason(refs) or manager.run_folder_block(run, trainers)
 
 
-def _row(manager, run: RunFolder, refs: list[JobRef], trainers: Trainers) -> dict[str, Any]:  # noqa: ANN001
-    newest = run.jobs[0]
-    path, refusal = _contained(manager, run)
-    exists = path is not None and path.is_dir()
+Located = tuple[Path | None, str | None, Inventory | None]  # folder, refusal, inventory
+
+
+def _located(manager, run: RunFolder, refs: list[JobRef]) -> Located:  # noqa: ANN001
+    """The contained folder, why it is refused, and its unsized inventory."""
+    path, refusal = manager.contained_run_dir(run.run_dir, run.root)
+    if path is None or not path.is_dir():
+        return path, refusal, None
     try:
-        inv = _inventory(run, path, refs, sizes=False) if exists else None
+        return path, refusal, _inventory(run, path, refs, sizes=False)
     except InventoryError as exc:
-        inv, refusal = None, refusal or str(exc)
+        return path, refusal or str(exc), None
+
+
+def _row(
+    manager, run: RunFolder, refs: list[JobRef], trainers: Trainers, located: Located | None = None  # noqa: ANN001
+) -> dict[str, Any]:
+    """The run's row; ``located`` when the caller already read the folder."""
+    newest = run.jobs[0]
+    path, refusal, inv = located or _located(manager, run, refs)
+    exists = path is not None and path.is_dir()
     items = inv.items if inv else []
     return {
         "run_id": run.run_id,
@@ -162,9 +177,9 @@ def run_detail(run_id: str, *, manager) -> dict[str, Any]:  # noqa: ANN001
     refs = manager.storage_job_refs()
     run = _find(manager, run_id, refs)
     trainers = scan_trainers()
-    path, _refusal = _contained(manager, run)
+    path, refusal = manager.contained_run_dir(run.run_dir, run.root)
     inv = _inventory(run, path, refs)
-    row = _row(manager, run, refs, trainers)
+    row = _row(manager, run, refs, trainers, (path, refusal, inv))
     row["items"] = [
         {
             "name": i.name, "kind": i.kind, "step": i.step, "is_final": i.is_final,
@@ -180,20 +195,17 @@ def run_detail(run_id: str, *, manager) -> dict[str, Any]:  # noqa: ANN001
     return row
 
 
-def _identity(path: Path | None) -> tuple[int, int] | None:
+IDENTITY = ("st_dev", "st_ino")  # which folder it is
+STAMP = ("st_ino", "st_mtime_ns")  # which item, unchanged since
+
+
+def _lstat(path: Path | None, fields: tuple[str, str]) -> tuple[int, int] | None:
+    """The ``fields`` of the path's own lstat; None when it can't be read."""
     try:
         st = os.lstat(path) if path is not None else None
     except OSError:
         return None
-    return (st.st_dev, st.st_ino) if st else None
-
-
-def _stamp(path: Path) -> tuple[int, int] | None:
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return None
-    return (st.st_ino, st.st_mtime_ns)
+    return (getattr(st, fields[0]), getattr(st, fields[1])) if st else None
 
 
 def _token(
@@ -203,7 +215,7 @@ def _token(
     parts: list[Any] = [key, ident, preset, every_n]
     stamps: dict[str, tuple[int, int] | None] = {}
     for item in sorted(plan.delete, key=lambda i: i.name):
-        stamps[item.name] = _stamp(run_dir / item.name) if run_dir is not None else None
+        stamps[item.name] = _lstat(run_dir / item.name, STAMP) if run_dir is not None else None
         parts.append((item.name, item.kind, item.bytes, stamps[item.name]))
     return hashlib.sha256(json.dumps(parts, default=list).encode()).hexdigest(), stamps
 
@@ -228,7 +240,7 @@ def _response(plan: CleanupPlan, dry_run: bool, blocked, token: str, results=Non
     }
 
 
-def _delete_item(run_dir: Path, item: RunItem, prefixes, stamp) -> tuple[bool, str | None]:  # noqa: ANN001
+def _delete_item(run_dir: Path, item: RunItem, weights: Weights, stamp) -> tuple[bool, str | None]:  # noqa: ANN001
     """Delete one planned item after checking, at that moment, it is still the one previewed.
 
     Same file system object (``st_ino``, ``st_mtime_ns``) as at the token
@@ -236,13 +248,13 @@ def _delete_item(run_dir: Path, item: RunItem, prefixes, stamp) -> tuple[bool, s
     readable, holding no link and no manifest name that leaves it.
     """
     target = run_dir / item.name
-    if stamp is None or _stamp(target) != tuple(stamp):
+    if stamp is None or _lstat(target, STAMP) != tuple(stamp):
         return False, "skipped: the item changed since the preview"
     try:
         if is_link(target):
             return False, "skipped: the item is now a link"
         is_dir = target.is_dir()
-        if classify(item.name, is_dir, prefixes) is None or (item.kind == "state") != is_dir:
+        if classify(item.name, is_dir, weights) is None or (item.kind == "state") != is_dir:
             return False, "skipped: the item is no longer what was planned"
         if is_dir:
             tree = tree_bytes(target)
@@ -270,10 +282,10 @@ def cleanup_run(
     from app.core.job_manager import JobConflictError
 
     refs = manager.storage_job_refs()
-    trainers = scan_trainers()
     run = _find(manager, run_id, refs)
-    path, refusal = _contained(manager, run)
-    key, ident = run_key(run.run_dir), _identity(path)
+    trainers = scan_trainers()
+    path, refusal = manager.contained_run_dir(run.run_dir, run.root)
+    key, ident = run_key(run.run_dir), _lstat(path, IDENTITY)
     if dry_run:
         plan = _plan(_inventory(run, path, refs), preset, every_n)
         blocked = refusal or _blocked(manager, run, refs, trainers)
@@ -298,15 +310,16 @@ def cleanup_run(
         if plan_token != token or confirm_delete is None or set(confirm_delete) != names:
             raise PlanChanged("the run folder changed since the preview; preview again")
         results, freed, broken = [], 0, None
+        weights = weights_pattern(inv.prefixes)
         for item in plan.delete:
             if broken is None:
-                again, why = _contained(manager, run)
-                if again != path or _identity(again) != ident:
+                again, why = manager.contained_run_dir(run.run_dir, run.root)
+                if again != path or _lstat(again, IDENTITY) != ident:
                     broken = why or "refused: the run folder changed during the cleanup"
             if broken is not None:
                 results.append({"name": item.name, "deleted": False, "error": broken})
                 continue
-            deleted, error = _delete_item(path, item, inv.prefixes, stamps.get(item.name))
+            deleted, error = _delete_item(path, item, weights, stamps.get(item.name))
             results.append({"name": item.name, "deleted": deleted, "error": error})
             freed += item.bytes if deleted else 0
     return _response(plan, False, None, token, results, freed)

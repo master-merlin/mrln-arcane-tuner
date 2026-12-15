@@ -2018,36 +2018,40 @@ class JobManager:
             refs[row["id"]] = JobRef(
                 row["id"], str(row.get("status") or ""),
                 config if isinstance(config, dict) else {},
-                float(row.get("created_at") or 0.0), row.get("pid"),
+                float(row.get("created_at") or 0.0),
+                (row["pid"],) if row.get("pid") else (),
             )
         with self._lock:
             live = list(self._jobs.values())
         for job in live:
             refs[job.id] = JobRef(
                 job.id, job.status.value, copy.deepcopy(job.config),
-                float(job.created_at or 0.0), job.pid,
+                float(job.created_at or 0.0), (job.pid,) if job.pid else (),
             )
         return list(refs.values())
 
     def storage_runs(self) -> list[RunFolder]:
         """Every run folder a job resolves to, with the jobs sharing it."""
-        return group_runs(self.storage_job_refs(), self.absolute_run_dir)
+        return group_runs(self.storage_job_refs(), lambda ref: [self.absolute_run_dir(ref.config)])
 
     def _active_reason(self, job_id: str, status: str) -> str | None:
         if status in ("pending", "running", "paused"):
             return f"job {job_id} is {status}"
         return None
 
-    def run_folder_block(self, run: RunFolder) -> str | None:
-        """Why the run folder must not be cleaned now, or None."""
+    def run_folder_block(self, run: RunFolder, *, process_iter=None) -> str | None:  # noqa: ANN001
+        """Why the run folder must not be cleaned now, or None.
+
+        ``process_iter`` lets a caller checking many runs list processes once.
+        """
         for ref in run.jobs:
             live = self.get_job(ref.id)
             status = live.status.value if live else ref.status
             reason = self._active_reason(ref.id, status)
             if reason:
                 return reason
-        pids = [r.pid for r in run.jobs if r.pid]
-        return live_trainer_reason([r.id for r in run.jobs], pids)
+        pids = [p for r in run.jobs for p in r.pids]
+        return live_trainer_reason([r.id for r in run.jobs], pids, process_iter=process_iter)
 
     def _refuse_if_held(self, job: Job) -> None:
         key = self.run_folder_key(job.config)

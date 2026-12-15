@@ -28,7 +28,7 @@ from app.core.run_storage.inventory import (
     run_key,
     scan_run_folder,
     tree_bytes,
-    weight_prefixes,
+    run_prefixes,
 )
 from app.core.run_storage.planner import (
     PRESETS,
@@ -66,7 +66,7 @@ def _row(manager, run: RunFolder, trainers: Trainers) -> dict[str, Any]:  # noqa
     newest = run.jobs[0]
     path, refusal = _contained(manager, newest.config)
     exists = path is not None and path.is_dir()
-    items = scan_run_folder(path, weight_prefixes(run.jobs), sizes=False) if exists else []
+    items = scan_run_folder(path, run_prefixes(run), sizes=False) if exists else []
     return {
         "job_id": newest.id,
         "run_name": run.run_name,
@@ -108,7 +108,7 @@ def _inventory(run: RunFolder, path: Path | None, refs: list[JobRef]):
     """Items, protection, validation history and scores of a contained folder."""
     if path is None or not path.is_dir():
         return [], {}, None, {}
-    items = scan_run_folder(path, weight_prefixes(run.jobs))
+    items = scan_run_folder(path, run_prefixes(run))
     protected = protected_folders(path, items, refs)
     history = read_validation_records(path)
     usable = history.records if history and not history.problem else []
@@ -200,7 +200,7 @@ def _delete_item(run_dir: Path, item: RunItem, prefixes) -> tuple[bool, str | No
         is_dir = target.is_dir()
         if classify(item.name, is_dir, prefixes) is None or (item.kind == "state") != is_dir:
             return False, "skipped: the item is no longer what was planned"
-        if is_dir and (tree_bytes(target)[1] or manifest_leaves(target)):
+        if is_dir and (tree_bytes(target).linked or manifest_leaves(target)):
             return False, "skipped: the item now holds a link"
     except OSError as exc:
         return False, f"skipped: {exc}"
@@ -235,7 +235,7 @@ def cleanup_run(
         names = {i.name for i in plan.delete}
         if plan_token != token or confirm_delete is None or set(confirm_delete) != names:
             raise PlanChanged("the run folder changed since the preview; preview again")
-        prefixes = weight_prefixes(run.jobs)
+        prefixes = run_prefixes(run)
         results, freed, broken = [], 0, None
         for item in plan.delete:
             if broken is None:

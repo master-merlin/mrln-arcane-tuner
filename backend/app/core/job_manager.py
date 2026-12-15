@@ -2010,18 +2010,20 @@ class JobManager:
             ))
         return refs
 
-    def _run_dirs_of_ref(self, ref: JobRef) -> list[str]:
-        """The folders a job belongs to: its config's, and the one its row persisted.
+    def _run_dirs_of_ref(self, ref: JobRef) -> list[tuple[str, str, bool]]:
+        """The folders a job belongs to, as ``(dir, root, from_config)``: its
+        config's, and the one its row persisted.
 
         The row's ``output_dir`` is written by the trainer and never changed by
-        a config edit, so a job whose config moved still holds its old folder.
+        a config edit, so a job whose config moved still holds its old folder;
+        that folder's root is its parent.
         """
-        dirs = [self.run_dir_of_config(ref.config)]
+        dirs = [(self.run_dir_of_config(ref.config), self.output_root_of_config(ref.config), True)]
         if ref.stored_output_dir:
             stored = ref.stored_output_dir
             if not os.path.isabs(stored):
                 stored = os.path.normpath(os.path.join(str(_BACKEND_ROOT), stored))
-            dirs.append(stored)
+            dirs.append((stored, os.path.dirname(os.path.normpath(stored)), False))
         return dirs
 
     def storage_runs(self, refs: list[JobRef] | None = None) -> list[RunFolder]:

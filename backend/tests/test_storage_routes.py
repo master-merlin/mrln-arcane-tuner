@@ -551,6 +551,28 @@ def test_apply_checks_the_block_from_the_row(client, mgr, tmp_path, monkeypatch)
     assert _listing(tmp_path) == before
 
 
+@pytest.mark.parametrize("status", ["pending", "running", "paused"])
+def test_a_row_only_job_resuming_from_the_run_blocks_every_surface(client, mgr, tmp_path, monkeypatch, status):
+    """A job known only from its row, writing to another run while resuming
+    from this one, blocks the list, the detail, the preview and the apply."""
+    done = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    plan = _preview(client, _rid(done), "delete_all")
+    assert "checkpoint-000100" in {d["name"] for d in plan["delete"]}
+    resumer = {"id": "row-only-resumer", "status": status, "created_at": 1.0, "pid": None, "output_dir": None,
+               "config": {"output_dir": str(tmp_path), "lora_name": "run2", "definition_id": "flux/dev",
+                          "resume_from_checkpoint": str(run / "checkpoint-000100")},
+               "lora_files": [], "dataset_names": []}
+    _rows(monkeypatch, _row_of(done), resumer)
+    assert _mine(client.get("/api/storage/runs").json(), done)[0]["blocked"]
+    assert client.get(f"/api/storage/runs/{_rid(done)}").json()["blocked"]
+    assert _preview(client, _rid(done), "delete_all")["blocked"]
+    before = _listing(tmp_path)
+    r = _apply(client, _rid(done), "delete_all", plan)
+    assert r.status_code == 409 and f"is {status}" in r.json()["detail"]
+    assert _listing(tmp_path) == before
+
+
 def test_apply_refuses_a_wrong_confirm_or_token(client, mgr, tmp_path):
     job = _job(mgr, tmp_path)
     _fixture(tmp_path, FIX_B)

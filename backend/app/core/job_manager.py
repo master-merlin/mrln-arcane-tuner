@@ -2118,6 +2118,17 @@ class JobManager:
                 return f"{active} and {ref.config_error}"
         return None
 
+    def acting_job_reason(self, run: RunFolder, refs: list[JobRef]) -> str | None:
+        """Why the run may not be cleaned: an active job of any run, known from
+        memory or only from its row, acts on this folder (``_folder_keys``:
+        it writes here or resumes from a checkpoint here)."""
+        key = run_key(run.run_dir)
+        for ref in refs:
+            active = self._ref_active(ref)
+            if active and ref.config_error is None and key in self._folder_keys(ref.config):
+                return active
+        return None
+
     @classmethod
     def _folder_keys(cls, config: dict) -> set[str]:
         """The run-folder keys a config acts on: every folder it may write

@@ -246,6 +246,27 @@ def _response(plan: CleanupPlan, dry_run: bool, blocked, token: str, results=Non
     }
 
 
+def _lock_problem(folder: Path) -> str | None:
+    """Why a file in the folder is locked, or None.
+
+    The preview reads only the saves down to the newest intact one, so an
+    older one is read here, right before its removal: its payloads
+    (``_checkpoint_content_intact``) and every file opened, so that a lock
+    stops the removal before any file of the folder is gone.
+    """
+    from app.engine.components import checkpoints
+
+    try:
+        checkpoints._checkpoint_content_intact(str(folder))
+        for dirpath, _dirs, files in os.walk(folder):
+            for name in files:
+                with open(os.path.join(dirpath, name), "rb"):
+                    pass
+    except PermissionError as exc:
+        return f"a file in it is locked ({exc})"
+    return None
+
+
 def _delete_item(run_dir: Path, item: RunItem, weights: Weights, stamp) -> tuple[bool, str | None]:  # noqa: ANN001
     """Delete one planned item after checking, at that moment, it is still the one previewed.
 
@@ -265,7 +286,7 @@ def _delete_item(run_dir: Path, item: RunItem, weights: Weights, stamp) -> tuple
         if is_dir:
             tree = tree_bytes(target)
             leaves, problem = manifest_check(target)
-            problem = tree.error or problem or read_state(target)[1]
+            problem = tree.error or problem or read_state(target)[1] or _lock_problem(target)
             if problem:
                 return False, f"skipped: the item can't be read ({problem})"
             if tree.linked or leaves:

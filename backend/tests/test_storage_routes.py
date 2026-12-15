@@ -602,6 +602,49 @@ def test_apply_checks_the_block_from_the_row(client, mgr, tmp_path, monkeypatch)
     assert _listing(tmp_path) == before
 
 
+@pytest.mark.parametrize("preset", ["delete_all", "keep_last"])
+@pytest.mark.parametrize("lock", ["payload-check", "open"])
+def test_a_locked_older_state_folder_never_reaches_removal(client, mgr, tmp_path, monkeypatch, preset, lock):
+    """The newest save is intact, so the preview never read the older ones:
+    a lock in one is found right before its removal, and it stays whole."""
+    import builtins
+
+    from app.engine.components import checkpoints
+
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    plan = _preview(client, _rid(job), preset)
+    assert "checkpoint-000100" in {d["name"] for d in plan["delete"]}
+    locked = run / "checkpoint-000100"
+    if lock == "payload-check":
+        real_intact = checkpoints._checkpoint_content_intact
+
+        def intact(folder):
+            if Path(folder).name == locked.name:
+                raise PermissionError("optimizer.pt is locked")
+            return real_intact(folder)
+
+        monkeypatch.setattr(checkpoints, "_checkpoint_content_intact", intact)
+    else:
+        real_open = builtins.open
+
+        def guarded_open(file, *args, **kwargs):
+            if Path(os.fspath(file)) == locked / "pad.bin":
+                raise PermissionError("pad.bin is locked")
+            return real_open(file, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "open", guarded_open)
+    removed = []
+    real_remove = service.remove_tree_verified
+    monkeypatch.setattr(service, "remove_tree_verified", lambda t: removed.append(Path(t).name) or real_remove(t))
+    r = _apply(client, _rid(job), preset, plan)
+    assert r.status_code == 200, r.text
+    res = {x["name"]: x for x in r.json()["results"]}
+    assert res[locked.name]["deleted"] is False and "locked" in res[locked.name]["error"]
+    assert locked.name not in removed
+    assert _listing(locked) == [("pad.bin", 998), ("training_state.json", 2)]
+
+
 @pytest.mark.parametrize("proc", ["readable", "unreadable"])
 def test_a_stopped_resumers_live_trainer_blocks_the_apply(client, mgr, tmp_path, monkeypatch, proc):
     """A stopped job of another run whose trainer survives still reads its

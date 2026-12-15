@@ -33,6 +33,7 @@ from app.core.run_storage.inventory import (
     manifest_check,
     protected_folders,
     read_recorded,
+    read_state,
     read_validation_records,
     run_datasets,
     run_key,
@@ -85,7 +86,11 @@ def _inventory(run: RunFolder, path: Path | None, refs: list[JobRef], *, sizes: 
     entries = list_run_folder(path)
     recorded = read_recorded(path, items_of(entries, (), sizes=False))
     prefixes = run_prefixes(run, recorded.prefixes)
-    items = items_of(entries, prefixes, sizes=sizes)
+    items = [
+        dataclasses.replace(i, problem=recorded.problems[i.name]) if i.name in recorded.problems and not i.problem
+        else i
+        for i in items_of(entries, prefixes, sizes=sizes)
+    ]
     protected = protected_folders(path, items, refs) if sizes else {}
     items = [
         dataclasses.replace(i, problem=protected[i.name])
@@ -260,8 +265,9 @@ def _delete_item(run_dir: Path, item: RunItem, weights: Weights, stamp) -> tuple
         if is_dir:
             tree = tree_bytes(target)
             leaves, problem = manifest_check(target)
-            if tree.error or problem:
-                return False, f"skipped: the item can't be read ({tree.error or problem})"
+            problem = tree.error or problem or read_state(target)[1]
+            if problem:
+                return False, f"skipped: the item can't be read ({problem})"
             if tree.linked or leaves:
                 return False, "skipped: the item now holds a link"
     except OSError as exc:

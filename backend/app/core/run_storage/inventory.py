@@ -12,6 +12,7 @@ effect, which must never happen on a folder a trainer may be using.
 """
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import math
@@ -162,33 +163,52 @@ class Recorded:
 
     datasets: set[str] | None
     prefixes: set[str]
+    problems: dict[str, str] = dataclasses.field(default_factory=dict)  # state folder -> why unreadable
+
+
+def read_state(folder: Path) -> tuple[object, str | None]:
+    """``(record, problem)`` of the folder's ``training_state.json``.
+
+    No record (missing, a link, not JSON) is ``(None, None)``; one that is
+    there but can't be read (locked, access denied) is a problem: such a
+    folder may be in use and is never deleted.
+    """
+    path = Path(folder) / STATE_FILE
+    try:
+        if is_link(path):
+            return None, None
+        return json.loads(path.read_text(encoding="utf-8")), None
+    except FileNotFoundError:
+        return None, None
+    except OSError as exc:
+        return None, f"unreadable: {STATE_FILE} ({exc})"
+    except ValueError:
+        return None, None
 
 
 def read_recorded(run_dir: Path, items: Sequence[RunItem]) -> Recorded:
     """The training config each state folder recorded (``training_state.json``).
 
     A state folder that is (or holds) a link, has a problem, or whose record
-    is itself a link is never read.
+    is itself a link is never read. One whose record can't be read is named
+    in ``problems``.
     """
     from app.engine.components.checkpoints import resolve_lora_name
 
     datasets: set[str] | None = None
     prefixes: set[str] = set()
+    problems: dict[str, str] = {}
     for item in items:
         if item.kind != "state" or item.link or item.problem:
             continue
-        path = Path(run_dir) / item.name / STATE_FILE
-        try:
-            if is_link(path):
-                continue
-            state = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
+        state, problem = read_state(Path(run_dir) / item.name)
+        if problem:
+            problems[item.name] = problem
         config = state.get("config") if isinstance(state, dict) else None
         if isinstance(config, dict):
             datasets = (datasets or set()) | _config_datasets(config)
             prefixes.add(resolve_lora_name(config))
-    return Recorded(datasets, prefixes)
+    return Recorded(datasets, prefixes, problems)
 
 
 def run_datasets(run: RunFolder, recorded: Collection[str] | None = None) -> list[str]:
@@ -470,5 +490,5 @@ def protected_folders(run_dir: Path, items: Sequence[RunItem], all_jobs: Sequenc
             continue
         name = by_key.get(run_key(anchored(target)))
         if name is not None:
-            out[name] = "resume"
+            out.setdefault(name, "resume")  # a lock found above stays the folder's problem
     return out

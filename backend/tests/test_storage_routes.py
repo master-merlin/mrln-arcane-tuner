@@ -681,6 +681,70 @@ def test_delete_all_keeps_a_state_folder_whose_check_hit_a_lock(client, mgr, tmp
     assert "checkpoint-000500" not in {d["name"] for d in plan["delete"]}
 
 
+def test_a_locked_state_folder_a_job_resumes_from_stays_a_problem(client, mgr, tmp_path, monkeypatch):
+    import app.engine.components.checkpoints as ckpt
+
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    referrer = _job(mgr, tmp_path, lora="run2")
+    referrer.config["resume_from_checkpoint"] = str(run / "checkpoint-000500")
+    real = ckpt._checkpoint_content_intact
+
+    def check(folder):
+        if Path(folder).name == "checkpoint-000500":
+            raise PermissionError(13, "locked", folder)
+        return real(folder)
+
+    monkeypatch.setattr(ckpt, "_checkpoint_content_intact", check)
+    items = {i["name"]: i for i in client.get(f"/api/storage/runs/{_rid(job)}").json()["items"]}
+    assert items["checkpoint-000500"]["problem"].startswith("unreadable:")
+    plan = _preview(client, _rid(job), "delete_all")
+    assert "checkpoint-000500" not in {d["name"] for d in plan["delete"]}
+    _apply(client, _rid(job), "delete_all", plan)
+    assert (run / "checkpoint-000500").is_dir()
+
+
+def _deny_state_read(monkeypatch, folder: Path) -> None:
+    """``training_state.json`` of ``folder`` lists and stats, but can't be read."""
+    real = Path.read_text
+    denied = os.path.normcase(str(folder / "training_state.json"))
+
+    def read_text(self, *args, **kwargs):
+        if os.path.normcase(str(self)) == denied:
+            raise PermissionError(13, "Access is denied", str(self))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+
+
+def test_a_state_record_that_cant_be_read_keeps_its_folder(client, mgr, tmp_path, monkeypatch):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    _deny_state_read(monkeypatch, run / "checkpoint-000100")
+    items = {i["name"]: i for i in client.get(f"/api/storage/runs/{_rid(job)}").json()["items"]}
+    assert items["checkpoint-000100"]["problem"].startswith("unreadable:")
+    plan = _preview(client, _rid(job), "delete_all")
+    assert "checkpoint-000100" not in {d["name"] for d in plan["delete"]}
+    _apply(client, _rid(job), "delete_all", plan)
+    assert (run / "checkpoint-000100" / "training_state.json").is_file()
+
+
+def test_a_state_record_denied_after_the_preview_is_not_deleted(client, mgr, tmp_path, monkeypatch):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    plan = _preview(client, _rid(job), "keep_last")
+    real_hold = mgr.hold_run_folder
+
+    def deny_under_the_hold(*args, **kwargs):
+        _deny_state_read(monkeypatch, run / "checkpoint-000100")
+        return real_hold(*args, **kwargs)
+
+    monkeypatch.setattr(mgr, "hold_run_folder", deny_under_the_hold)
+    r = _apply(client, _rid(job), "keep_last", plan)
+    assert r.status_code in (200, 409), r.text
+    assert (run / "checkpoint-000100" / "training_state.json").is_file()
+
+
 def test_a_read_error_at_the_last_look_refuses_the_delete(client, mgr, tmp_path, monkeypatch):
     from app.core.run_storage.inventory import TreeSize
 

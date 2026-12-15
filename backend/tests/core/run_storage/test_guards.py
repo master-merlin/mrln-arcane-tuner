@@ -490,6 +490,32 @@ def test_a_relative_resume_target_is_the_backend_roots(tmp_path, rows, monkeypat
             pytest.fail("the hold must not be granted")
 
 
+def test_a_resume_onto_a_link_into_a_held_folder_changes_nothing(tmp_path, rows):
+    """The checkpoint picked in the job's own folder is a link into the held
+    one: the resume is refused before its config is installed or stored."""
+    from tests.support.links import make_link
+
+    mgr, _job, run, run_dir = _held_setup(tmp_path)
+    job = mgr.create_job("flux/dev", _config(tmp_path, "run2"))
+    job.status = JobStatus.STOPPED
+    (tmp_path / "run2_dev").mkdir()
+    make_link("junction" if os.name == "nt" else "symlink_dir",
+              tmp_path / "run2_dev" / "checkpoint-000200", run_dir / "checkpoint-000100")
+    before = dict(job.config)
+    with patch.object(mgr, "schedule_advance_queue"), \
+            patch.object(mgr, "_persist_config") as persisted, \
+            patch.object(mgr, "_persist_status") as status_written, \
+            patch("app.engine.components.checkpoints.select_resumable_checkpoint", return_value=(None, [])), \
+            patch("app.engine.components.checkpoints.checkpoint_resumable", return_value=(True, None)):
+        with mgr.hold_run_folder(run, NO_TRAINERS):
+            with pytest.raises(ValueError, match="storage cleanup"):
+                mgr.resume_from_checkpoint(job.id, "checkpoint-000200")
+    assert job.config == before
+    persisted.assert_not_called()
+    status_written.assert_not_called()
+    assert not mgr._launching
+
+
 def test_a_null_definition_id_names_the_folders_the_trainer_may_write(tmp_path, rows):
     mgr = JobManager()
     job = mgr.create_job("flux/dev", {"output_dir": str(tmp_path), "lora_name": "x", "definition_id": None})

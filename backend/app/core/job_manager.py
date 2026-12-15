@@ -2196,20 +2196,23 @@ class JobManager:
         return live_trainer_reason(trainers, [r.id for r in run.jobs], list(lifetimes), lifetimes)
 
     @contextmanager
-    def _admit_run_folder(self, job: Job) -> Iterator[None]:
+    def _admit_run_folder(self, job: Job, config: dict | None = None) -> Iterator[None]:
         """Admit a launch on the job's run folder for the body, or refuse it.
 
         Under the lock, in one decision with ``hold_run_folder``: a held folder
         raises ``ValueError``; otherwise the folder counts as launching until
         the body ends. Nesting (``restart_job`` calling ``start_job``) counts
-        again.
+        again. ``config``: a new config for the job, admitted on its own
+        folders and installed in the same decision; refused, nothing changes.
         """
         with self._lock:
             # Keys are read here, from the config as it is now: an edit
             # between a read outside and this decision would slip past.
-            keys = Counter(self._folder_keys(job.config))
+            keys = Counter(self._folder_keys(job.config if config is None else config))
             if keys.keys() & self._cleanup_holds:
                 raise ValueError("storage cleanup is running on this run folder")
+            if config is not None:
+                job.config = config
             self._launching += keys
             self._admitted_jobs[job.id] += 1
         try:
@@ -2561,17 +2564,17 @@ class JobManager:
         # Same dataset on a resume — reuse the existing latent/embedding caches.
         new_config["use_cached_latents"] = True
         new_config["use_cached_embeddings"] = True
-        with self._lock:
-            job.config = new_config
+        # The picked checkpoint may be a link into another run's folder: its
+        # real parent is admitted (or refused) before the config is installed.
+        with self._admit_run_folder(job, new_config):
+            self._persist_config(job_id, new_config)
+            # Record which checkpoint this run picked up from (audit trail).
+            # Writes the unchanged current status alongside resumed_from;
+            # restart_job immediately persists the pending transition next.
+            self._persist_status(job_id, job.status.value, resumed_from=ckpt_path)
 
-        self._persist_config(job_id, new_config)
-        # Record which checkpoint this run picked up from (audit trail). Writes
-        # the unchanged current status alongside resumed_from; restart_job
-        # immediately persists the pending transition next.
-        self._persist_status(job_id, job.status.value, resumed_from=ckpt_path)
-
-        # Re-launch the same record (or queue it behind an active job).
-        self.restart_job(job_id, fresh=False)
+            # Re-launch the same record (or queue it behind an active job).
+            self.restart_job(job_id, fresh=False)
 
     def _restart_for_rebuild(self, job_id: str, data: dict[str, Any]) -> None:
         """Relaunch the SAME job from an adaptive rebuild checkpoint (spec §5).

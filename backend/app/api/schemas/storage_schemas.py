@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field, RootModel
+from pydantic import BaseModel, Field, RootModel, model_validator
 
 PresetId = Literal[
     "keep_last",
@@ -26,6 +26,14 @@ class CleanupRequest(BaseModel):
     confirm_delete: list[str] | None = None
     plan_token: str | None = None
 
+    @model_validator(mode="after")
+    def _every_n_only_for_its_preset(self) -> CleanupRequest:
+        if self.preset == "keep_every_nth" and self.every_n is None:
+            raise ValueError("every_n is required for keep_every_nth")
+        if self.preset != "keep_every_nth" and self.every_n is not None:
+            raise ValueError("every_n applies only to keep_every_nth")
+        return self
+
 
 class StorageRunJob(BaseModel):
     id: str
@@ -34,6 +42,8 @@ class StorageRunJob(BaseModel):
 
 
 class StorageRunRow(BaseModel):
+    run_id: str
+    run_dir: str
     job_id: str
     run_name: str
     lora_name: str
@@ -58,6 +68,7 @@ class StorageItem(BaseModel):
     is_final: bool
     bytes: int
     link: bool
+    problem: str | None
     resume: bool
     score: float | None
     score_step: int | None

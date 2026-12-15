@@ -57,13 +57,15 @@ async def list_runs(dataset: str | None = None):
     return await _run(service.list_runs, dataset, manager=get_job_manager())
 
 
-@router.get("/storage/runs/{job_id}", response_model=StorageRunDetail)
-async def run_detail(job_id: str):
+@router.get("/storage/runs/{run_id}", response_model=StorageRunDetail)
+async def run_detail(run_id: str):
     """A run's checkpoint folders and step weights, with sizes and presets."""
     try:
-        return await _run(service.run_detail, job_id, manager=get_job_manager())
+        return await _run(service.run_detail, run_id, manager=get_job_manager())
     except KeyError:
-        raise HTTPException(status_code=404, detail="Job not found")
+        raise HTTPException(status_code=404, detail="Run not found")
+    except service.InventoryError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
 
 
 def _locked_apply(**kwargs) -> dict:
@@ -75,14 +77,14 @@ def _locked_apply(**kwargs) -> dict:
         _apply_lock.release()
 
 
-@router.post("/storage/runs/{job_id}/cleanup", response_model=CleanupResult)
-async def cleanup_run(job_id: str, request: CleanupRequest):
+@router.post("/storage/runs/{run_id}/cleanup", response_model=CleanupResult)
+async def cleanup_run(run_id: str, request: CleanupRequest):
     """Preview (``dry_run``) or apply a retention preset to a run folder."""
     fn = service.cleanup_run if request.dry_run else _locked_apply
     try:
         return await _run(
             fn,
-            job_id=job_id,
+            run_id=run_id,
             preset=request.preset,
             manager=get_job_manager(),
             every_n=request.every_n,
@@ -91,10 +93,10 @@ async def cleanup_run(job_id: str, request: CleanupRequest):
             plan_token=request.plan_token,
         )
     except KeyError:
-        raise HTTPException(status_code=404, detail="Job not found")
+        raise HTTPException(status_code=404, detail="Run not found")
     except PresetUnavailable as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    except (service.PlanChanged, JobConflictError) as exc:
+    except (service.PlanChanged, service.InventoryError, JobConflictError) as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))

@@ -466,6 +466,38 @@ def test_a_cancelled_request_keeps_its_slot_until_its_work_ends():
     assert storage_routes._in_flight._value == 4, "the slot never came back after the work ended"
 
 
+def test_cancelled_requests_still_queued_give_their_slots_back():
+    """Both workers busy: two more requests wait in the executor's queue and
+    are cancelled there; their work never runs, yet their slots return."""
+    started, release = threading.Semaphore(0), threading.Event()
+
+    def parked():
+        started.release()
+        release.wait(10)
+
+    async def scenario():
+        running = [asyncio.ensure_future(storage_routes._run(parked)) for _ in range(2)]
+        for _ in range(2):
+            while not started.acquire(blocking=False):
+                await asyncio.sleep(0.01)
+        queued = [asyncio.ensure_future(storage_routes._run(parked)) for _ in range(2)]
+        await asyncio.sleep(0.05)
+        for task in queued:
+            task.cancel()
+        await asyncio.gather(*queued, return_exceptions=True)
+        release.set()
+        await asyncio.gather(*running)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        release.set()
+    deadline = time.monotonic() + 10
+    while storage_routes._in_flight._value < 4 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert storage_routes._in_flight._value == 4, "a cancelled queued request kept its slot"
+
+
 def test_bad_requests_use_the_error_envelope(client, mgr, tmp_path):
     job = _job(mgr, tmp_path)
     _fixture(tmp_path, FIX_B)

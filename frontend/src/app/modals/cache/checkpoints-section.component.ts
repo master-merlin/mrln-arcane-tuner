@@ -212,7 +212,12 @@ export class CheckpointsSectionComponent implements OnInit {
             const applied = this.storage.applied();
             if (!applied || applied === this.seenApplied) return;
             this.seenApplied = applied;
-            untracked(() => this.reload());
+            // The list always; the open run only when it is the applied one:
+            // reopening another run would drop its preview.
+            untracked(() => {
+                this.loadRuns();
+                if (this.openId && this.openId === applied.runId) this.openRun(this.openId);
+            });
         });
     }
 
@@ -269,11 +274,6 @@ export class CheckpointsSectionComponent implements OnInit {
         this.plan.set(null);
         this.overlay.patchModalData({ runId: undefined });
         this.requests.next({ kind: 'cancel' });
-    }
-
-    private reload(): void {
-        this.loadRuns();
-        if (this.openId) this.openRun(this.openId);
     }
 
     protected setPreset(id: StoragePresetId): void {

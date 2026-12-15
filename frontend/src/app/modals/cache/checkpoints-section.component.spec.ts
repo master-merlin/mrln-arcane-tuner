@@ -177,6 +177,19 @@ describe('CheckpointsSectionComponent — apply', () => {
         expect(storage.listRuns).toHaveBeenCalledTimes(2);
     });
 
+    it("an apply on another run refreshes the list but keeps the open run's preview", () => {
+        const fixture = setup({ runId: 'J2' });
+        (fixture.componentInstance as any).preview();
+        fixture.detectChanges();
+        expect(text(fixture)).toContain('Frees 1000 B');
+        storage.applied.set({ runId: 'J1', result: PREVIEW });
+        fixture.detectChanges();
+        TestBed.tick();
+        expect(storage.listRuns).toHaveBeenCalledTimes(2);
+        expect(storage.getRun).toHaveBeenCalledTimes(1);
+        expect(text(fixture)).toContain('Frees 1000 B');
+    });
+
     it('a preview that answers blocked shows its reason and no Delete', () => {
         storage.cleanupRun = vi.fn().mockReturnValue(of({ ...PREVIEW, blocked: 'job J1 is running' }));
         const fixture = previewed();

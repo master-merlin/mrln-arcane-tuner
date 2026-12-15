@@ -18,6 +18,10 @@
             </p>
         </div>
         <div class="ds-actions">
+            <button class="btn" type="button" (click)="openStorage()" data-testid="btn-storage"
+                    title="Latent cache and training checkpoints">
+                <app-ico name="Database" [size]="14"/> Storage
+            </button>
             <button class="btn" type="button" (click)="openRescan()">
                 <app-ico name="RefreshCw" [size]="14"/> Rescan
             </button>
@@ -538,8 +542,8 @@
                         </button>
                         <button class="icon-btn ds-action" type="button"
                                 (click)="cacheDataset(d, $event)"
-                                [disabled]="!d.has_cache"
-                                [title]="d.has_cache ? 'Cache administration' : 'No cache data'">
+                                [attr.data-testid]="'btn-storage-' + d.name"
+                                [title]="d.has_cache ? 'Storage: latent cache and checkpoints' : 'Storage: checkpoints'">
                             <app-ico name="Database" [size]="14"/>
                         </button>
                         <button class="icon-btn ds-action" type="button"
@@ -586,10 +590,9 @@
                                     <app-ico name="BarChart2" [size]="14"/> Analyze dataset
                                 </button>
                                 <button class="ds-overflow-item" type="button" role="menuitem"
-                                        [disabled]="!d.has_cache"
+                                        [attr.data-testid]="'overflow-storage-' + d.name"
                                         (click)="cacheDataset(d, $event); closeOverflow()">
-                                    <app-ico name="Database" [size]="14"/>
-                                    {{ d.has_cache ? 'Cache administration' : 'No cache data' }}
+                                    <app-ico name="Database" [size]="14"/> Storage
                                 </button>
                                 <button class="ds-overflow-item" type="button" role="menuitem"
                                         (click)="downloadDataset(d, $event); closeOverflow()">

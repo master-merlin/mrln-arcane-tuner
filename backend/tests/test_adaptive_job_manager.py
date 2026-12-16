@@ -737,6 +737,68 @@ def test_a_manual_resume_during_the_relaunch_never_launches_twice(jm_job, tmp_pa
     assert len(tailer.errors) == 1 and isinstance(tailer.errors[0], ValueError)
 
 
+class _NotedCondition(threading.Condition):
+    """A condition that notes each wait: the test knows a waiter is parked."""
+
+    def __init__(self, lock, noted: threading.Event):
+        super().__init__(lock)
+        self.noted = noted
+
+    def wait(self, timeout=None):
+        self.noted.set()
+        return super().wait(timeout)
+
+
+def test_the_relaunch_outlasts_a_manual_resume_that_fails(jm_job, tmp_path):
+    """A manual resume that holds the job's launch first, then fails on its
+    checkpoint, must not strand the parked run: the relaunch waits for that
+    launch to end, finds its run still parked with its validated config, and
+    relaunches it, once."""
+    from app.engine.components.checkpoints import CheckpointUnreadable
+
+    mgr, job, _ = jm_job
+    run_dir, _ckpt = _run_with_checkpoint(mgr, tmp_path)
+    _run_with_checkpoint(mgr, tmp_path, name="checkpoint-000200")
+    checking, go, waiting = threading.Event(), threading.Event(), threading.Event()
+    errors: list[BaseException] = []
+
+    def slow_unreadable(_path):
+        checking.set()
+        assert go.wait(5)
+        return False, "torn"
+
+    def manual_resume():
+        try:
+            mgr.resume_from_checkpoint(job.id, "checkpoint-000200")
+        except Exception as exc:
+            errors.append(exc)
+
+    _HeldThread.held = []
+    with patch.object(mgr, "_get_job_output_dir", return_value=run_dir), \
+            patch("app.engine.components.checkpoints.checkpoint_resumable",
+                  side_effect=slow_unreadable), \
+            patch.object(mgr, "restart_job") as restart:
+        with patch("app.core.job_manager.threading.Thread", _HeldThread):
+            mgr._restart_for_rebuild(job.id, _REBUILD)
+        assert job.status == JobStatus.STOPPED and len(_HeldThread.held) == 1
+        mgr._launch_released = _NotedCondition(mgr._lock, waiting)
+        manual = threading.Thread(target=manual_resume)
+        manual.start()
+        relaunch = threading.Thread(target=_HeldThread.held[0].release)
+        try:
+            assert checking.wait(5)
+            relaunch.start()
+            assert _wait_until(lambda: waiting.is_set() or not relaunch.is_alive())
+        finally:
+            go.set()
+            manual.join(5)
+            if relaunch.ident:   # started
+                relaunch.join(5)
+
+    assert len(errors) == 1 and isinstance(errors[0], CheckpointUnreadable)
+    restart.assert_called_once_with(job.id, fresh=False)
+
+
 # ── the user's own targeted_layers survive a rebuild ─────────────────────
 
 

@@ -9,10 +9,11 @@ import asyncio
 
 import pytest
 import pathlib
+import threading
 from unittest.mock import MagicMock, call, patch
 
 from app.core.job import Job, JobStatus
-from app.core.job_manager import JobManager, JobConflictError
+from app.core.job_manager import JobConflictError, JobManager, LaunchClaimed
 from app.engine.core.definitions import ModelDefinition
 from app.engine.models.registry import registry
 
@@ -1736,6 +1737,60 @@ class TestAutoQueue:
                 patch.object(mgr, "start_job", side_effect=fake_start):
             mgr.advance_queue()
         assert started == [j2.id]
+
+    def test_advance_waits_for_a_manual_launch_in_flight(self):
+        """A manual start that is still validating holds its job's launch:
+        that is the GPU taken. The queue starts nothing beside it, and runs
+        again once the launch ends."""
+        mgr = JobManager()
+        first = self._pending(mgr, "manual", 0, 1.0)
+        second = self._pending(mgr, "queued", 1, 2.0)
+        entered, go = threading.Event(), threading.Event()
+        started: list[str] = []
+
+        def fake_admitted(job, *_args):
+            if job.id == first.id:
+                entered.set()
+                assert go.wait(5)
+            job.status = JobStatus.RUNNING
+            started.append(job.id)
+
+        with patch.object(mgr, "_auto_queue_enabled", return_value=True), \
+                patch.object(mgr, "schedule_advance_queue") as rerun, \
+                patch.object(mgr, "_start_job_admitted", side_effect=fake_admitted):
+            manual = threading.Thread(target=mgr.start_job, args=(first.id,))
+            manual.start()
+            try:
+                assert entered.wait(5)
+                mgr.advance_queue()
+                assert started == [] and second.status == JobStatus.PENDING
+                rerun.assert_not_called()
+            finally:
+                go.set()
+                manual.join(5)
+        assert started == [first.id]
+        assert second.status == JobStatus.PENDING
+        rerun.assert_called_once()
+
+    def test_advance_stops_at_a_launch_claimed_after_selection(self):
+        """A launch claimed between the queue's pick and its start is the GPU
+        taken: never fall through to the next pending job."""
+        mgr = JobManager()
+        first = self._pending(mgr, "claimed", 0, 1.0)
+        self._pending(mgr, "next", 1, 2.0)
+        calls: list[str] = []
+
+        def fake_start(job_id, **_kw):
+            calls.append(job_id)
+            raise LaunchClaimed("the job is already being launched")
+
+        with patch.object(mgr, "_auto_queue_enabled", return_value=True), \
+                patch.object(mgr, "schedule_advance_queue") as rerun, \
+                patch.object(mgr, "start_job", side_effect=fake_start):
+            mgr.advance_queue()
+        assert calls == [first.id]
+        assert not mgr._starting
+        rerun.assert_called_once()   # the claim was gone already: run again
 
     def test_exit_completed_schedules_advance(self):
         mgr = JobManager()

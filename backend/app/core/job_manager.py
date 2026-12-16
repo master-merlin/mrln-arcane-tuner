@@ -240,6 +240,10 @@ class JobManager:
         self._admitted_jobs: Counter[str] = Counter()  # job ids being launched: no config edit
         # job id → (thread ident, depth): the one thread launching that job.
         self._launch_owners: dict[str, tuple[int, int]] = {}
+        # Notified as a job's launch ends, for a launch that waits its turn.
+        self._launch_released = threading.Condition(self._lock)
+        # The queue passed over a held launch: its release runs the queue again.
+        self._queue_deferred: bool = False
         # FAILED jobs whose auto-resume met a cleanup hold: retried once as a hold ends.
         self._deferred_auto_resume: set[str] = set()
 
@@ -1836,6 +1840,11 @@ class JobManager:
         with self._lock:
             if self._starting:
                 return None
+            if self._launch_owners:
+                # A launch in flight (a manual start still validating) is the
+                # GPU taken; the launch's end runs the queue again.
+                self._queue_deferred = True
+                return None
             if any(
                 j.status in (JobStatus.RUNNING, JobStatus.PAUSED)
                 for j in self._jobs.values()
@@ -1941,10 +1950,15 @@ class JobManager:
             if next_id is None:
                 return
             tried.add(next_id)
+            claimed = due = False
             try:
                 logger.info("auto_queue_advancing", job_id=next_id)
                 self.start_job(next_id)
                 return  # one job is now launching/running — done
+            except LaunchClaimed:
+                # Another thread took this job's launch after the pick: the
+                # GPU is taken, never a reason to start the next job.
+                claimed = True
             except Exception as e:
                 # Drop the guard and try the next pending job on the loop's
                 # next pass.
@@ -1952,6 +1966,15 @@ class JobManager:
             finally:
                 with self._lock:
                     self._starting = False
+                    if claimed:
+                        # Its release runs the queue again; released already,
+                        # this pass schedules that run itself.
+                        self._queue_deferred = bool(self._launch_owners)
+                        due = not self._queue_deferred
+            if claimed:
+                if due:
+                    self.schedule_advance_queue()
+                return
 
     def schedule_advance_queue(self) -> None:
         """Run ``advance_queue`` on a short-lived daemon thread.
@@ -2309,19 +2332,23 @@ class JobManager:
                 self._admitted_jobs -= Counter([job.id])
 
     @contextmanager
-    def _claim_launch(self, job: Job) -> Iterator[None]:
+    def _claim_launch(self, job: Job, wait: bool = False) -> Iterator[None]:
         """Hold the job's one launch for the body, or raise ``LaunchClaimed``.
 
-        Under the lock: a claim another thread holds refuses this one; the
+        Under the lock: a claim another thread holds refuses this one, or with
+        ``wait`` is waited out (every holder releases in its ``finally``); the
         owner's own nested calls (``resume_from_checkpoint`` → ``restart_job``
         → ``start_job``) count again. So two launch paths of one job never
-        both pass their status checks and start two trainers.
+        both pass their status checks and start two trainers. The last
+        release runs a queue pass a held launch deferred.
         """
         me = threading.get_ident()
         with self._lock:
-            owner, depth = self._launch_owners.get(job.id, (me, 0))
-            if owner != me:
-                raise LaunchClaimed("the job is already being launched")
+            while (owner := self._launch_owners.get(job.id, (me, 0)))[0] != me:
+                if not wait:
+                    raise LaunchClaimed("the job is already being launched")
+                self._launch_released.wait()
+            depth = owner[1]
             self._launch_owners[job.id] = (me, depth + 1)
         try:
             yield
@@ -2331,6 +2358,12 @@ class JobManager:
                     self._launch_owners[job.id] = (me, depth)
                 else:
                     del self._launch_owners[job.id]
+                    self._launch_released.notify_all()
+                due = self._queue_deferred and not self._launch_owners
+                if due:
+                    self._queue_deferred = False
+            if due:
+                self.schedule_advance_queue()
 
     @contextmanager
     def hold_run_folder(self, run: RunFolder, trainers: Trainers) -> Iterator[None]:
@@ -2835,12 +2868,14 @@ class JobManager:
             # Claimed and admitted first: from here another launch of the job
             # is refused ("already being launched") and so is a config edit
             # ("the job is starting"), so the job checked below is the one
-            # launched, and launched once.
-            with self._claim_launch(job), self._admit_run_folder(job):
+            # launched, and launched once. A launch that holds the job already
+            # (a manual resume) is waited out, never taken as the end of this
+            # run: it may yet fail and leave the run parked.
+            with self._claim_launch(job, wait=True), self._admit_run_folder(job):
                 # Someone acted between the handoff and this thread (stop,
-                # delete, manual relaunch, or a config edit, which may point
-                # the resume at another run's checkpoint) → stand down, like
-                # ``_schedule_auto_resume``'s ``_fire``.
+                # delete, a manual relaunch that started, or a config edit,
+                # which may point the resume at another run's checkpoint) →
+                # stand down, like ``_schedule_auto_resume``'s ``_fire``.
                 with self._lock:
                     parked = job.status == JobStatus.STOPPED and job.finished_at is None
                     owned = parked and job.config is config
@@ -2856,9 +2891,6 @@ class JobManager:
                         self._record_stopped(job)
                     return
                 self.restart_job(job_id, fresh=False)
-        except LaunchClaimed:
-            # A manual launch holds the job: it is that launch's now.
-            logger.info("rebuild_restart_cancelled", job_id=job_id, status=str(job.status))
         except Exception as e:
             logger.error("rebuild_restart_failed", job_id=job_id, error=str(e))
             self._fail_stranded_rebuild(job_id, f"Adaptive rebuild relaunch failed: {e}")

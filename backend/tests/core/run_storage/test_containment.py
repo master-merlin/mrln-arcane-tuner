@@ -58,10 +58,12 @@ def _launch_definition(monkeypatch, config: dict) -> str:
 
 @pytest.mark.parametrize("named", [{}, {"lora_name": "x"}, {"definition_id": "org/m:v"}])
 def test_the_run_folders_of_a_config_hold_every_writers_folder(tmp_path, monkeypatch, named):
-    import run_trainer
     from app.api.training.job_routes import _resolve_sample_dir
     from app.core.naming import model_part_from_definition_id
     from app.engine.components.checkpoints import resolve_lora_name
+    from tests.support.trainer_module import load_run_trainer
+
+    run_trainer = load_run_trainer()
 
     config = {"output_dir": str(tmp_path), **named}
     definition = _launch_definition(monkeypatch, config)

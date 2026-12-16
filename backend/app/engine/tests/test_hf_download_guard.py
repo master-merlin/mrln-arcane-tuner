@@ -1182,6 +1182,56 @@ class TestSweepPartials:
         assert out == [str(tmp_path / "rel-hub"), str(tmp_path / "rel-xet")]
         assert _guard_repo_dir("org/x") == str(tmp_path / "rel-hub" / "models--org--x")
 
+    @pytest.mark.parametrize("override", ["link-root", "link-then-dotdot"])
+    def test_cache_roots_resolve_as_hub_resolves_them(self, tmp_path, monkeypatch, override):
+        """The guard sweeps, and hands the worker, exactly the cache hub itself uses,
+        ``Path(cache).expanduser().resolve()``: through a linked dir, and with a ``..`` after
+        one, which the OS follows from the link's target, not lexically. The dir the lexical
+        reading names keeps its partial."""
+        from pathlib import Path
+
+        from huggingface_hub import constants
+
+        from app.engine.utils.hf_download_guard import (
+            _backend_root, _default_child_env, _guard_repo_dir, _sweep_partials,
+        )
+
+        (tmp_path / "mnt").mkdir()
+        redirect_dir(tmp_path / "mnt" / "link", tmp_path / "vol" / "data")
+        given = {
+            "link-root": tmp_path / "mnt" / "link" / "hub",
+            "link-then-dotdot": tmp_path / "mnt" / "link" / ".." / "hub",
+        }[override]
+        monkeypatch.setattr(constants, "HF_HUB_CACHE", str(given))
+        monkeypatch.setattr(constants, "HF_XET_CACHE", str(given) + "-xet")
+        hub_form = str(Path(given).expanduser().resolve())
+        lexical = os.path.abspath(given)
+        for root in (lexical, hub_form):  # one dir when both name it: hub's write is last
+            blobs = Path(root) / "models--org--x" / "blobs"
+            blobs.mkdir(parents=True, exist_ok=True)
+            (blobs / "rrrr.12345678.incomplete").write_bytes(root.encode())
+        separate = os.path.realpath(lexical) != hub_form
+
+        env = _default_child_env()
+        assert env["HF_HUB_CACHE"] == hub_form
+        assert env["HF_XET_CACHE"] == str(Path(str(given) + "-xet").resolve())
+        assert _guard_repo_dir("org/x") == os.path.join(hub_form, "models--org--x")
+        out = subprocess.run(
+            [sys.executable, "-c", (
+                "from pathlib import Path\n"
+                "from huggingface_hub import constants\n"
+                "print(Path(constants.HF_HUB_CACHE).expanduser().resolve())\n"
+            )],
+            cwd=_backend_root(), env=env,
+            capture_output=True, text=True, timeout=CHILD_WALL_DEADLINE_S, check=True,
+        ).stdout.splitlines()
+        assert out == [hub_form]
+        assert _sweep_partials(_guard_repo_dir("org/x")) == 1
+        assert not (Path(hub_form) / "models--org--x" / "blobs" / "rrrr.12345678.incomplete").exists()
+        if separate:
+            kept = Path(lexical) / "models--org--x" / "blobs" / "rrrr.12345678.incomplete"
+            assert kept.read_bytes() == lexical.encode()
+
     def test_sweep_keeps_partial_when_remove_fails(self, tmp_path, monkeypatch):
         from app.engine.utils import hf_download_guard
 

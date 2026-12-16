@@ -76,6 +76,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, NamedTuple, Optional, Sequence
 
 import structlog
@@ -161,8 +162,9 @@ def _default_child_env() -> dict:
     """
     env = os.environ.copy()
     # The worker runs with cwd=backend root, where hub would resolve a relative
-    # cache override differently: hand it the parent's absolute caches, so the
-    # probe and the sweep watch the very dirs the worker writes.
+    # cache override differently: hand it the parent's caches, resolved as hub
+    # resolves them (``_absolute``), so the probe and the sweep watch the very
+    # dirs the worker writes.
     for name in ("HF_HUB_CACHE", "HF_XET_CACHE"):
         root = _hf_cache_dir(name)
         if root:
@@ -233,18 +235,21 @@ def _make_default_spawn(
 
 
 def _absolute(path: object) -> Optional[str]:
-    # The deliberate exception to resolving nothing against the cwd: a relative
-    # HF_HUB_CACHE / HF_XET_CACHE is resolved as hub resolves it, against the cwd,
-    # because the worker and the sweep must see the very cache hub would use.
+    # The deliberate exception to resolving nothing against the cwd: a cache
+    # override is resolved exactly as hub resolves its cache dir
+    # (``Path(cache_dir).expanduser().resolve()``, file_download.py), against
+    # the cwd and through links before any ``..``, because the worker and the
+    # sweep must see the very cache hub would use. Never ``abspath``: it
+    # collapses ``..`` lexically, which differs from hub after a symlink.
     if not isinstance(path, str) or not path:
         return None
-    return os.path.abspath(os.path.expanduser(path))
+    return str(Path(path).expanduser().resolve())
 
 
 def _hf_cache_dir(name: str) -> Optional[str]:
     """``huggingface_hub.constants.<name>`` (``HF_HUB_CACHE`` or
-    ``HF_XET_CACHE``, which hold hub's own override precedence), absolute
-    against this process's cwd, read at call time, or None."""
+    ``HF_XET_CACHE``, which hold hub's own override precedence), resolved as
+    hub resolves it against this process's cwd, read at call time, or None."""
     try:
         from huggingface_hub import constants
 

@@ -679,6 +679,75 @@ def test_a_locked_older_state_folder_never_reaches_removal(client, mgr, tmp_path
     assert _listing(locked) == [("pad.bin", 998), ("training_state.json", 2)]
 
 
+def test_a_save_in_use_is_removed_whole_or_not_at_all(client, mgr, tmp_path):
+    """A file another reader holds open can be read, but on Windows it can't
+    be deleted: the save is never left half removed."""
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    held = run / "checkpoint-000100"
+    before = _listing(held)
+    plan = _preview(client, _rid(job), "keep_last")
+    assert held.name in {d["name"] for d in plan["delete"]}
+    with open(held / "pad.bin", "rb"):
+        r = _apply(client, _rid(job), "keep_last", plan)
+    assert r.status_code == 200, r.text
+    res = {x["name"]: x for x in r.json()["results"]}
+    if res[held.name]["deleted"]:
+        assert not os.path.lexists(held)
+    else:
+        assert _listing(held) == before, res[held.name]
+    assert sorted(p.name for p in run.iterdir() if p.name.startswith(".")) == []
+
+
+def test_the_lock_check_never_reads_through_a_link(client, mgr, tmp_path, monkeypatch):
+    """A link found in a save before its removal stops it before any file of
+    the save is opened or its payloads are checked."""
+    import builtins
+
+    from app.engine.components import checkpoints
+
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    plan = _preview(client, _rid(job), "keep_last")
+    save = run / "checkpoint-000100"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.bin").write_bytes(b"x")
+    real_lstat, stamps = service._lstat, []
+
+    def lstat_then_link(path, fields):
+        """The second stamp of the save is the removal's own check: right
+        after it, a link appears inside (the save's own stamp unchanged)."""
+        result = real_lstat(path, fields)
+        if path is not None and Path(path) == save and fields == service.STAMP:
+            stamps.append(result)
+            if len(stamps) == 2:
+                st = save.stat()
+                make_link(LINK_DIR, save / "linked", outside)
+                os.utime(save, ns=(st.st_atime_ns, st.st_mtime_ns))
+        return result
+
+    monkeypatch.setattr(service, "_lstat", lstat_then_link)
+    checked, opened = [], []
+    real_intact, real_open = checkpoints._checkpoint_content_intact, builtins.open
+    monkeypatch.setattr(checkpoints, "_checkpoint_content_intact",
+                        lambda f: checked.append(Path(f).name) or real_intact(f))
+
+    def spy_open(file, *args, **kwargs):
+        opened.append(os.fspath(file))
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", spy_open)
+    r = _apply(client, _rid(job), "keep_last", plan)
+    monkeypatch.setattr(builtins, "open", real_open)
+    assert r.status_code == 200, r.text
+    res = {x["name"]: x for x in r.json()["results"]}
+    assert res[save.name]["deleted"] is False and "link" in res[save.name]["error"]
+    assert save.name not in checked
+    assert not [p for p in opened if str(save) in str(p) or str(outside) in str(p)]
+    assert (outside / "secret.bin").is_file()
+
+
 @pytest.mark.parametrize("proc", ["readable", "unreadable"])
 def test_a_stopped_resumers_live_trainer_blocks_the_apply(client, mgr, tmp_path, monkeypatch, proc):
     """A stopped job of another run whose trainer survives still reads its

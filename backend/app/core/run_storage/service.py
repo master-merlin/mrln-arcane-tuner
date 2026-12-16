@@ -14,6 +14,8 @@ import dataclasses
 import hashlib
 import json
 import os
+import secrets
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -246,11 +248,25 @@ def _response(plan: CleanupPlan, dry_run: bool, blocked, token: str, results=Non
     }
 
 
+def _open_each_file(folder: Path) -> None:
+    """Open every regular file under ``folder``; a link is never followed or opened."""
+    for entry in os.scandir(folder):
+        mode = os.lstat(entry.path).st_mode
+        if stat.S_ISLNK(mode) or entry.is_junction():
+            continue
+        if stat.S_ISDIR(mode):
+            _open_each_file(Path(entry.path))
+        elif stat.S_ISREG(mode):
+            with open(entry.path, "rb"):
+                pass
+
+
 def _lock_problem(folder: Path) -> str | None:
     """Why a file in the folder is locked, or None.
 
-    The preview reads only the saves down to the newest intact one, so an
-    older one is read here, right before its removal: its payloads
+    Called only once the folder is shown to hold no link. The preview reads
+    only the saves down to the newest intact one, so an older one is read
+    here, right before its removal: its payloads
     (``_checkpoint_content_intact``) and every file opened, so that a lock
     stops the removal before any file of the folder is gone.
     """
@@ -258,13 +274,28 @@ def _lock_problem(folder: Path) -> str | None:
 
     try:
         checkpoints._checkpoint_content_intact(str(folder))
-        for dirpath, _dirs, files in os.walk(folder):
-            for name in files:
-                with open(os.path.join(dirpath, name), "rb"):
-                    pass
+        _open_each_file(folder)
     except PermissionError as exc:
         return f"a file in it is locked ({exc})"
     return None
+
+
+def _remove_save(run_dir: Path, target: Path) -> tuple[bool, str | None]:
+    """Remove a save folder whole, or leave it whole.
+
+    A file another process holds open can still be read, yet on Windows it
+    can't be deleted: the folder is first renamed to a staging name, which
+    the OS refuses while any file in it is in use, and only then removed.
+    """
+    staged = run_dir / f".{target.name}.removing-{secrets.token_hex(6)}"
+    try:
+        os.rename(target, staged)
+    except OSError as exc:
+        return False, f"skipped: a file in it is in use ({exc})"
+    removed, error = remove_tree_verified(staged)
+    if removed:
+        return True, None
+    return False, f"{error}; what is left of it is in {staged.name}"
 
 
 def _delete_item(run_dir: Path, item: RunItem, weights: Weights, stamp) -> tuple[bool, str | None]:  # noqa: ANN001
@@ -286,14 +317,17 @@ def _delete_item(run_dir: Path, item: RunItem, weights: Weights, stamp) -> tuple
         if is_dir:
             tree = tree_bytes(target)
             leaves, problem = manifest_check(target)
-            problem = tree.error or problem or read_state(target)[1] or _lock_problem(target)
+            problem = tree.error or problem or read_state(target)[1]
             if problem:
                 return False, f"skipped: the item can't be read ({problem})"
             if tree.linked or leaves:
                 return False, "skipped: the item now holds a link"
+            problem = _lock_problem(target)
+            if problem:
+                return False, f"skipped: the item can't be read ({problem})"
     except OSError as exc:
         return False, f"skipped: {exc}"
-    return remove_tree_verified(target) if is_dir else remove_file_verified(target)
+    return _remove_save(run_dir, target) if is_dir else remove_file_verified(target)
 
 
 def cleanup_run(

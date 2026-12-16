@@ -104,9 +104,12 @@ KILLED_LOCK_WAIT_S = 2.0
 XET_LOG_ONLY_GRACE_S = 300.0
 # How often that sweep retries the locks still held during its one wait.
 _LOCK_RETRY_S = 0.05
-# A partial's name: ``<etag>[.<8hex>]<suffix>``, the token hub 1.x adds per attempt.
+# Any name with this suffix counts toward the watchdog's activity, while the
+# sweep removes only hub 1.x's own partial name, ``<etag>.<8hex>.incomplete``
+# (``uuid4().hex[:8]`` per attempt, file_download.py): a completed blob is
+# named by its etag, which may itself end in ``.incomplete``.
 _PARTIAL_SUFFIX = ".incomplete"
-_ATTEMPT_TOKEN = re.compile(r"\.[0-9a-f]{8}$")
+_PARTIAL_NAME = re.compile(r"(.+)\.([0-9a-f]{8})\.incomplete")
 # The watchdog's last probe value before any probe succeeded.
 _NOT_SEEN = object()
 
@@ -234,35 +237,39 @@ def _make_default_spawn(
     return _spawn
 
 
-def _absolute(path: object) -> Optional[str]:
+def _absolute(path: object, strict: bool = False) -> Optional[str]:
     # The deliberate exception to resolving nothing against the cwd: a cache
     # override is resolved exactly as hub resolves its cache dir
     # (``Path(cache_dir).expanduser().resolve()``, file_download.py), against
     # the cwd and through links before any ``..``, because the worker and the
     # sweep must see the very cache hub would use. Never ``abspath``: it
     # collapses ``..`` lexically, which differs from hub after a symlink.
+    # ``strict`` raises on any lookup that fails: hub's non-strict form keeps
+    # the unresolved rest of the path and may then read a ``..`` lexically.
     if not isinstance(path, str) or not path:
         return None
-    return str(Path(path).expanduser().resolve())
+    return str(Path(path).expanduser().resolve(strict=strict))
 
 
-def _hf_cache_dir(name: str) -> Optional[str]:
+def _hf_cache_dir(name: str, strict: bool = False) -> Optional[str]:
     """``huggingface_hub.constants.<name>`` (``HF_HUB_CACHE`` or
     ``HF_XET_CACHE``, which hold hub's own override precedence), resolved as
-    hub resolves it against this process's cwd, read at call time, or None."""
+    hub resolves it against this process's cwd, read at call time, or None;
+    with ``strict``, None too when any lookup on the way fails."""
     try:
         from huggingface_hub import constants
 
-        return _absolute(getattr(constants, name))
+        return _absolute(getattr(constants, name), strict=strict)
     except Exception:
         return None
 
 
-def _guard_repo_dir(repo_id: str) -> Optional[str]:
+def _guard_repo_dir(repo_id: str, strict: bool = False) -> Optional[str]:
     """``<hub cache>/models--<org>--<name>`` for a valid *repo_id*, or None
     (logged) when the id is invalid: it names the dir the sweep deletes in, so
-    it is never built from an id hub itself would refuse."""
-    root = _hf_cache_dir("HF_HUB_CACHE")
+    it is never built from an id hub itself would refuse. ``strict`` resolves
+    the hub cache strictly (``_hf_cache_dir``): the only form the sweep uses."""
+    root = _hf_cache_dir("HF_HUB_CACHE", strict=strict)
     if not root:
         return None
     try:
@@ -274,25 +281,38 @@ def _guard_repo_dir(repo_id: str) -> Optional[str]:
         return None
 
 
-def _blobs_signature(blobs_dir: Optional[str]) -> tuple[frozenset, tuple]:
+def _blobs_signature(
+    blobs_dir: Optional[str], seen: Optional[dict] = None,
+) -> tuple[frozenset, tuple]:
     """The names in *blobs_dir* together with ``(name, size, mtime)`` of each
     ``*.incomplete`` there, from a fresh ``os.stat``: a directory listing's
     cached stat goes stale on Windows while a writer holds the file open. Any
     change counts as activity: growth, an etag restart's shrink, a same-size
     write's newer mtime, or a partial completing into a blob. A dir or file
-    confirmed absent is part of the signature; any other read failure raises
-    ``OSError``: a failed read is no observation, never a change."""
+    confirmed absent is part of the signature. A partial whose stat fails
+    otherwise is no observation of it: its last reading in *seen* stands (none
+    yet: it is left out), and the others still count. Only a failed listing
+    raises ``OSError``: a failed read is no observation, never a change."""
+    seen = {} if seen is None else seen
     try:
         names = frozenset(os.listdir(blobs_dir)) if blobs_dir else frozenset()
     except FileNotFoundError:
         names = frozenset()
+    for gone in set(seen) - names:
+        del seen[gone]
     partials = []
     for name in sorted(n for n in names if n.endswith(_PARTIAL_SUFFIX)):
         try:
             st = os.stat(os.path.join(blobs_dir, name))
         except FileNotFoundError:
+            seen.pop(name, None)
             continue  # gone since the listing: completed or removed
-        partials.append((name, st.st_size, st.st_mtime))
+        except OSError:
+            if name in seen:
+                partials.append(seen[name])
+            continue
+        seen[name] = (name, st.st_size, st.st_mtime)
+        partials.append(seen[name])
     return names, tuple(partials)
 
 
@@ -343,17 +363,19 @@ def _make_default_probe(repo_cache_dir: Optional[str]) -> Callable[[], object]:
     alone counts only for ``XET_LOG_ONLY_GRACE_S`` after the last data
     change (``_run_one_attempt``).
 
-    A failed read is no observation: a failed blobs read raises, which the
+    A failed read is no observation: a failed blobs listing raises, which the
     watchdog takes as an unchanged poll, so read failures count toward the
-    stall; a failed log read keeps the last log signature read, so it neither
-    fakes activity nor hides the data part."""
+    stall; a partial that cannot be read keeps its last reading while the
+    others still count; a failed log read keeps the last log signature read,
+    so it neither fakes activity nor hides the data part."""
     blobs_dir = os.path.join(repo_cache_dir, "blobs") if repo_cache_dir else None
     xet_dir = _hf_cache_dir("HF_XET_CACHE")
     logs_dir = os.path.join(xet_dir, "logs") if xet_dir else None
     last_log: list = [None]
+    seen: dict = {}
 
     def _probe() -> ProbeSignature:
-        data = _blobs_signature(blobs_dir)
+        data = _blobs_signature(blobs_dir, seen)
         try:
             last_log[0] = _xet_log_signature(logs_dir)
         except OSError:
@@ -364,17 +386,51 @@ def _make_default_probe(repo_cache_dir: Optional[str]) -> Callable[[], object]:
 
 
 def _partials(repo_cache_dir: str) -> set[str]:
-    """Names of the ``*.incomplete`` files in the repo's ``blobs/`` dir: none
-    when the dir does not exist yet; none, logged, when it cannot be read."""
+    """Names in the repo's ``blobs/`` dir that have hub 1.x's partial form
+    and that no snapshot links to (a completed blob whose etag has that form):
+    none when the dir does not exist yet; none, logged, when it or the
+    snapshot links cannot be read."""
     blobs = os.path.join(repo_cache_dir, "blobs")
     try:
         with os.scandir(blobs) as it:
-            return {e.name for e in it if e.name.endswith(".incomplete")}
+            names = {e.name for e in it if _PARTIAL_NAME.fullmatch(e.name)}
     except FileNotFoundError:
         return set()
     except OSError as exc:
         logger.warning("hf_guarded_download_partials_unreadable", path=blobs, error=str(exc))
         return set()
+    if not names:
+        return names
+    linked = _snapshot_blob_names(repo_cache_dir)
+    return names - linked if linked is not None else set()
+
+
+def _snapshot_blob_names(repo_cache_dir: str) -> Optional[set[str]]:
+    """Names of the blobs the repo's snapshot links point to, or None (the
+    sweep skipped, logged) when a snapshot dir or link cannot be read: a sweep
+    that cannot rule out a completed blob removes nothing. No ``snapshots/``
+    dir: no links."""
+    failed: list[OSError] = []
+
+    def onerror(exc: OSError) -> None:
+        if not isinstance(exc, FileNotFoundError):
+            failed.append(exc)
+
+    linked = set()
+    for dirpath, dirnames, filenames in os.walk(
+        os.path.join(repo_cache_dir, "snapshots"), onerror=onerror,
+    ):
+        for name in dirnames + filenames:
+            path = os.path.join(dirpath, name)
+            if os.path.islink(path):
+                try:
+                    linked.add(os.path.basename(os.readlink(path)))
+                except OSError as exc:
+                    failed.append(exc)
+    if failed:
+        _sweep_skipped(repo_cache_dir, "snapshot links unreadable", failed[0])
+        return None
+    return linked
 
 
 def _sweep_target_contained(repo_cache_dir: str) -> bool:
@@ -413,22 +469,33 @@ def _sweep_skipped(repo_cache_dir: str, reason: str, exc: Optional[BaseException
     return False
 
 
+def _sweep_repo_dir(repo_id: str, repo_dir: Optional[str]) -> Optional[str]:
+    """The repo dir the sweep may act on: *repo_dir*'s, under a hub cache
+    resolved strictly, once for the whole call. A cache root that cannot be
+    resolved strictly skips every sweep (logged); the download still runs."""
+    if not repo_dir:
+        return None
+    sweep_dir = _guard_repo_dir(repo_id, strict=True)
+    if not sweep_dir:
+        _sweep_skipped(repo_dir, "hub cache root cannot be resolved strictly")
+    return sweep_dir
+
+
 def _blob_lock_paths(repo_cache_dir: str, partial_name: str) -> list[str]:
     """Every lock hub may hold for a partial's blob for its whole download:
-    ``<hub cache>/.locks/<repo folder>/<etag>.lock``. Hub 1.x names a partial
-    ``<etag>.<8hex>.incomplete``, older hubs ``<etag>.incomplete``, and an etag
-    may itself hold dots, so the name is read from the right: the suffix, then
-    a trailing 8-hex token. A name with that token may be either form (a
-    legacy etag can end in one), so both locks are candidates."""
+    ``<hub cache>/.locks/<repo folder>/<etag>.lock``. *partial_name* has hub
+    1.x's form ``<etag>.<8hex>.incomplete`` (``_PARTIAL_NAME``); an etag may
+    itself hold dots, so the name is read from the right. Older hubs named a
+    partial ``<etag>.incomplete``, and such an etag may end in that very
+    token, so ``<etag>.<8hex>`` is a candidate too. Any other name raises."""
+    match = _PARTIAL_NAME.fullmatch(partial_name)
+    if not match:
+        raise ValueError(f"not a partial's name: {partial_name!r}")
     locks_dir = os.path.join(
         os.path.dirname(repo_cache_dir), ".locks", os.path.basename(repo_cache_dir),
     )
-    etag = partial_name[:-len(_PARTIAL_SUFFIX)]
-    candidates = [etag]
-    token = _ATTEMPT_TOKEN.search(etag)
-    if token and token.start() > 0:
-        candidates.insert(0, etag[:token.start()])
-    return [os.path.join(locks_dir, c + ".lock") for c in candidates]
+    etag, token = match.groups()
+    return [os.path.join(locks_dir, c + ".lock") for c in (etag, f"{etag}.{token}")]
 
 
 def _remove_partial(path: str) -> int:
@@ -488,8 +555,8 @@ def _sweep_partials(
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> int:
-    """Remove every ``*.incomplete`` in the repo's ``blobs/`` whose blob lock
-    no process holds; return how many went. Only a lock file confirmed absent
+    """Remove every partial (``_partials``) in the repo's ``blobs/`` whose blob
+    lock no process holds; return how many went. Only a lock file confirmed absent
     (the guard never creates one) or a lock taken (held while the partial
     goes) lets a partial go; a held lock, one that cannot be judged, or a
     failed remove keeps it, logged. Every lock is tried once, then the
@@ -674,7 +741,8 @@ def download_with_stall_guard(
     spawn = spawn_fn or _make_default_spawn(repo_id, filename, revision)
     repo_dir = _guard_repo_dir(repo_id)
     probe = probe_bytes_fn or _make_default_probe(repo_dir)
-    _sweep_partials(repo_dir)
+    sweep_dir = _sweep_repo_dir(repo_id, repo_dir)
+    _sweep_partials(sweep_dir)
 
     last_reason = "error"
     last_detail = ""
@@ -692,7 +760,7 @@ def download_with_stall_guard(
         # Only a killed child's locks can outlive it for a moment; an exited
         # one has dropped them, so its sweep does not wait on held locks.
         _sweep_partials(
-            repo_dir, lock_wait_s=KILLED_LOCK_WAIT_S if outcome.reason == "stalled" else 0.0,
+            sweep_dir, lock_wait_s=KILLED_LOCK_WAIT_S if outcome.reason == "stalled" else 0.0,
         )
 
         last_reason, last_detail = outcome.reason, outcome.detail

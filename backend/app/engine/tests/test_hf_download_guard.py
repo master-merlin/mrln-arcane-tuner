@@ -660,12 +660,14 @@ class TestDownloadWithStallGuard:
 
     def test_growing_partial_keeps_log_activity_counted(self, tmp_path, caches, monkeypatch):
         """A data change renews the log-only grace: after the first grace has run out, one byte
-        of growth lets log lines alone keep resetting the timer for longer than the stall
-        window. Without the renewal the child is killed during those log lines.
+        of growth of a partial already in the baseline lets log lines alone keep resetting the
+        timer for longer than the stall window. Without the renewal the child is killed during
+        those log lines; a renewal on a changed name alone would miss this growth.
 
-        Each probe sees the step at virtual time 0.1 * n; the baseline is at 0.1. Logs at
-        0.1-0.4 fall in the first grace (until 0.6), the byte lands at 0.6, and the logs at
-        0.7-1.0 span 0.4 > the 0.3 stall window, all within the renewed grace (until 1.1)."""
+        Each probe sees the step at virtual time 0.1 * n; the baseline, which already holds the
+        empty partial, is at 0.1. Logs at 0.1-0.4 fall in the first grace (until 0.6), the byte
+        lands at 0.6, and the logs at 0.7-1.0 span 0.4 > the 0.3 stall window, all within the
+        renewed grace (until 1.1)."""
         from app.engine.utils import hf_download_guard
 
         hub_cache, xet_cache = caches
@@ -680,7 +682,10 @@ class TestDownloadWithStallGuard:
             with open(logs / "xet_0001.log", "ab") as f:
                 f.write(b"chunk\n")
 
-        steps = [None] + [log_line] * 4 + [None, append_byte(partial)] + [log_line] * 4
+        def create_partial():  # after the guard's first sweep, in the baseline
+            partial.write_bytes(b"")
+
+        steps = [create_partial] + [log_line] * 4 + [None, append_byte(partial)] + [log_line] * 4
         children = Children(lambda attempt: waiting_child(done, "/resolved/xet-grow"))
         try:
             result = download_with_stall_guard(
@@ -752,6 +757,49 @@ class TestDownloadWithStallGuard:
             children.kill_all()
 
         assert clock.t <= 0.3 + 0.3, clock.t
+
+    def test_unreadable_partial_does_not_hide_a_growing_one(self, tmp_path, caches, monkeypatch):
+        """One partial whose stat always fails (another process's file, access denied) is no
+        observation of the others: a partial growing beside it, for far longer than the stall
+        window, keeps the child alive."""
+        from app.engine.utils import hf_download_guard
+
+        hub_cache, _ = caches
+        blobs = hub_cache / "models--org--mixed-probe" / "blobs"
+        blobs.mkdir(parents=True)
+        denied, growing = blobs / "dddd.12345678.incomplete", blobs / "gggg.87654321.incomplete"
+        real_stat = os.stat
+
+        def stat(path, *args, **kwargs):
+            if os.path.normcase(os.fspath(path)) == os.path.normcase(str(denied)):
+                raise PermissionError(path)
+            return real_stat(path, *args, **kwargs)
+
+        def start():  # after the guard's first sweep, as two downloads' partials
+            denied.write_bytes(b"other")
+            growing.write_bytes(b"")
+
+        monkeypatch.setattr(hf_download_guard.os, "stat", stat)
+        done, clock = tmp_path / "done", StepClock()
+        children = Children(lambda attempt: waiting_child(done, "/resolved/mixed"))
+        try:
+            result = download_with_stall_guard(
+                repo_id="org/mixed-probe",
+                stall_timeout_s=0.3,
+                max_attempts=1,
+                poll_interval_s=0.01,
+                clock=clock,
+                spawn_fn=children,
+                probe_bytes_fn=scripted_probe(
+                    clock, [start] + [append_byte(growing)] * 10,
+                    default_probe("org/mixed-probe"), done, dt=0.1,
+                ),
+            )
+        finally:
+            children.kill_all()
+
+        assert result == "/resolved/mixed"
+        assert len(children.procs) == 1
 
     def test_stall_kill_removes_unheld_partials_keeps_held_and_complete(
         self, tmp_path, monkeypatch,
@@ -830,9 +878,9 @@ class TestDownloadWithStallGuard:
         assert foreign.read_bytes() == b"other process"
 
     def test_leftover_partials_swept_before_first_attempt(self, tmp_path):
-        """Partials an earlier, killed run left behind (hub 1.x and the legacy
-        ``<blob>.incomplete`` name) are removed before the first attempt
-        starts; complete blobs stay."""
+        """Partials an earlier, killed run of hub 1.x left behind are removed before the first
+        attempt starts; complete blobs stay, and so does a legacy ``<blob>.incomplete``: by
+        name it may be a completed blob whose etag ends in ``.incomplete``."""
         for name, content in (("aaaa", b"done"), ("eeee.22222222.incomplete", b"old"),
                               ("ffff.incomplete", b"legacy")):
             _, blob = repo_with_partial(tmp_path, name, content, "sweep-repo")
@@ -856,7 +904,7 @@ class TestDownloadWithStallGuard:
         finally:
             children.kill_all()
 
-        assert seen == [["aaaa"]]
+        assert seen == [["aaaa", "ffff.incomplete"]]
         assert result == "/resolved/swept-path"
 
     def test_nonzero_exit_error_propagated_and_retried(self):
@@ -1024,6 +1072,77 @@ class TestSweepPartials:
             assert partial.read_bytes() == b"live"
         assert _sweep_partials(str(repo_dir)) == 1
         assert not partial.exists()
+
+    def test_sweep_keeps_blobs_outside_hubs_partial_name(self, tmp_path):
+        """A completed blob is named by its etag, which may itself end in ``.incomplete``
+        (hub keeps a dotted etag whole, its lock ``rev.2.incomplete.lock``). Only hub 1.x's own
+        partial name, ``<etag>.<8 hex>.incomplete``, is a partial: the others stay."""
+        from app.engine.utils.hf_download_guard import _sweep_partials
+
+        repo_dir, partial = repo_with_partial(tmp_path, "rrrr.12345678.incomplete", b"dead")
+        blobs = partial.parent
+        for name in ("rev.2.incomplete", "abcd.incomplete", "abcd.1234567.incomplete",
+                     "abcd.ABCDEF12.incomplete", ".12345678.incomplete"):
+            (blobs / name).write_bytes(b"done")
+        assert _sweep_partials(str(repo_dir)) == 1
+        assert sorted(os.listdir(blobs)) == sorted([
+            "rev.2.incomplete", "abcd.incomplete", "abcd.1234567.incomplete",
+            "abcd.ABCDEF12.incomplete", ".12345678.incomplete",
+        ])
+
+    @pytest.mark.parametrize("link", ["symlink", "emulated"])
+    def test_sweep_keeps_blob_a_snapshot_links_to(self, tmp_path, monkeypatch, link):
+        """A completed blob whose etag has hub's partial form is told apart by the snapshot
+        link that names it: it stays, while an unlinked partial beside it goes. ``emulated``
+        stands in for a host where no symlink can be made."""
+        from app.engine.utils import hf_download_guard
+
+        repo_dir, blob = repo_with_partial(tmp_path, "rev.2.12345678.incomplete", b"done")
+        _, partial = repo_with_partial(tmp_path, "ssss.87654321.incomplete", b"dead")
+        pointer = repo_dir / "snapshots" / "c0ffee" / "sub" / "model.safetensors"
+        pointer.parent.mkdir(parents=True)
+        target = os.path.join("..", "..", "..", "blobs", blob.name)
+        if link == "symlink":
+            try:
+                os.symlink(target, pointer)
+            except OSError as exc:
+                pytest.skip(f"no symlink on this host: {exc}")
+        else:
+            pointer.write_bytes(b"")
+            real_islink, real_readlink = os.path.islink, os.readlink
+
+            def is_pointer(path):
+                return os.path.normcase(os.fspath(path)) == os.path.normcase(str(pointer))
+
+            monkeypatch.setattr(hf_download_guard.os.path, "islink",
+                                lambda p: is_pointer(p) or real_islink(p))
+            monkeypatch.setattr(hf_download_guard.os, "readlink",
+                                lambda p, *a, **k: target if is_pointer(p) else real_readlink(p))
+        assert hf_download_guard._sweep_partials(str(repo_dir)) == 1
+        assert blob.read_bytes() == b"done"
+        assert not partial.exists()
+
+    def test_sweep_skipped_when_snapshots_cannot_be_read(self, tmp_path, monkeypatch):
+        """A sweep that cannot read the snapshot links cannot rule out a completed blob: it
+        removes nothing, logged."""
+        from structlog.testing import capture_logs
+
+        from app.engine.utils import hf_download_guard
+
+        repo_dir, partial = repo_with_partial(tmp_path, "tttt.12345678.incomplete", b"maybe")
+        (repo_dir / "snapshots").mkdir()
+        real_scandir = os.scandir
+
+        def scandir(path="."):
+            if os.path.basename(os.fspath(path)) == "snapshots":
+                raise PermissionError(path)
+            return real_scandir(path)
+
+        monkeypatch.setattr(hf_download_guard.os, "scandir", scandir)
+        with capture_logs() as logs:
+            assert hf_download_guard._sweep_partials(str(repo_dir)) == 0
+        assert partial.read_bytes() == b"maybe"
+        assert len(events(logs, "hf_guarded_download_sweep_skipped")) == 1
 
     @pytest.mark.parametrize("failing", ["blobs", "locks"])
     def test_sweep_skips_when_containment_lookup_fails(self, tmp_path, monkeypatch, failing):
@@ -1242,6 +1361,48 @@ class TestSweepPartials:
         if separate:
             kept = Path(lexical) / "models--org--x" / "blobs" / "rrrr.12345678.incomplete"
             assert kept.read_bytes() == lexical.encode()
+
+    def test_sweep_skipped_when_cache_root_lookup_fails(self, tmp_path, monkeypatch):
+        """A cache root whose lookup fails part-way (here, a denied lookup of the link before
+        a ``..``) is no root the sweep may act on: a non-strict resolution drops the link and
+        reads the ``..`` lexically, naming a dir hub never uses. Its partial survives, while the
+        download itself still runs."""
+        from pathlib import Path
+
+        from huggingface_hub import constants
+        from structlog.testing import capture_logs
+
+        from app.engine.utils import hf_download_guard
+
+        (tmp_path / "mnt").mkdir()
+        redirect_dir(tmp_path / "mnt" / "link", tmp_path / "vol" / "data")
+        given = tmp_path / "mnt" / "link" / ".." / "hub"
+        lexical = os.path.abspath(given)  # hub's own dir too on Windows, which reads ``..`` so
+        partial = Path(lexical) / "models--org--x" / "blobs" / "zzzz.12345678.incomplete"
+        partial.parent.mkdir(parents=True)
+        partial.write_bytes(b"wrong dir")
+        monkeypatch.setattr(constants, "HF_HUB_CACHE", str(given))
+        real_realpath = os.path.realpath
+
+        def realpath(path, *, strict=False):
+            if os.path.normcase(os.fspath(path)) == os.path.normcase(str(given)):
+                if strict:
+                    raise PermissionError(path)
+                return lexical  # what a non-strict lookup returns after the denied link
+            return real_realpath(path, strict=strict)
+
+        children = Children(lambda attempt: "print('/resolved/x')\n")
+        with monkeypatch.context() as patched, capture_logs() as logs:
+            patched.setattr(hf_download_guard.os.path, "realpath", realpath)
+            try:
+                assert download_with_stall_guard(
+                    repo_id="org/x", stall_timeout_s=30, max_attempts=1,
+                    poll_interval_s=0.01, spawn_fn=children, probe_bytes_fn=lambda: 0,
+                ) == "/resolved/x"
+            finally:
+                children.kill_all()
+        assert partial.read_bytes() == b"wrong dir"
+        assert len(events(logs, "hf_guarded_download_sweep_skipped")) == 1
 
     def test_sweep_keeps_partial_when_remove_fails(self, tmp_path, monkeypatch):
         from app.engine.utils import hf_download_guard

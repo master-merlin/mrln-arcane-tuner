@@ -132,23 +132,41 @@ def size_of(path):
     return lambda: path.stat().st_size if path.exists() else 0
 
 
-def point_caches_at(tmp_path, monkeypatch):
-    """Point the hub cache and the xet cache at fresh dirs under ``tmp_path``."""
+@pytest.fixture(autouse=True)
+def caches(tmp_path, monkeypatch):
+    """Every test sees only fresh hub and xet caches under ``tmp_path``, returned as
+    ``(hub, xet)``: the guard sweeps partials in the hub cache it resolves, so no test may
+    ever resolve the operator's real one."""
     from huggingface_hub import constants
 
     hub_cache, xet_cache = tmp_path / "hub", tmp_path / "xet"
-    hub_cache.mkdir(exist_ok=True)
-    xet_cache.mkdir(exist_ok=True)
+    hub_cache.mkdir()
+    xet_cache.mkdir()
     monkeypatch.setattr(constants, "HF_HUB_CACHE", str(hub_cache))
     monkeypatch.setattr(constants, "HF_XET_CACHE", str(xet_cache))
     return hub_cache, xet_cache
 
 
-@pytest.fixture(autouse=True)
-def isolated_caches(tmp_path, monkeypatch):
-    """Every test sees only ``tmp_path`` caches: the guard sweeps partials in the hub cache it
-    resolves, so no test may ever resolve the operator's real one."""
-    return point_caches_at(tmp_path, monkeypatch)
+def repo_with_partial(tmp_path, name: str, content: bytes, repo: str = "sweep"):
+    """``(repo dir, file)``: ``name`` written with ``content`` in ``org/<repo>``'s ``blobs/``."""
+    repo_dir = tmp_path / "hub" / f"models--org--{repo}"
+    (repo_dir / "blobs").mkdir(parents=True, exist_ok=True)
+    partial = repo_dir / "blobs" / name
+    partial.write_bytes(content)
+    return repo_dir, partial
+
+
+def lock_for(tmp_path, blob: str, repo: str = "sweep"):
+    """The path of hub's lock for ``blob`` of ``org/<repo>``; its dir is created."""
+    locks = tmp_path / "hub" / ".locks" / f"models--org--{repo}"
+    locks.mkdir(parents=True, exist_ok=True)
+    return locks / f"{blob}.lock"
+
+
+def default_probe(repo_id: str):
+    from app.engine.utils.hf_download_guard import _guard_repo_dir, _make_default_probe
+
+    return _make_default_probe(_guard_repo_dir(repo_id))
 
 
 class StdinChild:
@@ -217,50 +235,58 @@ def held_lock(lock_path):
 
 
 class TestDefaultProbeSignature:
-    def test_xet_cache_new_file_changes_signature(self, tmp_path, monkeypatch):
-        _, xet_cache = point_caches_at(tmp_path, monkeypatch)
-        from app.engine.utils.hf_download_guard import _make_default_probe
-
-        probe = _make_default_probe("org/sig-repo")
+    def test_xet_log_new_file_changes_signature(self, caches):
+        logs = caches[1] / "logs"
+        logs.mkdir()
+        probe = default_probe("org/sig-repo")
         before = probe()
-        nested = xet_cache / "chunk-cache" / "0f"
-        nested.mkdir(parents=True)
-        (nested / "chunk0").write_bytes(b"c" * 128)
+        (logs / "xet_0001.log").write_bytes(b"started\n")
         assert probe() != before
 
-    def test_xet_cache_same_size_touch_changes_signature(self, tmp_path, monkeypatch):
-        _, xet_cache = point_caches_at(tmp_path, monkeypatch)
-        from app.engine.utils.hf_download_guard import _make_default_probe
-
-        nested = xet_cache / "shard-cache"
-        nested.mkdir()
-        shard = nested / "shard0"
-        shard.write_bytes(b"\0" * 256)
-        probe = _make_default_probe("org/sig-repo")
+    def test_xet_log_same_size_touch_changes_signature(self, caches):
+        logs = caches[1] / "logs"
+        logs.mkdir()
+        log = logs / "xet_0001.log"
+        log.write_bytes(b"\0" * 256)
+        probe = default_probe("org/sig-repo")
         before = probe()
-        t = os.stat(shard).st_mtime
-        os.utime(shard, (t + 5, t + 5))
+        t = os.stat(log).st_mtime
+        os.utime(log, (t + 5, t + 5))
         assert probe() != before
 
-    def test_unchanged_caches_keep_signature(self, tmp_path, monkeypatch):
-        _, xet_cache = point_caches_at(tmp_path, monkeypatch)
-        from app.engine.utils.hf_download_guard import _make_default_probe
-
-        (xet_cache / "chunk0").write_bytes(b"c" * 128)
-        probe = _make_default_probe("org/sig-repo")
+    def test_unchanged_caches_keep_signature(self, caches):
+        (caches[1] / "logs").mkdir()
+        (caches[1] / "logs" / "xet_0001.log").write_bytes(b"c" * 128)
+        probe = default_probe("org/sig-repo")
         assert probe() == probe()
 
-    def test_open_writer_growth_changes_signature(self, tmp_path, monkeypatch):
+    def test_xet_cache_outside_logs_is_not_walked(self, caches):
+        """Only the xet cache's ``logs/`` dir is watched: its chunk cache can hold many files."""
+        probe = default_probe("org/sig-repo")
+        before = probe()
+        chunks = caches[1] / "chunk-cache" / "0f"
+        chunks.mkdir(parents=True)
+        (chunks / "chunk0").write_bytes(b"c" * 128)
+        assert probe() == before
+
+    def test_partial_completing_into_blob_changes_signature(self, tmp_path):
+        """hub renames a finished partial to its blob name, same size and mtime: that is
+        progress, as is a blob that appears with no partial seen."""
+        _, partial = repo_with_partial(tmp_path, "nnnn.0000abcd.incomplete", b"x" * 64, "sig-repo")
+        probe = default_probe("org/sig-repo")
+        before = probe()
+        partial.rename(partial.parent / "nnnn")
+        after_rename = probe()
+        assert after_rename != before
+        (partial.parent / "oooo").write_bytes(b"y")
+        assert probe() != after_rename
+
+    def test_open_writer_growth_changes_signature(self, tmp_path):
         """A partial another process holds open and appends to must read as growing.
 
         On Windows a directory listing's cached stat does not refresh while the writer keeps
         the file open, so a probe built on it saw a live download as frozen."""
-        hub_cache, _ = point_caches_at(tmp_path, monkeypatch)
-        from app.engine.utils.hf_download_guard import _make_default_probe
-
-        blobs = hub_cache / "models--org--sig-repo" / "blobs"
-        blobs.mkdir(parents=True)
-        partial = blobs / "dddd.0000abcd.incomplete"
+        _, partial = repo_with_partial(tmp_path, "dddd.0000abcd.incomplete", b"", "sig-repo")
         with stdin_child(
             "import sys\n"
             f"f = open(r'{partial}', 'wb')\n"
@@ -272,15 +298,14 @@ class TestDefaultProbeSignature:
             "sys.stdin.readline()\n"
         ) as writer:
             writer.expect("open")
-            probe = _make_default_probe("org/sig-repo")
+            probe = default_probe("org/sig-repo")
             before = probe()
             writer.send()
             writer.expect("wrote")
             after = probe()
 
-        assert before[0][:2] == (1, 0)
-        assert after[0][:2] == (1, 1048576)
-        assert after != before
+        assert [p[:2] for p in before[0][1]] == [(partial.name, 0)]
+        assert [p[:2] for p in after[0][1]] == [(partial.name, 1048576)]
 
 
 class TestDownloadWithStallGuard:
@@ -525,13 +550,10 @@ class TestDownloadWithStallGuard:
         the newest blob mtime in its signature, so those writes still reset
         the stall timer. Measured through the production probe; the partial's
         lock is held, as hub holds it, so the guard's sweep leaves it."""
-        from app.engine.utils.hf_download_guard import _make_default_probe
-
-        hub_cache = tmp_path / "hub"
-        blobs = hub_cache / "models--org--prealloc-repo" / "blobs"
-        blobs.mkdir(parents=True)
-        blob = blobs / "shard.0000beef.incomplete"
-        blob.write_bytes(b"\0" * 4096)  # preallocated, size never changes
+        # preallocated, size never changes
+        _, blob = repo_with_partial(
+            tmp_path, "shard.0000beef.incomplete", b"\0" * 4096, "prealloc-repo",
+        )
         done, clock = tmp_path / "done", StepClock()
         t = os.stat(blob).st_mtime
 
@@ -540,8 +562,7 @@ class TestDownloadWithStallGuard:
 
         steps = [None] + [step for i in range(1, 9) for step in (touch(i), None)]
         children = Children(lambda attempt: waiting_child(done, "/resolved/prealloc-path"))
-        lock = hub_cache / ".locks" / "models--org--prealloc-repo" / "shard.lock"
-        with held_lock(lock):
+        with held_lock(lock_for(tmp_path, "shard", "prealloc-repo")):
             try:
                 result = download_with_stall_guard(
                     repo_id="org/prealloc-repo",
@@ -552,7 +573,7 @@ class TestDownloadWithStallGuard:
                     clock=clock,
                     spawn_fn=children,
                     probe_bytes_fn=scripted_probe(
-                        clock, steps, _make_default_probe("org/prealloc-repo"), done, dt=0.1,
+                        clock, steps, default_probe("org/prealloc-repo"), done, dt=0.1,
                     ),
                 )
             finally:
@@ -561,22 +582,24 @@ class TestDownloadWithStallGuard:
         assert result == "/resolved/prealloc-path"
         assert len(children.procs) == 1, "same-size mtime touches must reset the timer"
 
-    def test_xet_cache_only_writer_not_killed(self, tmp_path, monkeypatch):
-        """hf_xet may write under its own cache dir (``constants.HF_XET_CACHE``:
-        observed, its logs) while nothing new shows in the repo's ``blobs/``.
-        The default probe counts that activity: a download writing only there,
-        for far longer than the stall timeout, must not be killed."""
-        hub_cache, xet_cache = point_caches_at(tmp_path, monkeypatch)
-        from app.engine.utils.hf_download_guard import _make_default_probe
-
-        chunks = xet_cache / "chunk-cache" / "ab"
-        chunks.mkdir(parents=True)
+    def test_xet_log_only_writer_not_killed(self, tmp_path, caches):
+        """hf_xet may write only its log lines under its own cache dir
+        (``constants.HF_XET_CACHE``) while nothing new shows in the repo's
+        ``blobs/``. The default probe counts that activity: a download logging
+        only there, for far longer than the stall timeout, must not be killed."""
+        hub_cache, xet_cache = caches
+        logs = xet_cache / "logs"
+        logs.mkdir()
         done, clock = tmp_path / "done", StepClock()
 
-        def write_chunk(i):
-            return lambda: (chunks / f"chunk{i}").write_bytes(b"c" * 64)
+        def log_line(i):
+            def step():
+                with open(logs / "xet_0001.log", "ab") as f:
+                    f.write(b"chunk %d\n" % i)
 
-        steps = [None] + [step for i in range(10) for step in (write_chunk(i), None)]
+            return step
+
+        steps = [None] + [step for i in range(10) for step in (log_line(i), None)]
         children = Children(lambda attempt: waiting_child(done, "/resolved/xet-path"))
         try:
             result = download_with_stall_guard(
@@ -588,14 +611,14 @@ class TestDownloadWithStallGuard:
                 clock=clock,
                 spawn_fn=children,
                 probe_bytes_fn=scripted_probe(
-                    clock, steps, _make_default_probe("org/xet-repo"), done, dt=0.1,
+                    clock, steps, default_probe("org/xet-repo"), done, dt=0.1,
                 ),
             )
         finally:
             children.kill_all()
 
         assert result == "/resolved/xet-path"
-        assert len(children.procs) == 1, "xet-cache writes must reset the stall timer"
+        assert len(children.procs) == 1, "xet log writes must reset the stall timer"
         assert not (hub_cache / "models--org--xet-repo").exists()
 
     def test_stall_kill_removes_unheld_partials_keeps_held_and_complete(
@@ -610,15 +633,11 @@ class TestDownloadWithStallGuard:
         have removed that one."""
         from app.engine.utils import hf_download_guard
 
-        hub_cache, _ = point_caches_at(tmp_path, monkeypatch)
-        blobs = hub_cache / "models--org--partials-repo" / "blobs"
-        blobs.mkdir(parents=True)
-        complete = blobs / "aaaa"
-        complete.write_bytes(b"done")
+        _, complete = repo_with_partial(tmp_path, "aaaa", b"done", "partials-repo")
+        blobs = complete.parent
         foreign = blobs / "bbbb.11111111.incomplete"
-        locks = hub_cache / ".locks" / "models--org--partials-repo"
-        locks.mkdir(parents=True)
-        foreign_lock = locks / "bbbb.lock"
+        foreign_lock = lock_for(tmp_path, "bbbb", "partials-repo")
+        locks = foreign_lock.parent
         clock = StepClock()
         monkeypatch.setattr(hf_download_guard, "KILLED_LOCK_WAIT_S", 0.5)
         created, first_gone_at_retry = [], []
@@ -674,16 +693,14 @@ class TestDownloadWithStallGuard:
         assert complete.read_bytes() == b"done"
         assert foreign.read_bytes() == b"other process"
 
-    def test_leftover_partials_swept_before_first_attempt(self, tmp_path, monkeypatch):
+    def test_leftover_partials_swept_before_first_attempt(self, tmp_path):
         """Partials an earlier, killed run left behind (hub 1.x and the legacy
         ``<blob>.incomplete`` name) are removed before the first attempt
         starts; complete blobs stay."""
-        hub_cache, _ = point_caches_at(tmp_path, monkeypatch)
-        blobs = hub_cache / "models--org--sweep-repo" / "blobs"
-        blobs.mkdir(parents=True)
-        (blobs / "aaaa").write_bytes(b"done")
-        (blobs / "eeee.22222222.incomplete").write_bytes(b"old")
-        (blobs / "ffff.incomplete").write_bytes(b"legacy")
+        for name, content in (("aaaa", b"done"), ("eeee.22222222.incomplete", b"old"),
+                              ("ffff.incomplete", b"legacy")):
+            _, blob = repo_with_partial(tmp_path, name, content, "sweep-repo")
+        blobs = blob.parent
         seen = []
         children = Children(lambda attempt: "print('/resolved/swept-path')\n")
 
@@ -763,20 +780,6 @@ class TestDownloadWithStallGuard:
             )
 
         assert calls["n"] == 2, "MRLN_HF_DOWNLOAD_ATTEMPTS=2 must be honored"
-
-
-def repo_with_partial(tmp_path, name: str, content: bytes):
-    repo_dir = tmp_path / "hub" / "models--org--sweep"
-    (repo_dir / "blobs").mkdir(parents=True, exist_ok=True)
-    partial = repo_dir / "blobs" / name
-    partial.write_bytes(content)
-    return repo_dir, partial
-
-
-def lock_for(tmp_path, blob: str):
-    locks = tmp_path / "hub" / ".locks" / "models--org--sweep"
-    locks.mkdir(parents=True, exist_ok=True)
-    return locks / f"{blob}.lock"
 
 
 def redirect_dir(link, target) -> None:
@@ -868,6 +871,40 @@ class TestSweepPartials:
         assert _sweep_partials(str(repo_dir), lock_wait_s=KILLED_LOCK_WAIT_S) == 1
         assert not partial.exists()
 
+    def test_sweep_waits_once_for_all_held_locks(self, tmp_path, monkeypatch):
+        """Three held locks cost one ``lock_wait_s`` in all, not one each; a lock freed
+        during that wait lets its partial go."""
+        from structlog.testing import capture_logs
+
+        from app.engine.utils.hf_download_guard import _sweep_partials
+
+        for blob in ("p1", "p2", "p3"):
+            repo_dir, _ = repo_with_partial(tmp_path, f"{blob}.00000001.incomplete", b"x")
+            lock_for(tmp_path, blob).write_bytes(b"")
+        now = [0.0]
+        freed_at = {"p1": 0.5}  # p1's holder dies half a second in; p2, p3 stay held
+
+        def acquire(self, *args, **kwargs):
+            blob = os.path.basename(self.lock_file)[:-len(".lock")]
+            if now[0] < freed_at.get(blob, float("inf")):
+                raise filelock.Timeout(self.lock_file)
+
+        monkeypatch.setattr(filelock.FileLock, "acquire", acquire)
+        monkeypatch.setattr(filelock.FileLock, "release", lambda self, *a, **k: None)
+
+        def sleep(dt):
+            now[0] += dt
+
+        with capture_logs() as logs:
+            removed = _sweep_partials(str(repo_dir), lock_wait_s=2.0,
+                                      clock=lambda: now[0], sleep=sleep)
+        assert removed == 1
+        assert 2.0 <= now[0] < 2.2
+        kept = events(logs, "hf_guarded_download_partial_kept")
+        assert sorted(os.path.basename(e["path"]) for e in kept) == [
+            "p2.00000001.incomplete", "p3.00000001.incomplete",
+        ]
+
     def test_sweep_unreadable_blobs_dir_is_logged(self, tmp_path, monkeypatch):
         from structlog.testing import capture_logs
 
@@ -905,7 +942,7 @@ class TestSweepPartials:
         else:
             _, partial = repo_with_partial(tmp_path, "mmmm.99999999.incomplete", b"elsewhere")
             (tmp_path / "hub" / ".locks").mkdir()
-            redirect_dir(tmp_path / "hub" / ".locks" / "models--org--sweep", outside)
+            redirect_dir(tmp_path / "hub" / ".locks" / repo_dir.name, outside)
         with capture_logs() as logs:
             assert _sweep_partials(str(repo_dir)) == 0
         assert partial.read_bytes() == b"elsewhere"

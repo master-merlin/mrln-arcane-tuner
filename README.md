@@ -549,7 +549,7 @@ Resolution-aware aspect-ratio bucketing with visual crop preview. Images are aut
 - **Per-image enable/disable** — toggle individual images in or out of training without deleting them
 
 #### Versioning & Caching
-Dataset version bumping invalidates latent and text embedding caches, ensuring training always uses current image state. Cache admin UI lets you inspect and purge cached data.
+Dataset version bumping invalidates latent and text embedding caches, ensuring training always uses current image state. The **Storage** modal (Datasets header, or a dataset card) lets you inspect and purge cached data, and prune training checkpoints by preset: keep only the last, keep all weights but only the last resume state, keep final only, delete all, keep every Nth, or keep the best by validation score. A preview shows what goes and how much it frees before you confirm; a run folder with a pending, running or paused job, or a trainer that may still be alive, is never touched, and the newest resumable state stays under every preset but delete all.
 
 #### Neural Upscaling
 Tiled neural upscaling using ESRGAN and SwinIR models for images that need higher resolution before training.

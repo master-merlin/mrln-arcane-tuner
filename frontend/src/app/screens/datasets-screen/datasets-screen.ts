@@ -1303,11 +1303,19 @@ export class DatasetsScreen {
         this.overlay.openModal('analyze', { datasetName: d.name });
     }
 
-    /** Per-dataset cache admin from the card action bar. Disabled in template when !has_cache. */
+    /**
+     * Per-dataset storage (latent cache + training checkpoints) from the card.
+     * Open for every dataset: one with no cache may still have training runs,
+     * so it opens on the checkpoints section.
+     */
     protected cacheDataset(d: Dataset, event: Event): void {
         event.stopPropagation();
-        if (!d.has_cache) return;
-        this.overlay.openModal('cache', { datasetName: d.name });
+        this.overlay.openModal('cache', { datasetName: d.name, section: d.has_cache ? 'latent' : 'checkpoints' });
+    }
+
+    /** Global storage from the header: every dataset's cache and every run. */
+    protected openStorage(): void {
+        this.overlay.openModal('cache', {});
     }
 
     /** Triggers a browser download of the dataset zip. Mirrors the legacy flow. */

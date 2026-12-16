@@ -1775,6 +1775,29 @@ class PipelineTrainMixin:
         except OSError:
             return None, None
 
+    def _saved_lora_file(self) -> tuple[str | None, int | None]:
+        """(path, size) of a weights file the last save wrote, or (None, None).
+
+        A two-expert saver writes ``{stem}_high_noise`` / ``{stem}_low_noise``
+        files, never the unsuffixed name the manager records: the first of
+        those that exists is named instead, so the row keeps a real file (and
+        its name prefix) for every family.
+        """
+        path, size = self._current_lora_artifact()
+        if path is not None:
+            return path, size
+        recorded = getattr(self.checkpoint_manager, "last_lora_path", None)
+        if not recorded:
+            return None, None
+        stem, ext = os.path.splitext(str(recorded))
+        for expert in ("high_noise", "low_noise"):
+            candidate = f"{stem}_{expert}{ext}"
+            try:
+                return candidate, os.path.getsize(candidate)
+            except OSError:
+                continue
+        return None, None
+
     def _record_checkpoint(self, step: int, is_final: bool = False) -> None:
         """Record a checkpoint save in the DB."""
         if not getattr(self, "_job_history_id", None):
@@ -1783,7 +1806,7 @@ class PipelineTrainMixin:
             from app.core.db.repositories.checkpoint_repo import CheckpointRepository
 
             repo = CheckpointRepository()
-            lora_path, lora_size = self._current_lora_artifact()
+            lora_path, lora_size = self._saved_lora_file()
             repo.add(
                 {
                     "job_id": self._job_history_id,

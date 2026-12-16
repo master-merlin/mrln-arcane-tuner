@@ -15,6 +15,10 @@ import re
 import signal
 import threading
 import time
+from collections import Counter
+from collections.abc import Collection, Iterator
+from contextlib import contextmanager
+from pathlib import Path
 
 import structlog
 
@@ -30,8 +34,13 @@ from app.core.job import (
 from app.core.naming import model_part_from_definition_id
 from app.core.log_tailer import LogTailer, LOG_FILENAME
 from app.core.plugin_manager import plugin_manager
+from app.core.run_storage.guards import TRAINER_SCRIPT, Trainers, attempt_finish, live_trainer_reason
+from app.core.run_storage.inventory import JobRef, RunFolder, anchored, group_runs, parent_of, run_key
 
 logger = structlog.get_logger(__name__)
+
+# A job in one of these may still write to its run folder.
+_ACTIVE_STATUSES = tuple(s.value for s in (JobStatus.PENDING, JobStatus.RUNNING, JobStatus.PAUSED))
 
 
 class JobConflictError(Exception):
@@ -83,6 +92,34 @@ _MIRROR_LEVEL = {"log": "info", "warning": "warning"}
 # it still equals this exact string (a preflight FAILURE label must survive
 # the clear) — set-site and clear-compare must never drift apart.
 _PREFLIGHT_DOWNLOAD_LABEL = "Downloading base model…"
+
+# The defaults the writers give a config that leaves a naming field out
+# (``run_dirs_of_config``): this resolver's and ``run_trainer``'s lora name,
+# then the trainer's (``pipeline_optimization``, ``sampling``); and the
+# definition ``StandardPlugin.start_training`` launches with.
+_LORA_NAME_DEFAULTS = ("untitled", "lora")
+_LAUNCH_DEFINITION_DEFAULT = "sdxl_base_1.0"
+
+
+def _definition_id_of(config: dict) -> str:
+    """The config's ``definition_id`` as the folder resolvers read it: a
+    missing or null one is ``""`` (``run_dirs_of_config`` adds the launch's
+    default), any other value its text, so a stored row never breaks a listing."""
+    value = config.get("definition_id")
+    return "" if value is None else str(value)
+
+
+def _check_naming_fields(config: dict) -> None:
+    """Refuse a naming field the writers can't use: a ``definition_id`` that
+    is neither missing, null nor text (the launch passes it to the trainer as
+    a command-line argument), and an ``output_dir`` or ``lora_name`` given as
+    anything but text (the trainer joins them into its folder)."""
+    value = config.get("definition_id")
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f"definition_id must be text, not {type(value).__name__}")
+    for field in ("output_dir", "lora_name"):
+        if field in config and not isinstance(config[field], str):
+            raise ValueError(f"{field} must be text, not {type(config[field]).__name__}")
 
 # Training-state folder names a job can resume from (mirrors the saver +
 # the validation regex in job_routes.py). Anchored, so it also blocks path
@@ -182,6 +219,15 @@ class JobManager:
         # Guard: a queue-advance launch is in flight (status hasn't flipped to
         # RUNNING yet). Prevents two terminal events from each starting a job.
         self._starting: bool = False
+        # Storage cleanup: run-folder keys a cleanup holds (no launch may start
+        # on them), and keys a launch is being admitted on (no cleanup may
+        # hold them). Both change only under self._lock, so a launch and a
+        # cleanup on one folder are one decision, never two that interleave.
+        self._cleanup_holds: set[str] = set()
+        self._launching: Counter[str] = Counter()
+        self._admitted_jobs: Counter[str] = Counter()  # job ids being launched: no config edit
+        # FAILED jobs whose auto-resume met a cleanup hold: retried once as a hold ends.
+        self._deferred_auto_resume: set[str] = set()
 
     def set_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         """Store the main event loop for cross-thread broadcasts."""
@@ -243,6 +289,9 @@ class JobManager:
 
         status_str = row.get("status", "pending")
         stored_pid = row.get("pid")
+        # A row still running or paused is mid-attempt: a finish time it holds
+        # is an earlier attempt's, never this one's.
+        finished_at = None if status_str in ("running", "paused") else row.get("finished_at")
 
         # For running/paused jobs, check if OUR trainer subprocess survived.
         # Identity-match (not bare pid_exists) so a reused PID — or an
@@ -281,7 +330,9 @@ class JobManager:
                     # Running job whose process died → stopped
                     status_str = "stopped"
                     try:
-                        repo.update_status(row["id"], status="stopped", error="Interrupted by system restart")
+                        repo.update_status(
+                            row["id"], status="stopped", error="Interrupted by system restart", finished_at=None,
+                        )
                     except Exception as e:
                         logger.warning("failed_to_update_interrupted_job_status", error=str(e))
 
@@ -297,7 +348,7 @@ class JobManager:
             status=JobStatus(status_str),
             created_at=row.get("created_at", 0),
             started_at=row.get("started_at"),
-            finished_at=row.get("finished_at"),
+            finished_at=finished_at,
             error=row.get("error"),
             pid=stored_pid,
             priority=row.get("priority") or 0,
@@ -536,6 +587,7 @@ class JobManager:
 
     def create_job(self, plugin_id: str, config: dict[str, Any]) -> Job:
         """Create a new pending job and register it."""
+        _check_naming_fields(config)
         # Availability gate FIRST: refuse before any contract derivation, DB row
         # or broadcast, so a gated definition leaves no trace behind.
         self._require_available_definition(config.get("definition_id") or plugin_id)
@@ -546,6 +598,7 @@ class JobManager:
         job = Job.create(plugin_id, config)
         job.config["job_id"] = job.id
         with self._lock:
+            self._refuse_held(job.config)
             self._jobs[job.id] = job
 
         try:
@@ -664,6 +717,10 @@ class JobManager:
         if status not in self._CONFIG_EDITABLE_STATES:
             raise ValueError(f"Cannot edit the config of a {status} job")
 
+        _check_naming_fields(new_config)
+        trainer = self._surviving_trainer_reason(job_id)
+        if trainer:
+            raise ValueError(f"Cannot edit the config while {trainer}")
         # Keep the self-reference the rest of the pipeline relies on.
         new_config = dict(new_config)
         new_config["job_id"] = job_id
@@ -672,11 +729,23 @@ class JobManager:
         self._apply_video_contract(new_config, new_config.get("definition_id"))
         self._apply_capability_allowlist(new_config, new_config.get("definition_id"))
 
-        if job is not None:
-            with self._lock:
+        with self._lock:
+            # One decision with ``hold_run_folder`` and ``_admit_run_folder``:
+            # never move a job onto a folder being cleaned, nor edit one starting.
+            if self._admitted_jobs.get(job_id):
+                raise ValueError("the job is starting")
+            self._refuse_held(new_config)
+            # Until the row is written, the edit counts as a launch on the
+            # folders it names: a hold reading the rows meanwhile would miss it.
+            keys = Counter(self._folder_keys(new_config))
+            self._launching += keys
+            if job is not None:
                 job.config = new_config
-
-        repo.update_config(job_id, new_config)
+        try:
+            repo.update_config(job_id, new_config)
+        finally:
+            with self._lock:
+                self._launching -= keys
 
         loop = self._loop
         if loop is not None:
@@ -757,7 +826,7 @@ class JobManager:
             cmdline = " ".join(psutil.Process(int(pid)).cmdline())
         except Exception:
             return False
-        return "run_trainer" in cmdline and job_id in cmdline
+        return TRAINER_SCRIPT in cmdline and job_id in cmdline
 
     @staticmethod
     def _terminate_process_tree(pid: int | None, timeout: float = 8.0) -> list[int]:
@@ -940,7 +1009,11 @@ class JobManager:
             if job is None:
                 files_error = "no job record, so its output folder could not be located"
             else:
-                files_deleted, files_error = self._delete_job_output_dir(job)
+                try:
+                    with self._admit_run_folder(job):
+                        files_deleted, files_error = self._delete_job_output_dir(job)
+                except ValueError as exc:
+                    files_error = str(exc)
         return {"files_deleted": files_deleted, "files_error": files_error}
 
     # ── Log Tailer Dispatcher ────────────────────────────────────────
@@ -1250,18 +1323,32 @@ class JobManager:
     ) -> tuple[tuple[str, int] | None, list[tuple[str, str]]]:
         """Newest ``(dir_name, rank)`` under the run that VALIDATES as intact
         (manifest + zip central directories), or None. Newer folders that fail
-        are skipped with a logged warning naming the folder and the reason."""
-        try:
-            run_dir = self._get_job_output_dir(job)
-        except Exception:
-            return None, []
-        if not run_dir or not os.path.isdir(run_dir):
-            return None, []
+        are skipped with a logged warning naming the folder and the reason.
+
+        The selection restores ``.replaced-*`` backups, so it runs admitted on
+        the run folder; while a storage cleanup holds it, nothing is selected.
+        """
         # Lazy: the checkpoint module pulls torch, which the API process must
         # not pay for at import time.
         from app.engine.components.checkpoints import select_resumable_checkpoint
 
-        best, skipped = select_resumable_checkpoint(run_dir)
+        try:
+            with self._admit_run_folder(job):
+                # The folder is read under the admission: one read before it
+                # could name a folder the job's config has left since.
+                try:
+                    run_dir = self._get_job_output_dir(job)
+                except Exception:
+                    return None, []
+                if not run_dir or not os.path.isdir(run_dir):
+                    return None, []
+                best, skipped = select_resumable_checkpoint(run_dir)
+        except ValueError:
+            # Tried again once when a cleanup hold ends (``hold_run_folder``).
+            with self._lock:
+                self._deferred_auto_resume.add(job.id)
+            logger.warning("auto_resume_deferred_storage_cleanup", job_id=job.id)
+            return None, []
         for folder, reason in skipped:
             logger.warning(
                 "checkpoint_skipped_not_resumable",
@@ -1277,7 +1364,11 @@ class JobManager:
             return False
         if not self._is_gpu_fault_error(error):
             return False
+        with self._lock:
+            self._deferred_auto_resume.discard(job.id)
         ckpt, skipped = self._select_resumable_checkpoint(job)
+        if not ckpt and job.id in self._deferred_auto_resume:
+            return False  # a cleanup holds the folder: tried again when it ends
         if not ckpt:
             logger.warning("auto_resume_no_checkpoint", job_id=job.id)
             if skipped:
@@ -1527,10 +1618,23 @@ class JobManager:
                 those WS events. The crash-recovery ``relaunch_paused`` path
                 passes ``False``: a resumed run is already cached, and recovery
                 may run on the event loop where a blocking download is unsafe.
+
+        Every launch path funnels through here, so this is where a storage
+        cleanup's hold on the run folder is honoured: the folder is checked
+        and the launch admitted in one critical section, before any status
+        change, and the admission lasts until the launch has finished.
         """
         job = self.get_job(job_id)
         if not job:
             raise ValueError("Job not found")
+        with self._admit_run_folder(job):
+            self._start_job_admitted(job, clear_stale_signal, preflight)
+
+    def _start_job_admitted(
+        self, job: Job, clear_stale_signal: bool, preflight: bool,
+    ) -> None:
+        """``start_job`` once the run folder admitted the launch."""
+        job_id = job.id
 
         # Before the RUNNING check and before any download: a job row created
         # while the definition was still ungated must not launch now.
@@ -1638,6 +1742,7 @@ class JobManager:
             job.status = JobStatus.RUNNING
             if job.started_at is None:
                 job.started_at = time.time()
+            job.finished_at = None  # an earlier attempt's finish is not this one's
             # Base model is cached now; hand the status line back to the trainer
             # (it emits its own "Loading"/"Training"/… labels). Clearing avoids a
             # stale download label lingering until the first trainer status
@@ -1647,7 +1752,7 @@ class JobManager:
             # first status line naturally supersedes it.
             if job.status_label == _PREFLIGHT_DOWNLOAD_LABEL:
                 job.status_label = None
-            self._persist_status(job_id, "running", started_at=job.started_at)
+            self._persist_status(job_id, "running", started_at=job.started_at, finished_at=None)
 
             # Broadcast start
             if self._loop:
@@ -1706,7 +1811,7 @@ class JobManager:
             logger.warning("auto_queue_setting_read_failed", error=str(e))
             return False
 
-    def _claim_next_pending(self) -> str | None:
+    def _claim_next_pending(self, skip: Collection[str] = ()) -> str | None:
         """Atomically pick the next pending job to launch, or None.
 
         Returns None (taking no action) when a launch is already in flight, a
@@ -1722,8 +1827,18 @@ class JobManager:
                 for j in self._jobs.values()
             ):
                 return None
+            # A job whose run folder a storage cleanup holds is passed over:
+            # start_job would refuse it, and the queue must not spin on it.
             pending = sorted(
-                (j for j in self._jobs.values() if j.status == JobStatus.PENDING),
+                (
+                    j for j in self._jobs.values()
+                    if j.status == JobStatus.PENDING
+                    and j.id not in skip
+                    and not (
+                        self._cleanup_holds
+                        and self._folder_keys(j.config) & self._cleanup_holds
+                    )
+                ),
                 key=lambda j: (j.priority, j.created_at),
             )
             if not pending:
@@ -1803,17 +1918,22 @@ class JobManager:
         # Self-heal first: drop any phantom "active" job (dead/orphaned trainer)
         # so it stops blocking the single-GPU guard before we pick what to run.
         self._reconcile_active_jobs()
+        # A launch can fail before it changes the job's status (its admission,
+        # a bad config): such a job stays PENDING, so each is tried once per
+        # pass, never claimed again in a loop.
+        tried: set[str] = set()
         while True:
-            next_id = self._claim_next_pending()
+            next_id = self._claim_next_pending(skip=tried)
             if next_id is None:
                 return
+            tried.add(next_id)
             try:
                 logger.info("auto_queue_advancing", job_id=next_id)
                 self.start_job(next_id)
                 return  # one job is now launching/running — done
             except Exception as e:
-                # start_job already marked the job FAILED; drop the guard and
-                # try the next pending job on the loop's next pass.
+                # Drop the guard and try the next pending job on the loop's
+                # next pass.
                 logger.error("auto_queue_start_failed", job_id=next_id, error=str(e))
             finally:
                 with self._lock:
@@ -1887,18 +2007,339 @@ class JobManager:
         log_path = os.path.join(self._get_job_output_dir(job), LOG_FILENAME)
         return _parse_persisted_log_lines(log_path, limit=limit)
 
-    def _get_job_output_dir(self, job: Job) -> str:
-        """Resolve the output directory for a job from its config.
+    @staticmethod
+    def output_root_of_config(config: dict) -> str:
+        """The config's output root, as the trainer sees it.
+
+        The trainer runs with the backend root as its working directory
+        (``StandardPlugin.start_training``), so a relative ``output_dir`` such
+        as the default ``"outputs"`` lives there, never under this process's
+        CWD (ARCHITECTURE D10.9).
+        """
+        # A stored null is read as left out, any other value as its text, so
+        # a row stored before the field was checked never breaks a listing.
+        value = config.get("output_dir")
+        output_dir = "outputs" if value is None else str(value)
+        return output_dir if os.path.isabs(output_dir) else anchored(output_dir)
+
+    @staticmethod
+    def run_dir_of_config(config: dict) -> str:
+        """The run folder a training config writes into: the one resolver.
 
         Must match the path logic in the trainers:
         All families: {output_root}/{lora_name}_{definition_id}
         """
-        output_dir = job.config.get("output_dir", "outputs")
-        lora_name = job.config.get("lora_name", "untitled")
-        definition_id = job.config.get("definition_id", "")
-        model_part = model_part_from_definition_id(definition_id)
+        lora_name = config.get("lora_name", "untitled")
+        model_part = model_part_from_definition_id(_definition_id_of(config))
         run_name = f"{lora_name}_{model_part}"
-        return os.path.join(output_dir, run_name)
+        return os.path.join(JobManager.output_root_of_config(config), run_name)
+
+    @staticmethod
+    def run_dirs_of_config(config: dict) -> list[str]:
+        """Every run folder a job of this config may write, ``run_dir_of_config``'s first.
+
+        A config may leave ``lora_name`` or ``definition_id`` out, and each
+        writer fills it with its own default: this resolver and the trainer's
+        log ``"untitled"``, the trainer's checkpoints and samples ``"lora"``;
+        the launch passes ``"sdxl_base_1.0"`` where this resolver uses ``""``.
+        None is renamed (folders on disk carry them), so a cleanup treats the
+        job as using each of them. A stored null ``lora_name`` counts as left
+        out, beside the ``None`` folder its text names.
+        """
+        lora = config.get("lora_name")
+        names = (lora,) if lora is not None else _LORA_NAME_DEFAULTS
+        ids = (_definition_id_of(config),) if config.get("definition_id") else ("", _LAUNCH_DEFINITION_DEFAULT)
+        root = JobManager.output_root_of_config(config)
+        dirs = [JobManager.run_dir_of_config(config)]
+        dirs += [os.path.join(root, f"{n}_{model_part_from_definition_id(d)}") for n in names for d in ids]
+        return list(dict.fromkeys(dirs))
+
+    def _get_job_output_dir(self, job: Job) -> str:
+        """Resolve the output directory for a job from its config."""
+        return self.run_dir_of_config(job.config)
+
+    @staticmethod
+    def contained_run_dir(run_dir: str, root: str) -> tuple[Path | None, str | None]:
+        """``run_dir`` as one real child folder of ``root``, or a refusal.
+
+        The root is resolved (it may be reached through a link); the run folder
+        must not itself be a link or junction, its name must be one plain path
+        segment, and its resolved path must equal ``root / name``. The returned
+        path is the one to use: never the unresolved input.
+        """
+        try:
+            resolved_root = Path(root).resolve()
+            target = Path(run_dir)
+            name = target.name
+            if name in ("", ".", "..") or target.is_symlink() or target.is_junction():
+                return None, "refused: the run folder is a link or not a plain name"
+            resolved = target.resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            return None, f"refused: the run folder cannot be resolved ({exc})"
+        if resolved != resolved_root / name or resolved.parent != resolved_root:
+            return None, "refused: that path is not a run folder inside the output root"
+        return resolved, None
+
+    # ── Storage cleanup: run folders, their block and their hold ─────────
+
+    def storage_job_refs(self) -> list[JobRef]:
+        """Every job, from its row and, where it is loaded, from memory (memory wins)."""
+        from app.core.db.repositories.job_repo import JobHistoryRepository
+
+        rows: dict[str, dict] = {r["id"]: r for r in JobHistoryRepository().list_for_storage()}
+        with self._lock:
+            live = {j.id: j for j in self._jobs.values()}
+        refs: list[JobRef] = []
+        for job_id in rows.keys() | live.keys():
+            row, job = rows.get(job_id) or {}, live.get(job_id)
+            stored_status = str(row["status"]) if row.get("status") else None
+            # A row whose stored config can't be read stays unreadable even
+            # where hydration gave the loaded job an empty one.
+            row_unreadable = bool(row) and not isinstance(row.get("config"), dict)
+            config = copy.deepcopy(job.config) if job and not row_unreadable else row.get("config")
+            pids = tuple(dict.fromkeys(p for p in (job.pid if job else None, row.get("pid")) if p))
+            refs.append(JobRef(
+                job_id,
+                job.status.value if job else (stored_status or ""),
+                config if isinstance(config, dict) else {},
+                float((job.created_at if job else row.get("created_at")) or 0.0),
+                pids=pids,
+                stored_status=stored_status,
+                stored_output_dir=row.get("output_dir") or None,
+                lora_files=tuple(row.get("lora_files") or ()),
+                dataset_names=tuple(row.get("dataset_names") or ()),
+                config_error=None if isinstance(config, dict) else f"the stored config of job {job_id} cannot be read",
+                finished_at=attempt_finish(
+                    (job.finished_at if job else row.get("finished_at")) or None,
+                    (job.started_at if job else None, row.get("started_at")),
+                ),
+                # Read once here, not once per run checked against.
+                folder_keys=frozenset(self._folder_keys(config)) if isinstance(config, dict) else frozenset(),
+            ))
+        return refs
+
+    def _run_dirs_of_ref(self, ref: JobRef) -> list[tuple[str, str, bool]]:
+        """The folders a job belongs to, as ``(dir, root, from_config)``: its
+        config's, and the one its row persisted.
+
+        The row's ``output_dir`` is written by the trainer and never changed by
+        a config edit, so a job whose config moved still holds its old folder;
+        that folder's root is its parent. A writer's folder for a naming
+        field the config leaves out (``run_dirs_of_config``) counts where it
+        exists: a run nothing wrote is not listed.
+        """
+        dirs = []
+        if ref.config_error is None:  # an unreadable config names no folder
+            root = self.output_root_of_config(ref.config)
+            first, *others = self.run_dirs_of_config(ref.config)
+            dirs.append((first, root, True))
+            dirs += [(d, root, True) for d in others if os.path.lexists(d)]
+        if ref.stored_output_dir:
+            stored = ref.stored_output_dir
+            if not os.path.isabs(stored):
+                stored = anchored(stored)
+            dirs.append((stored, parent_of(stored), False))
+        return dirs
+
+    def storage_runs(self, refs: list[JobRef] | None = None) -> list[RunFolder]:
+        """Every run folder a job resolves to, with the jobs sharing it."""
+        return group_runs(self.storage_job_refs() if refs is None else refs, self._run_dirs_of_ref)
+
+    @staticmethod
+    def _active_reason(job_id: str, status: str | None) -> str | None:
+        if status in _ACTIVE_STATUSES:
+            return f"job {job_id} is {status}"
+        return None
+
+    @classmethod
+    def _ref_active(cls, ref: JobRef) -> str | None:
+        """Why the ref's job is active, by its in-memory status or its row's."""
+        return cls._active_reason(ref.id, ref.status) or cls._active_reason(ref.id, ref.stored_status)
+
+    def unreadable_active_reason(self, refs: list[JobRef]) -> str | None:
+        """Why no run may be cleaned now: an active job whose config can't be
+        read could write to any folder."""
+        for ref in refs:
+            active = self._ref_active(ref)
+            if ref.config_error and active:
+                return f"{active} and {ref.config_error}"
+        return None
+
+    def acting_job_reason(self, run: RunFolder, refs: list[JobRef]) -> str | None:
+        """Why the run may not be cleaned: an active job of any run, known from
+        memory or only from its row, acts on this folder (``_folder_keys``:
+        it writes here or resumes from a checkpoint here)."""
+        key = run_key(run.run_dir)
+        for ref in refs:
+            active = self._ref_active(ref)
+            if active and ref.config_error is None and key in self._ref_keys(ref):
+                return active
+        return None
+
+    @classmethod
+    def _ref_keys(cls, ref: JobRef) -> frozenset[str]:
+        """``_folder_keys`` of the ref's config, as ``storage_job_refs`` read them."""
+        return ref.folder_keys if ref.folder_keys is not None else frozenset(cls._folder_keys(ref.config))
+
+    @classmethod
+    def _folder_keys(cls, config: dict) -> set[str]:
+        """The run-folder keys a config acts on: every folder it may write
+        (``run_dirs_of_config``), and the real parent of the checkpoint it
+        resumes from."""
+        keys = {run_key(d) for d in cls.run_dirs_of_config(config)}
+        target = config.get("resume_from_checkpoint")
+        if isinstance(target, str) and target:
+            keys.add(os.path.dirname(run_key(anchored(target))))
+        return keys
+
+    def _refuse_held(self, config: dict) -> None:
+        """Raise ``ValueError`` when a cleanup holds a folder the config acts on.
+
+        Called under ``self._lock``, in one decision with ``hold_run_folder``.
+        """
+        if self._cleanup_holds and self._folder_keys(config) & self._cleanup_holds:
+            raise ValueError("storage cleanup is running on this run folder")
+
+    def _acting_refs(self, run: RunFolder, refs: list[JobRef] | None) -> list[JobRef]:
+        """The run's jobs, plus every job of any run that may act on its
+        folder (``_folder_keys``: e.g. one resuming from a checkpoint here),
+        and every job whose config can't be read (it names no folder, so it
+        may act on any)."""
+        key = run_key(run.run_dir)
+        own = {r.id for r in run.jobs}
+        others = [
+            r for r in (self.storage_job_refs() if refs is None else refs)
+            if r.id not in own and (r.config_error is not None or key in self._ref_keys(r))
+        ]
+        return [*run.jobs, *others]
+
+    def _surviving_trainer_reason(self, job_id: str) -> str | None:
+        """Why the job's config may not change now: a trainer of it may live on.
+
+        That trainer runs the config it was launched with, and the storage
+        guards read the folders it acts on (``_folder_keys``) from the job's
+        config: an edit would hide them. Only the job's recorded pids are
+        looked at (a launch records its pid). Failing to look is never "gone".
+        """
+        from app.core.db.repositories.job_repo import JobHistoryRepository
+        from app.core.run_storage import guards
+
+        job, row = self.get_job(job_id), JobHistoryRepository().get_by_id(job_id) or {}
+        pids = tuple(dict.fromkeys(p for p in (job.pid if job else None, row.get("pid")) if p))
+        lifetime = (
+            float((job.created_at if job else row.get("created_at")) or 0.0) or None,
+            attempt_finish(
+                (job.finished_at if job else row.get("finished_at")) or None,
+                (job.started_at if job else None, row.get("started_at")),
+            ),
+        )
+        return live_trainer_reason(guards.trainers_of(pids), [job_id], pids, dict.fromkeys(pids, lifetime))
+
+    def run_folder_block(self, run: RunFolder, trainers: Trainers, refs: list[JobRef] | None = None) -> str | None:
+        """Why the run folder must not be cleaned now, or None.
+
+        A job counts as active by its in-memory status or by its row's; a
+        trainer counts until the process table shows it gone. A recorded
+        pid whose command line can't be read counts too (a backend restart
+        can mark a job stopped while its trainer lives on), until its start
+        time falls outside the job's lifetime: then the OS reused the pid.
+        Trainers of jobs on other runs that act on this folder count too
+        (``refs``: every job record; None reads them).
+        """
+        jobs = self._acting_refs(run, refs)
+        for ref in jobs:
+            reason = self._ref_active(ref)
+            if reason:
+                return reason
+        lifetimes: dict[int, tuple[float | None, float | None]] = {}
+        for ref in jobs:
+            for pid in ref.pids:
+                # A pid recorded for two jobs: the widest lifetime of the two.
+                created, finished = lifetimes.get(pid, (ref.created_at or None, ref.finished_at))
+                lifetimes[pid] = (
+                    None if created is None or not ref.created_at else min(created, ref.created_at),
+                    None if finished is None or ref.finished_at is None else max(finished, ref.finished_at),
+                )
+        return live_trainer_reason(trainers, [r.id for r in jobs], list(lifetimes), lifetimes)
+
+    @contextmanager
+    def _admit_run_folder(self, job: Job, config: dict | None = None) -> Iterator[None]:
+        """Admit a launch on the job's run folder for the body, or refuse it.
+
+        Under the lock, in one decision with ``hold_run_folder``: a held folder
+        raises ``ValueError``; otherwise the folder counts as launching until
+        the body ends. Nesting (``restart_job`` calling ``start_job``) counts
+        again. ``config``: a new config for the job, admitted on its own
+        folders and installed in the same decision; refused, nothing changes.
+        """
+        with self._lock:
+            # Keys are read here, from the config as it is now: an edit
+            # between a read outside and this decision would slip past.
+            keys = Counter(self._folder_keys(job.config if config is None else config))
+            if keys.keys() & self._cleanup_holds:
+                raise ValueError("storage cleanup is running on this run folder")
+            if config is not None:
+                job.config = config
+            self._launching += keys
+            self._admitted_jobs[job.id] += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._launching -= keys
+                self._admitted_jobs -= Counter([job.id])
+
+    @contextmanager
+    def hold_run_folder(self, run: RunFolder, trainers: Trainers) -> Iterator[None]:
+        """Keep every launch off ``run``'s folder for the body; refuse if it is in use.
+
+        The slow part (the block from rows and the process list, the folder
+        keys) runs first, outside the lock, which is not reentrant. Under it,
+        in one critical section: no other hold, no launch being admitted, no
+        active job in memory on the folder (one created after the refs were
+        read included), then the hold. Raises ``JobConflictError``.
+        """
+        reason = self.run_folder_block(run, trainers)
+        if reason:
+            raise JobConflictError(reason)
+        key = run_key(run.run_dir)
+        with self._lock:
+            if key in self._cleanup_holds:
+                raise JobConflictError("another cleanup is running on this run folder")
+            if self._launching.get(key):
+                raise JobConflictError("a job is starting on this run folder")
+            # Each job's keys are read here, under the lock every config edit
+            # takes: a job moved onto the folder before this point is seen, one
+            # moved after it is refused by ``_refuse_held``.
+            for job in self._jobs.values():
+                active = self._active_reason(job.id, job.status.value)
+                if active and key in self._folder_keys(job.config):
+                    raise JobConflictError(active)
+            self._cleanup_holds.add(key)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._cleanup_holds.discard(key)
+                deferred, self._deferred_auto_resume = self._deferred_auto_resume, set()
+            self._retry_deferred_auto_resume(deferred)
+            self.schedule_advance_queue()
+
+    def _retry_deferred_auto_resume(self, job_ids: set[str]) -> None:
+        """Try once more the auto-resume of each FAILED job a hold deferred.
+
+        One try per deferral: a job whose folder another hold still keeps is
+        deferred again, to the end of that hold.
+        """
+        for job_id in job_ids:
+            job = self.get_job(job_id)
+            if job is None or job.status != JobStatus.FAILED:
+                continue
+            logger.info("auto_resume_retry_after_storage_cleanup", job_id=job_id)
+            try:
+                self._maybe_auto_resume(job, job.error)
+            except Exception as exc:
+                logger.error("auto_resume_retry_failed", job_id=job_id, error=str(exc))
 
     def _delete_job_output_dir(self, job: Job) -> tuple[bool, str | None]:
         """Delete a run's output folder. Returns ``(removed, error)``.
@@ -1914,48 +2355,39 @@ class JobManager:
         A missing folder is not a failure: there is nothing to remove and the
         post-condition the caller cares about already holds.
         """
-        import shutil
+        from app.core.run_storage.cleanup import look, remove_tree_verified
 
         output_dir = self._get_job_output_dir(job)
-        if not output_dir or not os.path.isdir(output_dir):
+        if not output_dir:
             return False, None
+        # A failed look is no proof of absence: it is "not verified", never "gone".
+        gone, look_error = look(Path(output_dir))
+        if gone or look_error:
+            return False, look_error
 
-        # Never delete the output ROOT, only a run folder inside it. A job whose
-        # config lost its lora_name and definition_id resolves to a run name of
-        # "untitled_", but a future change to that derivation could resolve to
-        # the root itself — and this call is now reachable from a user clicking
-        # Delete, not just from a restart. Refuse anything that is not a direct
-        # child of the configured root.
-        root = os.path.abspath(job.config.get("output_dir", "outputs"))
-        target = os.path.abspath(output_dir)
-        if target == root or os.path.dirname(target) != root:
+        # Never delete the output ROOT, only a run folder inside it, and never
+        # through a link: a run folder that is a symlink or junction would take
+        # its target's files with it. This call is reachable from a user
+        # clicking Delete, not just from a restart.
+        target, refusal = self.contained_run_dir(output_dir, self.output_root_of_config(job.config))
+        if target is None:
             logger.error(
                 "refusing_to_delete_job_output_dir",
-                job_id=job.id, path=target, root=root,
+                job_id=job.id, path=output_dir, error=refusal,
             )
-            return False, "refused: that path is not a run folder inside the output root"
+            return False, refusal
+        if not target.is_dir():
+            return False, None
 
-        retry_errors: list[str] = []
-
-        def _on_error(func, err_path, exc):  # noqa: ANN001
-            """Retry once after a short sleep (Windows AV / indexer locking)."""
-            time.sleep(0.2)
-            try:
-                func(err_path)
-            except OSError as retry_exc:
-                retry_errors.append(f"{err_path}: {retry_exc}")
-
-        shutil.rmtree(target, onexc=_on_error)
-
-        if os.path.isdir(target):
-            detail = retry_errors[0] if retry_errors else "the folder is still on disk"
+        removed, detail = remove_tree_verified(target)
+        if not removed:
             logger.warning(
                 "job_output_dir_not_fully_deleted",
-                job_id=job.id, path=target, error=detail,
+                job_id=job.id, path=str(target), error=detail,
             )
             return False, detail
 
-        logger.info("deleted_job_output_dir", job_id=job.id, output_dir=target)
+        logger.info("deleted_job_output_dir", job_id=job.id, output_dir=str(target))
         return True, None
 
     def pause_job(self, job_id: str) -> None:
@@ -2021,12 +2453,17 @@ class JobManager:
 
         When ``fresh`` is true, the run's output folder is deleted first so the
         restart starts from a clean slate (no prior checkpoints/samples/logs);
-        otherwise the existing output is reused.
+        otherwise the existing output is reused. The whole restart, the wipe
+        included, runs admitted on the run folder (see ``_admit_run_folder``).
         """
         job = self.get_job(job_id)
         if not job:
             raise ValueError("Job not found")
+        with self._admit_run_folder(job):
+            self._restart_job_admitted(job, fresh)
 
+    def _restart_job_admitted(self, job: Job, fresh: bool) -> None:
+        job_id = job.id
         if job.status in [JobStatus.RUNNING, JobStatus.PENDING]:
             raise ValueError(f"Cannot restart job in state {job.status}")
 
@@ -2110,7 +2547,9 @@ class JobManager:
         # Persist the new pending status AND the recomputed priority so a
         # restart-queued run keeps its place behind existing pending jobs even
         # across a backend restart.
-        self._persist_status(job_id, "pending", error=None, priority=job.priority)
+        self._persist_status(
+            job_id, "pending", error=None, priority=job.priority, started_at=None, finished_at=None,
+        )
 
         if gpu_busy:
             # Stay queued; auto-queue (or a manual Start) launches it when the
@@ -2140,10 +2579,18 @@ class JobManager:
         explicit one is used only if it validates; a damaged one raises
         ``CheckpointUnreadable`` naming the file and the newest resumable
         folder (never a silent substitution). LANE-133.
+
+        The whole resume runs admitted on the run folder: the selection below
+        renames backups in it (see ``_admit_run_folder``).
         """
         job = self.get_job(job_id)
         if not job:
             raise ValueError("Job not found")
+        with self._admit_run_folder(job):
+            self._resume_admitted(job, checkpoint_dir)
+
+    def _resume_admitted(self, job: Job, checkpoint_dir: str | None) -> None:
+        job_id = job.id
         if job.status in [JobStatus.RUNNING, JobStatus.PENDING]:
             raise ValueError(f"Cannot resume job in state {job.status}")
         if checkpoint_dir is not None and not _RESUMABLE_DIR_RE.match(checkpoint_dir):
@@ -2177,7 +2624,9 @@ class JobManager:
                     f"{checkpoint_dir} is not resumable: {reason}; "
                     f"newest resumable: {best[0] if best else 'none'}"
                 )
-        ckpt_path = os.path.abspath(os.path.join(run_dir, checkpoint_dir))
+        # The path validated above, as the OS reads it: never a lexical
+        # ``..`` collapse that names another folder on POSIX (``anchored``).
+        ckpt_path = anchored(os.path.join(run_dir, checkpoint_dir))
 
         logger.info("resuming_job_from_checkpoint", job_id=job_id, checkpoint=ckpt_path)
 
@@ -2186,17 +2635,17 @@ class JobManager:
         # Same dataset on a resume — reuse the existing latent/embedding caches.
         new_config["use_cached_latents"] = True
         new_config["use_cached_embeddings"] = True
-        with self._lock:
-            job.config = new_config
+        # The picked checkpoint may be a link into another run's folder: its
+        # real parent is admitted (or refused) before the config is installed.
+        with self._admit_run_folder(job, new_config):
+            self._persist_config(job_id, new_config)
+            # Record which checkpoint this run picked up from (audit trail).
+            # Writes the unchanged current status alongside resumed_from;
+            # restart_job immediately persists the pending transition next.
+            self._persist_status(job_id, job.status.value, resumed_from=ckpt_path)
 
-        self._persist_config(job_id, new_config)
-        # Record which checkpoint this run picked up from (audit trail). Writes
-        # the unchanged current status alongside resumed_from; restart_job
-        # immediately persists the pending transition next.
-        self._persist_status(job_id, job.status.value, resumed_from=ckpt_path)
-
-        # Re-launch the same record (or queue it behind an active job).
-        self.restart_job(job_id, fresh=False)
+            # Re-launch the same record (or queue it behind an active job).
+            self.restart_job(job_id, fresh=False)
 
     def _restart_for_rebuild(self, job_id: str, data: dict[str, Any]) -> None:
         """Relaunch the SAME job from an adaptive rebuild checkpoint (spec §5).
@@ -2225,8 +2674,8 @@ class JobManager:
         keep_patterns = [p for p in raw_patterns if isinstance(p, str) and p] \
             if isinstance(raw_patterns, list) else []
 
-        run_dir = os.path.abspath(self._get_job_output_dir(job))
-        ckpt_path = os.path.abspath(os.path.join(run_dir, checkpoint_dir))
+        run_dir = anchored(self._get_job_output_dir(job))
+        ckpt_path = anchored(os.path.join(run_dir, checkpoint_dir))
         try:
             if not _RESUMABLE_DIR_RE.match(checkpoint_dir):
                 raise ValueError(f"invalid checkpoint dir {checkpoint_dir!r}")

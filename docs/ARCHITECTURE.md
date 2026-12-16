@@ -119,6 +119,7 @@ Routers are mounted under `/api` (settings under `/api/settings`, system under `
 | `tasks_routes.py`            | `/api`              | Background task list + cancel (Task Center sync)                 |
 | `io_routes.py`               | `/api/import`       | Archive `peek` — routes an import to project/template/dataset    |
 | `cache_routes.py`            | `/api`              | Latent/embedding cache stats + purge                            |
+| `storage_routes.py`          | `/api/storage`      | Training run folders: checkpoint inventory, preset cleanup preview + apply |
 | `settings_routes.py`         | `/api/settings`     | Application module settings GET/PUT (training/captioning/masking config lives in templates) |
 | `system_routes.py`           | `/api/system`       | restart, logs, **version**, health, self-update status/check/apply |
 | `filesystem_routes.py`       | `/api`              | Directory browsing for the file-picker UI                       |

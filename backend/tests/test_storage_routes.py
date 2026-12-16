@@ -1,0 +1,1060 @@
+"""Storage routes: run folders listed from job records, cleaned by preset after a preview.
+
+Every test runs against its own ``JobManager``, its own tmp output root, an
+empty set of database rows and an injected process table: nothing here
+touches the real outputs folder, the shared session database or real
+processes.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import threading
+import time
+from pathlib import Path
+
+import pytest
+from fastapi import HTTPException
+
+from app.api import storage_routes
+from app.core.db.repositories.job_repo import JobHistoryRepository
+from app.core.job import JobStatus
+from app.core.job_manager import JobManager
+from app.core.run_storage import guards, service
+from app.core.run_storage.inventory import run_id_of, run_key
+from tests.support.links import make_link
+
+RUN = "run1_dev"
+LINK_DIR = "junction" if os.name == "nt" else "symlink_dir"
+
+
+@pytest.fixture
+def mgr(monkeypatch):
+    manager = JobManager()
+    manager.advance_calls = 0
+
+    def counted():
+        manager.advance_calls += 1
+
+    monkeypatch.setattr(manager, "schedule_advance_queue", counted)
+    monkeypatch.setattr(JobManager, "_auto_queue_enabled", staticmethod(lambda: False))
+    monkeypatch.setattr(JobHistoryRepository, "list_for_storage", lambda self: [])
+    monkeypatch.setattr(storage_routes, "get_job_manager", lambda: manager)
+    monkeypatch.setattr(service, "scan_trainers", lambda: guards.scan_trainers(lambda attrs=None: iter(())))
+    return manager
+
+
+def _rid(job) -> str:
+    """The run id of the folder the job's config names."""
+    return run_id_of(run_key(JobManager.run_dir_of_config(job.config)))
+
+
+def _job(mgr, root: Path, lora: str = "run1", status=JobStatus.COMPLETED, datasets=("ds1",)):
+    config = {
+        "output_dir": str(root), "lora_name": lora, "definition_id": "flux/dev",
+        "datasets": [{"dataset_name": d} for d in datasets],
+    }
+    job = mgr.create_job("flux/dev", config)
+    job.status = status
+    return job
+
+
+def _state(run: Path, step: int | None, size: int = 1000, intact: bool = True) -> None:
+    folder = run / ("final" if step is None else f"checkpoint-{step:06d}")
+    folder.mkdir(parents=True)
+    (folder / ("training_state.json" if intact else "other.json")).write_text("{}")
+    (folder / "pad.bin").write_bytes(b"x" * (size - 2))
+
+
+def _weights(run: Path, step: int | None, size: int = 100) -> None:
+    tag = "final" if step is None else f"{step:06d}"
+    (run / f"run1_{tag}.safetensors").write_bytes(b"x" * size)
+
+
+def _fixture(root: Path, steps, final: bool = False, records=None, weights=None, states=None) -> Path:
+    run = root / RUN
+    run.mkdir(parents=True, exist_ok=True)
+    for step in states if states is not None else steps:
+        _state(run, step)
+    for step in weights if weights is not None else steps:
+        _weights(run, step)
+    if final:
+        _state(run, None)
+        _weights(run, None)
+    if records is not None:
+        lines = [json.dumps({"step": s, "mean": m}) for s, m in records]
+        (run / "validation_metrics.jsonl").write_text("\n".join(lines) + "\n")
+    return run
+
+
+FIX_A = list(range(100, 1001, 100))
+FIX_B = list(range(100, 501, 100))
+FIX_C = [250, 500, 750, 1000]
+C_RECORDS = [(200, 0.50), (400, 0.30), (800, 0.40)]
+
+
+def _fixture_d(root: Path) -> Path:
+    return _fixture(root, [], final=True, weights=[100, 200, 400], states=[400, 500],
+                    records=[(150, 0.40), (350, 0.20)])
+
+
+def _fixture_e(root: Path) -> Path:
+    """The newest state folder is a real format-2 save corrupted at the same size."""
+    from tests.engine.test_checkpoint_truncated_resume import _save, _truncate_optimizer
+
+    run = _fixture(root, [100], weights=[100, 200])
+    _truncate_optimizer(_save(run, 200))
+    return run
+
+
+def _same_size(state: Path, text: str) -> None:
+    """Overwrite ``state`` with ``text``, padded to its old size (a size map still matches)."""
+    data = text.encode()
+    state.write_bytes(data + b" " * max(0, state.stat().st_size - len(data)))
+
+
+# The newest save's training_state.json as load_checkpoint can't use it.
+BAD_STATES = {
+    "garbage": lambda s: s.write_bytes(b"{" * s.stat().st_size),
+    "array": lambda s: _same_size(s, "[1, 2]"),
+    "step": lambda s: _same_size(s, json.dumps({"global_step": "x", "config": {"lora_name": "t"}})),
+    "config": lambda s: _same_size(s, json.dumps({"global_step": 200, "config": "x"})),
+}
+
+
+def _fixture_f(root: Path, bad: str = "garbage") -> Path:
+    """Two real saves; the newest one's training_state.json can't be loaded."""
+    from tests.engine.test_checkpoint_truncated_resume import _save
+
+    run = root / RUN
+    run.mkdir(parents=True, exist_ok=True)
+    _save(run, 100)
+    BAD_STATES[bad](_save(run, 200) / "training_state.json")
+    for step in (100, 200):
+        _weights(run, step)
+    return run
+
+
+def _listing(path: Path) -> list[tuple[str, int]]:
+    out = []
+    for dirpath, _dirs, files in os.walk(path):
+        for name in files:
+            full = Path(dirpath) / name
+            out.append((str(full.relative_to(path)), full.stat().st_size))
+    return sorted(out)
+
+
+def _preview(client, job_id, preset, **extra):
+    r = client.post(f"/api/storage/runs/{job_id}/cleanup", json={"preset": preset, "dry_run": True, **extra})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _apply(client, job_id, preset, plan, **extra):
+    body = {"preset": preset, "dry_run": False, "confirm_delete": [d["name"] for d in plan["delete"]],
+            "plan_token": plan["plan_token"], **extra}
+    return client.post(f"/api/storage/runs/{job_id}/cleanup", json=body)
+
+
+def _mine(rows, *jobs):
+    ids = {j.id for j in jobs}
+    return [r for r in rows if {j["id"] for j in r["jobs"]} & ids]
+
+
+def test_list_groups_jobs_by_run_folder_and_filters_by_dataset(client, mgr, tmp_path):
+    a = _job(mgr, tmp_path, datasets=("ds1",))
+    b = _job(mgr, tmp_path, datasets=("ds2",))
+    c = _job(mgr, tmp_path, lora="run2", datasets=("ds2",))
+    _fixture(tmp_path, [100], final=True)
+    mine = _mine(client.get("/api/storage/runs").json(), a, b, c)
+    assert len(mine) == 2
+    run1 = next(r for r in mine if r["run_name"] == RUN)
+    assert {j["id"] for j in run1["jobs"]} == {a.id, b.id}
+    assert run1["exists"] is True and run1["has_final"] is True
+    assert (run1["state_count"], run1["weights_count"]) == (2, 2)
+    assert set(run1["datasets"]) == {"ds1", "ds2"}
+    assert next(r for r in mine if r["run_name"] == "run2_dev")["exists"] is False
+    only = _mine(client.get("/api/storage/runs", params={"dataset": "ds1"}).json(), a, b, c)
+    assert [r["run_name"] for r in only] == [RUN]
+
+
+def test_detail_lists_items_bytes_and_presets(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path)
+    _fixture(tmp_path, FIX_C, records=C_RECORDS)
+    detail = client.get(f"/api/storage/runs/{_rid(job)}").json()
+    assert len(detail["items"]) == 8
+    assert detail["bytes"] == 4400
+    item = next(i for i in detail["items"] if i["name"] == "checkpoint-000750")
+    assert (item["score"], item["score_step"]) == (0.30, 400)
+    assert next(i for i in detail["items"] if i["name"] == "checkpoint-001000")["resume"] is True
+    presets = {p["id"]: p for p in detail["presets"]}
+    assert presets["keep_best_validation"]["available"] is True
+    assert presets["keep_final"]["available"] is False and presets["keep_final"]["reason"]
+
+
+def test_the_validation_preset_is_absent_without_a_metrics_file(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path)
+    _fixture(tmp_path, FIX_C)
+    detail = client.get(f"/api/storage/runs/{_rid(job)}").json()
+    assert "keep_best_validation" not in {p["id"] for p in detail["presets"]}
+
+
+def test_a_mixed_history_makes_the_validation_preset_unavailable(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path)
+    _fixture(tmp_path, FIX_C, records=[(400, 0.3), (200, 0.5)])
+    presets = {p["id"]: p for p in client.get(f"/api/storage/runs/{_rid(job)}").json()["presets"]}
+    assert presets["keep_best_validation"]["available"] is False
+    assert "mixed" in presets["keep_best_validation"]["reason"]
+    r = client.post(f"/api/storage/runs/{_rid(job)}/cleanup", json={"preset": "keep_best_validation"})
+    assert r.status_code == 400
+
+
+def test_a_dry_run_changes_nothing_on_disk(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path)
+    _fixture(tmp_path, FIX_C, records=C_RECORDS)
+    before = _listing(tmp_path)
+    plan = _preview(client, _rid(job), "keep_best_validation")
+    assert _listing(tmp_path) == before
+    assert plan["bytes_freed"] == 2300
+    assert {d["name"] for d in plan["delete"]} == {
+        "checkpoint-000250", "run1_000250.safetensors",
+        "checkpoint-000750", "run1_000750.safetensors", "run1_001000.safetensors",
+    }
+    assert plan["results"] == [] and plan["plan_token"]
+
+
+def test_apply_deletes_exactly_the_previewed_items(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    (run / "samples").mkdir()
+    (run / "samples" / "x.png").write_bytes(b"x" * 10)
+    plan = _preview(client, _rid(job), "keep_every_nth", every_n=2)
+    r = _apply(client, _rid(job), "keep_every_nth", plan, every_n=2)
+    assert r.status_code == 200, r.text
+    assert r.json()["bytes_freed"] == 2200
+    for name in ("checkpoint-000100", "run1_000100.safetensors", "checkpoint-000300", "run1_000300.safetensors"):
+        assert not (run / name).exists()
+    for step in (200, 400, 500):
+        assert (run / f"checkpoint-{step:06d}").is_dir()
+        assert (run / f"run1_{step:06d}.safetensors").is_file()
+    assert (run / "samples" / "x.png").is_file()
+    assert all(res["deleted"] for res in r.json()["results"])
+    assert mgr.advance_calls == 1
+
+
+@pytest.mark.parametrize("change", ["added", "recreated", "moved"])
+def test_apply_refuses_a_changed_plan(client, mgr, tmp_path, change):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    rid = _rid(job)
+    plan = _preview(client, rid, "keep_last")
+    if change == "added":
+        _state(run, 600)
+    elif change == "recreated":
+        shutil.rmtree(run / "checkpoint-000100")
+        _state(run, 100)
+    else:
+        # The config edit moves the job to another folder with the same items.
+        job.config["lora_name"] = "run2"
+        shutil.copytree(run, tmp_path / "run2_dev")
+    before = _listing(tmp_path)
+    r = _apply(client, rid, "keep_last", plan)
+    # A run whose only job moved away is no run any more: its id is unknown.
+    assert r.status_code == (404 if change == "moved" else 409), r.text
+    assert _listing(tmp_path) == before
+
+
+def test_apply_without_confirm_delete_or_token_is_refused(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path)
+    _fixture(tmp_path, FIX_B)
+    plan = _preview(client, _rid(job), "keep_last")
+    before = _listing(tmp_path)
+    url = f"/api/storage/runs/{_rid(job)}/cleanup"
+    names = [d["name"] for d in plan["delete"]]
+    assert client.post(url, json={"preset": "keep_last", "dry_run": False,
+                                  "plan_token": plan["plan_token"]}).status_code == 409
+    assert client.post(url, json={"preset": "keep_last", "dry_run": False,
+                                  "confirm_delete": names}).status_code == 409
+    assert _listing(tmp_path) == before
+
+
+def test_apply_checks_the_block_itself(client, mgr, tmp_path):
+    done = _job(mgr, tmp_path)
+    _fixture(tmp_path, FIX_B)
+    plan = _preview(client, _rid(done), "keep_last")
+    _job(mgr, tmp_path, status=JobStatus.PENDING)
+    before = _listing(tmp_path)
+    r = _apply(client, _rid(done), "keep_last", plan)
+    assert r.status_code == 409
+    assert "pending" in r.json()["detail"]
+    assert _listing(tmp_path) == before
+
+
+def test_a_blocked_dry_run_reports_the_reason(client, mgr, tmp_path):
+    _job(mgr, tmp_path, status=JobStatus.RUNNING)
+    done = _job(mgr, tmp_path)
+    _fixture(tmp_path, FIX_B)
+    plan = _preview(client, _rid(done), "keep_last")
+    assert plan["blocked"] and "running" in plan["blocked"]
+    assert client.get(f"/api/storage/runs/{_rid(done)}").json()["blocked"]
+
+
+@pytest.mark.parametrize("kind", ["symlink_dir", "symlink_file", "junction"])
+def test_a_linked_item_is_never_followed_counted_or_deleted(client, mgr, tmp_path, kind):
+    root = tmp_path / "outputs"
+    job = _job(mgr, root)
+    run = _fixture(root, [100])
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "big.bin").write_bytes(b"x" * 5000)
+    if kind == "symlink_file":
+        name, target = "run1_000200.safetensors", outside / "big.bin"
+    else:
+        name, target = "checkpoint-000200", outside
+    make_link(kind, run / name, target)
+    plan = _preview(client, _rid(job), "delete_all")
+    assert {"name": name, "reason": "link"} in plan["keep"]
+    assert plan["bytes_freed"] == 1100
+    r = _apply(client, _rid(job), "delete_all", plan)
+    assert r.status_code == 200, r.text
+    assert os.path.lexists(run / name)
+    assert (outside / "big.bin").stat().st_size == 5000
+
+
+def test_an_item_swapped_for_a_link_before_its_delete_is_skipped(client, mgr, tmp_path, monkeypatch):
+    root = tmp_path / "outputs"
+    job = _job(mgr, root)
+    run = _fixture(root, [100, 200])
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.bin").write_bytes(b"x" * 10)
+    plan = _preview(client, _rid(job), "keep_last")
+    real_delete = service._delete_item
+    swapped = []
+
+    def swap_first(run_dir, item, *args):
+        if not swapped:
+            swapped.append(item.name)
+            shutil.rmtree(run_dir / "checkpoint-000100")
+            make_link(LINK_DIR, run_dir / "checkpoint-000100", outside)
+        return real_delete(run_dir, item, *args)
+
+    monkeypatch.setattr(service, "_delete_item", swap_first)
+    r = _apply(client, _rid(job), "keep_last", plan)
+    assert r.status_code == 200, r.text
+    res = {x["name"]: x for x in r.json()["results"]}
+    assert res["checkpoint-000100"]["deleted"] is False and res["checkpoint-000100"]["error"]
+    assert (outside / "keep.bin").is_file()
+    assert not (run / "run1_000100.safetensors").exists()
+
+
+@pytest.mark.parametrize("replacement", ["plain", "link"])
+def test_a_run_folder_swapped_during_apply_stops_it(client, mgr, tmp_path, monkeypatch, replacement):
+    root = tmp_path / "outputs"
+    job = _job(mgr, root)
+    run = _fixture(root, FIX_B)
+    other = tmp_path / "other_run"
+    plan = _preview(client, _rid(job), "keep_last")
+    real_remove = service.remove_tree_verified
+    calls = []
+
+    def remove_then_swap(target):
+        result = real_remove(target)
+        if not calls:
+            calls.append(target)
+            run.rename(root / "run1_dev.old")
+            fresh = other if replacement == "link" else run
+            _state(fresh, 300)
+            if replacement == "link":
+                make_link(LINK_DIR, run, other)
+        return result
+
+    monkeypatch.setattr(service, "remove_tree_verified", remove_then_swap)
+    r = _apply(client, _rid(job), "keep_last", plan)
+    assert r.status_code == 200, r.text
+    results = r.json()["results"]
+    assert results[0]["deleted"] is True
+    assert all(not x["deleted"] and "refused" in x["error"] for x in results[1:])
+    target = other if replacement == "link" else run
+    assert (target / "checkpoint-000300").is_dir()
+
+
+def test_a_locked_item_fails_alone(client, mgr, tmp_path, monkeypatch):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    real = service.remove_file_verified
+
+    def locked(target):
+        if Path(target).name == "run1_000100.safetensors":
+            return False, "locked by another process"
+        return real(target)
+
+    plan = _preview(client, _rid(job), "keep_last")
+    monkeypatch.setattr(service, "remove_file_verified", locked)
+    body = _apply(client, _rid(job), "keep_last", plan).json()
+    res = {x["name"]: x for x in body["results"]}
+    assert res["run1_000100.safetensors"] == {
+        "name": "run1_000100.safetensors", "deleted": False, "error": "locked by another process",
+    }
+    assert (run / "run1_000100.safetensors").exists()
+    assert not (run / "checkpoint-000100").exists()
+    assert body["bytes_freed"] == 4 * 1000 + 3 * 100
+
+
+def _resume_cases():
+    every = ["keep_last", "keep_weights_last_state", "keep_every_nth"]
+    cases = {
+        "A": (lambda r: _fixture(r, FIX_A, final=True), every + ["keep_final"]),
+        "B": (lambda r: _fixture(r, FIX_B), every),
+        "C": (lambda r: _fixture(r, FIX_C, records=C_RECORDS), every + ["keep_best_validation"]),
+        "D": (_fixture_d, every + ["keep_final", "keep_best_validation"]),
+        "E": (_fixture_e, every),
+        **{f"F_{bad}": (lambda r, bad=bad: _fixture_f(r, bad), every) for bad in BAD_STATES},
+    }
+    for fix, (build, presets) in cases.items():
+        for preset in presets:
+            yield pytest.param(fix, build, preset, id=f"{fix}-{preset}")
+
+
+@pytest.mark.parametrize("fix,build,preset", list(_resume_cases()))
+def test_resume_still_selects_a_checkpoint_after_each_preset(client, mgr, tmp_path, fix, build, preset):
+    from app.engine.components.checkpoints import select_resumable_checkpoint
+
+    job = _job(mgr, tmp_path)
+    run = build(tmp_path)
+    before = select_resumable_checkpoint(run)[0]
+    assert before is not None
+    extra = {"every_n": 2} if preset == "keep_every_nth" else {}
+    r = _apply(client, _rid(job), preset, _preview(client, _rid(job), preset, **extra), **extra)
+    assert r.status_code == 200, r.text
+    after = select_resumable_checkpoint(run)[0]
+    assert after is not None and after == before
+    if fix == "E":
+        assert after == ("checkpoint-000100", 100)
+    if fix.startswith("F_"):
+        # The trainer's own selection is untouched (it still names the newest
+        # save); cleanup keeps that unloadable save as a problem and keeps the
+        # newest save the trainer could really load.
+        from app.engine.components.checkpoints import CheckpointManager
+
+        assert (run / "checkpoint-000200").is_dir()
+        assert CheckpointManager(str(run)).load_checkpoint(str(run / "checkpoint-000100")).global_step == 100
+
+
+def test_routes_run_on_the_storage_executor(client, mgr, monkeypatch):
+    names = []
+    monkeypatch.setattr(service, "list_runs", lambda dataset=None, *, manager: names.append(
+        threading.current_thread().name) or [])
+    assert client.get("/api/storage/runs").status_code == 200
+    assert names and names[0].startswith("run-storage")
+
+
+def test_a_fifth_concurrent_scan_is_refused(client, mgr):
+    taken = 0
+    try:
+        for _ in range(4):
+            assert storage_routes._in_flight.acquire(blocking=False)
+            taken += 1
+        r = client.get("/api/storage/runs")
+        assert r.status_code == 503
+        assert r.json()["error_code"]
+    finally:
+        for _ in range(taken):
+            storage_routes._in_flight.release()
+
+
+def test_a_cancelled_request_keeps_its_slot_until_its_work_ends():
+    """The slot follows the executor work, not the coroutine awaiting it."""
+    entered, release = threading.Event(), threading.Event()
+
+    def parked():
+        entered.set()
+        release.wait(10)
+
+    async def scenario():
+        task = asyncio.ensure_future(storage_routes._run(parked))
+        while not entered.is_set():
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        taken = 0
+        try:
+            for _ in range(3):
+                assert storage_routes._in_flight.acquire(blocking=False)
+                taken += 1
+            with pytest.raises(HTTPException) as refused:
+                await storage_routes._run(lambda: None)
+            assert refused.value.status_code == 503
+        finally:
+            release.set()
+            for _ in range(taken):
+                storage_routes._in_flight.release()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        release.set()
+    deadline = time.monotonic() + 10
+    while storage_routes._in_flight._value < 4 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert storage_routes._in_flight._value == 4, "the slot never came back after the work ended"
+
+
+def test_cancelled_requests_still_queued_give_their_slots_back():
+    """Both workers busy: two more requests wait in the executor's queue and
+    are cancelled there; their work never runs, yet their slots return."""
+    started, release = threading.Semaphore(0), threading.Event()
+
+    def parked():
+        started.release()
+        release.wait(10)
+
+    async def scenario():
+        running = [asyncio.ensure_future(storage_routes._run(parked)) for _ in range(2)]
+        for _ in range(2):
+            while not started.acquire(blocking=False):
+                await asyncio.sleep(0.01)
+        queued = [asyncio.ensure_future(storage_routes._run(parked)) for _ in range(2)]
+        await asyncio.sleep(0.05)
+        for task in queued:
+            task.cancel()
+        await asyncio.gather(*queued, return_exceptions=True)
+        release.set()
+        await asyncio.gather(*running)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        release.set()
+    deadline = time.monotonic() + 10
+    while storage_routes._in_flight._value < 4 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert storage_routes._in_flight._value == 4, "a cancelled queued request kept its slot"
+
+
+def test_bad_requests_use_the_error_envelope(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path)
+    _fixture(tmp_path, FIX_B)
+    url = f"/api/storage/runs/{_rid(job)}/cleanup"
+    responses = {
+        404: client.get("/api/storage/runs/no-such-job"),
+        422: client.post(url, json={"preset": "keep_every_nth", "every_n": 1}),
+        400: client.post(url, json={"preset": "keep_final"}),
+    }
+    for status, r in responses.items():
+        assert r.status_code == status, r.text
+        assert r.json()["error_code"]
+    unknown = client.post(url, json={"preset": "keep_everything"})
+    assert unknown.status_code == 422 and unknown.json()["error_code"]
+
+
+def test_a_run_whose_folder_is_missing_answers_with_an_empty_plan(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path)
+    plan = _preview(client, _rid(job), "keep_final")
+    assert (plan["delete"], plan["bytes_freed"]) == ([], 0)
+
+
+def _rows(monkeypatch, *rows):
+    monkeypatch.setattr(JobHistoryRepository, "list_for_storage", lambda self: [dict(r) for r in rows])
+
+
+def _row_of(job, **extra):
+    return {"id": job.id, "status": job.status.value, "config": dict(job.config), "created_at": job.created_at,
+            "pid": None, "output_dir": None, "lora_files": [], "dataset_names": [], **extra}
+
+
+def test_one_job_on_two_folders_opens_each_by_run_id(client, mgr, tmp_path, monkeypatch):
+    job = _job(mgr, tmp_path, lora="run2")  # its config moved from run1 to run2
+    old = _fixture(tmp_path, [100])
+    new = tmp_path / "run2_dev"
+    _state(new, 200)
+    (new / "run2_000200.safetensors").write_bytes(b"x" * 100)
+    _rows(monkeypatch, _row_of(job, output_dir=str(old), lora_files=[str(old / "run1_000100.safetensors")]))
+    rows = _mine(client.get("/api/storage/runs").json(), job)
+    assert len({r["run_id"] for r in rows}) == 2
+    by_name = {r["run_name"]: r for r in rows}
+    assert by_name[RUN]["run_dir"] == str(old)
+    for name, expected in ((RUN, {"checkpoint-000100", "run1_000100.safetensors"}),
+                           ("run2_dev", {"checkpoint-000200", "run2_000200.safetensors"})):
+        detail = client.get(f"/api/storage/runs/{by_name[name]['run_id']}").json()
+        assert {i["name"] for i in detail["items"]} == expected
+
+
+def test_an_item_replaced_after_the_token_check_is_skipped(client, mgr, tmp_path, monkeypatch):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    plan = _preview(client, _rid(job), "keep_last")
+    real_remove = service.remove_tree_verified
+    replaced = []
+
+    def remove_then_replace(target):
+        result = real_remove(target)
+        if not replaced:
+            replaced.append(True)
+            shutil.rmtree(run / "checkpoint-000300")
+            (run / "checkpoint-000300").mkdir()
+            (run / "checkpoint-000300" / "new.txt").write_text("new")
+        return result
+
+    monkeypatch.setattr(service, "remove_tree_verified", remove_then_replace)
+    r = _apply(client, _rid(job), "keep_last", plan)
+    assert r.status_code == 200, r.text
+    res = {x["name"]: x for x in r.json()["results"]}
+    assert res["checkpoint-000300"]["deleted"] is False
+    assert "changed since the preview" in res["checkpoint-000300"]["error"]
+    assert (run / "checkpoint-000300" / "new.txt").is_file()
+
+
+def test_apply_checks_the_block_from_the_row(client, mgr, tmp_path, monkeypatch):
+    done = _job(mgr, tmp_path)
+    _fixture(tmp_path, FIX_B)
+    plan = _preview(client, _rid(done), "keep_last")
+    pending = dict(_row_of(done), id="row-only-job", status="pending")
+    _rows(monkeypatch, _row_of(done), pending)
+    before = _listing(tmp_path)
+    r = _apply(client, _rid(done), "keep_last", plan)
+    assert r.status_code == 409 and "is pending" in r.json()["detail"]
+    assert _listing(tmp_path) == before
+
+
+@pytest.mark.parametrize("field", ["output_dir", "lora_name", "definition_id"])
+def test_a_stored_null_naming_field_never_breaks_the_list_or_the_detail(client, mgr, tmp_path, monkeypatch, field):
+    """A row stored before the fields were checked lists like a config that
+    leaves the field out."""
+    job = _job(mgr, tmp_path)
+    _fixture(tmp_path, [100])
+    odd = dict(_row_of(job), id="row-only-odd", config={**job.config, field: None})
+    _rows(monkeypatch, _row_of(job), odd)
+    r = client.get("/api/storage/runs")
+    assert r.status_code == 200, r.text
+    mine = [x for x in r.json() if "row-only-odd" in {j["id"] for j in x["jobs"]}]
+    assert mine
+    for run in mine:
+        assert client.get(f"/api/storage/runs/{run['run_id']}").status_code == 200
+
+
+@pytest.mark.parametrize("preset", ["delete_all", "keep_last"])
+@pytest.mark.parametrize("lock", ["payload-check", "open"])
+def test_a_locked_older_state_folder_never_reaches_removal(client, mgr, tmp_path, monkeypatch, preset, lock):
+    """The newest save is intact, so the preview never read the older ones:
+    a lock in one is found right before its removal, and it stays whole."""
+    import builtins
+
+    from app.engine.components import checkpoints
+
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    plan = _preview(client, _rid(job), preset)
+    assert "checkpoint-000100" in {d["name"] for d in plan["delete"]}
+    locked = run / "checkpoint-000100"
+    if lock == "payload-check":
+        real_intact = checkpoints._checkpoint_content_intact
+
+        def intact(folder):
+            if Path(folder).name == locked.name:
+                raise PermissionError("optimizer.pt is locked")
+            return real_intact(folder)
+
+        monkeypatch.setattr(checkpoints, "_checkpoint_content_intact", intact)
+    else:
+        real_open = builtins.open
+
+        def guarded_open(file, *args, **kwargs):
+            if Path(os.fspath(file)) == locked / "pad.bin":
+                raise PermissionError("pad.bin is locked")
+            return real_open(file, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "open", guarded_open)
+    removed = []
+    real_remove = service.remove_tree_verified
+    monkeypatch.setattr(service, "remove_tree_verified", lambda t: removed.append(Path(t).name) or real_remove(t))
+    r = _apply(client, _rid(job), preset, plan)
+    assert r.status_code == 200, r.text
+    res = {x["name"]: x for x in r.json()["results"]}
+    assert res[locked.name]["deleted"] is False and "locked" in res[locked.name]["error"]
+    assert locked.name not in removed
+    assert _listing(locked) == [("pad.bin", 998), ("training_state.json", 2)]
+
+
+def test_the_list_reads_each_jobs_folders_once(client, mgr, tmp_path, monkeypatch):
+    """Which jobs act on which folder is worked out once per listing, not
+    once per run: the list stays linear in the job count."""
+    for n in range(1, 6):
+        _job(mgr, tmp_path, lora=f"run{n}")
+    refs = len(mgr.storage_job_refs())
+    real, calls = JobManager._folder_keys.__func__, []
+    monkeypatch.setattr(JobManager, "_folder_keys",
+                        classmethod(lambda cls, config: calls.append(1) or real(cls, config)))
+    r = client.get("/api/storage/runs")
+    assert r.status_code == 200, r.text
+    assert len(r.json()) >= 5
+    assert len(calls) <= refs, f"{len(calls)} folder reads for {refs} jobs"
+
+
+def test_a_save_in_use_is_removed_whole_or_not_at_all(client, mgr, tmp_path):
+    """A file another reader holds open can be read, but on Windows it can't
+    be deleted: the save is never left half removed."""
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    held = run / "checkpoint-000100"
+    before = _listing(held)
+    plan = _preview(client, _rid(job), "keep_last")
+    assert held.name in {d["name"] for d in plan["delete"]}
+    with open(held / "pad.bin", "rb"):
+        r = _apply(client, _rid(job), "keep_last", plan)
+    assert r.status_code == 200, r.text
+    res = {x["name"]: x for x in r.json()["results"]}
+    if res[held.name]["deleted"]:
+        assert not os.path.lexists(held)
+    else:
+        assert _listing(held) == before, res[held.name]
+    assert sorted(p.name for p in run.iterdir() if p.name.startswith(".")) == []
+
+
+def test_the_lock_check_never_reads_through_a_link(client, mgr, tmp_path, monkeypatch):
+    """A link found in a save before its removal stops it before any file of
+    the save is opened or its payloads are checked."""
+    import builtins
+
+    from app.engine.components import checkpoints
+
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    plan = _preview(client, _rid(job), "keep_last")
+    save = run / "checkpoint-000100"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.bin").write_bytes(b"x")
+    real_lstat, stamps = service._lstat, []
+
+    def lstat_then_link(path, fields):
+        """The second stamp of the save is the removal's own check: right
+        after it, a link appears inside (the save's own stamp unchanged)."""
+        result = real_lstat(path, fields)
+        if path is not None and Path(path) == save and fields == service.STAMP:
+            stamps.append(result)
+            if len(stamps) == 2:
+                st = save.stat()
+                make_link(LINK_DIR, save / "linked", outside)
+                os.utime(save, ns=(st.st_atime_ns, st.st_mtime_ns))
+        return result
+
+    monkeypatch.setattr(service, "_lstat", lstat_then_link)
+    checked, opened = [], []
+    real_intact, real_open = checkpoints._checkpoint_content_intact, builtins.open
+    monkeypatch.setattr(checkpoints, "_checkpoint_content_intact",
+                        lambda f: checked.append(Path(f).name) or real_intact(f))
+
+    def spy_open(file, *args, **kwargs):
+        opened.append(os.fspath(file))
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", spy_open)
+    r = _apply(client, _rid(job), "keep_last", plan)
+    monkeypatch.setattr(builtins, "open", real_open)
+    assert r.status_code == 200, r.text
+    res = {x["name"]: x for x in r.json()["results"]}
+    assert res[save.name]["deleted"] is False and "link" in res[save.name]["error"]
+    assert save.name not in checked
+    assert not [p for p in opened if str(save) in str(p) or str(outside) in str(p)]
+    assert (outside / "secret.bin").is_file()
+
+
+@pytest.mark.parametrize("proc", ["readable", "unreadable"])
+def test_a_stopped_resumers_live_trainer_blocks_the_apply(client, mgr, tmp_path, monkeypatch, proc):
+    """A stopped job of another run whose trainer survives still reads its
+    resume checkpoint here: the apply is refused and nothing is removed."""
+    done = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    plan = _preview(client, _rid(done), "delete_all")
+    resumer = mgr.create_job("flux/dev", {"output_dir": str(tmp_path), "lora_name": "run2", "definition_id": "flux/dev",
+                                          "resume_from_checkpoint": str(run / "checkpoint-000100")})
+    resumer.status, resumer.pid = JobStatus.STOPPED, 4242
+    info = ({"pid": 4242, "cmdline": ["python", "run_trainer.py", resumer.id], "status": "running", "create_time": None}
+            if proc == "readable" else
+            {"pid": 4242, "cmdline": None, "status": "running", "create_time": resumer.created_at + 1})
+    listing = [type("P", (), {"info": info})()]
+    monkeypatch.setattr(service, "scan_trainers", lambda: guards.scan_trainers(lambda attrs=None: iter(listing)))
+    removed = []
+    monkeypatch.setattr(service, "remove_tree_verified", lambda target: removed.append(target) or (True, None))
+    r = _apply(client, _rid(done), "delete_all", plan)
+    assert r.status_code == 409, r.text
+    assert removed == [] and (run / "checkpoint-000100").is_dir()
+
+
+@pytest.mark.parametrize("status", ["pending", "running", "paused"])
+def test_a_row_only_job_resuming_from_the_run_blocks_every_surface(client, mgr, tmp_path, monkeypatch, status):
+    """A job known only from its row, writing to another run while resuming
+    from this one, blocks the list, the detail, the preview and the apply."""
+    done = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    plan = _preview(client, _rid(done), "delete_all")
+    assert "checkpoint-000100" in {d["name"] for d in plan["delete"]}
+    resumer = {"id": "row-only-resumer", "status": status, "created_at": 1.0, "pid": None, "output_dir": None,
+               "config": {"output_dir": str(tmp_path), "lora_name": "run2", "definition_id": "flux/dev",
+                          "resume_from_checkpoint": str(run / "checkpoint-000100")},
+               "lora_files": [], "dataset_names": []}
+    _rows(monkeypatch, _row_of(done), resumer)
+    assert _mine(client.get("/api/storage/runs").json(), done)[0]["blocked"]
+    assert client.get(f"/api/storage/runs/{_rid(done)}").json()["blocked"]
+    assert _preview(client, _rid(done), "delete_all")["blocked"]
+    before = _listing(tmp_path)
+    r = _apply(client, _rid(done), "delete_all", plan)
+    assert r.status_code == 409 and f"is {status}" in r.json()["detail"]
+    assert _listing(tmp_path) == before
+
+
+def test_apply_refuses_a_wrong_confirm_or_token(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path)
+    _fixture(tmp_path, FIX_B)
+    plan = _preview(client, _rid(job), "keep_last")
+    other = _preview(client, _rid(job), "keep_weights_last_state")
+    names = [d["name"] for d in plan["delete"]]
+    url = f"/api/storage/runs/{_rid(job)}/cleanup"
+    before = _listing(tmp_path)
+    for confirm, token in ((names + ["run1_000500.safetensors"], plan["plan_token"]),
+                           (names[1:], plan["plan_token"]), (names, other["plan_token"])):
+        body = {"preset": "keep_last", "dry_run": False, "confirm_delete": confirm, "plan_token": token}
+        assert client.post(url, json=body).status_code == 409
+    assert _listing(tmp_path) == before
+
+
+def test_apply_after_the_folder_vanished_is_refused(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    plan = _preview(client, _rid(job), "keep_last")
+    shutil.rmtree(run)
+    assert _apply(client, _rid(job), "keep_last", plan).status_code == 409
+
+
+def test_an_unlistable_folder_is_refused_and_named(client, mgr, tmp_path, monkeypatch):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    real = os.scandir
+
+    def scandir(path="."):
+        if os.path.normcase(os.fspath(path)) == os.path.normcase(str(run)):
+            raise PermissionError(13, "Access is denied", os.fspath(path))
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    row = _mine(client.get("/api/storage/runs").json(), job)[0]
+    assert "Access is denied" in row["blocked"]
+    r = client.get(f"/api/storage/runs/{_rid(job)}")
+    assert r.status_code == 409 and "Access is denied" in r.json()["detail"]
+    r = client.post(f"/api/storage/runs/{_rid(job)}/cleanup", json={"preset": "keep_last"})
+    assert r.status_code == 409
+
+
+def test_every_n_belongs_to_its_preset(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path)
+    url = f"/api/storage/runs/{_rid(job)}/cleanup"
+    for body in ({"preset": "keep_every_nth"}, {"preset": "keep_last", "every_n": 2}):
+        r = client.post(url, json=body)
+        assert r.status_code == 422 and r.json()["error_code"], body
+
+
+def test_a_resume_target_set_before_the_hold_is_kept(client, mgr, tmp_path, monkeypatch):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    other = _job(mgr, tmp_path, lora="run2")
+    plan = _preview(client, _rid(job), "keep_last")
+    assert "checkpoint-000100" in {d["name"] for d in plan["delete"]}
+    real_hold = mgr.hold_run_folder
+
+    def hold_after_a_resume_is_set(*args, **kwargs):
+        other.config["resume_from_checkpoint"] = str(run / "checkpoint-000100")
+        return real_hold(*args, **kwargs)
+
+    monkeypatch.setattr(mgr, "hold_run_folder", hold_after_a_resume_is_set)
+    r = _apply(client, _rid(job), "keep_last", plan)
+    assert r.status_code == 409, r.text
+    assert (run / "checkpoint-000100").is_dir()
+
+
+def test_detail_and_preview_carry_an_items_problem(client, mgr, tmp_path, monkeypatch):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    real = os.scandir
+    locked = os.path.normcase(str(run / "checkpoint-000200"))
+
+    def scandir(path="."):
+        if os.path.normcase(os.fspath(path)) == locked:
+            raise PermissionError(13, "Access is denied", os.fspath(path))
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    items = {i["name"]: i for i in client.get(f"/api/storage/runs/{_rid(job)}").json()["items"]}
+    assert items["checkpoint-000200"]["problem"].startswith("unreadable:")
+    assert items["checkpoint-000200"]["bytes"] == 0
+    keep = {k["name"]: k["reason"] for k in _preview(client, _rid(job), "delete_all")["keep"]}
+    assert keep["checkpoint-000200"].startswith("unreadable:")
+
+
+def test_delete_all_keeps_a_state_folder_whose_check_hit_a_lock(client, mgr, tmp_path, monkeypatch):
+    import app.engine.components.checkpoints as ckpt
+
+    job = _job(mgr, tmp_path)
+    _fixture(tmp_path, FIX_B)
+    real = ckpt._checkpoint_content_intact
+
+    def check(folder):
+        if Path(folder).name == "checkpoint-000500":
+            raise PermissionError(13, "locked", folder)
+        return real(folder)
+
+    monkeypatch.setattr(ckpt, "_checkpoint_content_intact", check)
+    detail = client.get(f"/api/storage/runs/{_rid(job)}").json()
+    items = {i["name"]: i for i in detail["items"]}
+    assert items["checkpoint-000500"]["problem"] and items["checkpoint-000500"]["resume"] is False
+    assert items["checkpoint-000400"]["resume"] is True
+    plan = _preview(client, _rid(job), "delete_all")
+    assert "checkpoint-000500" not in {d["name"] for d in plan["delete"]}
+
+
+def test_a_locked_state_folder_a_job_resumes_from_stays_a_problem(client, mgr, tmp_path, monkeypatch):
+    import app.engine.components.checkpoints as ckpt
+
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    referrer = _job(mgr, tmp_path, lora="run2")
+    referrer.config["resume_from_checkpoint"] = str(run / "checkpoint-000500")
+    real = ckpt._checkpoint_content_intact
+
+    def check(folder):
+        if Path(folder).name == "checkpoint-000500":
+            raise PermissionError(13, "locked", folder)
+        return real(folder)
+
+    monkeypatch.setattr(ckpt, "_checkpoint_content_intact", check)
+    items = {i["name"]: i for i in client.get(f"/api/storage/runs/{_rid(job)}").json()["items"]}
+    assert items["checkpoint-000500"]["problem"].startswith("unreadable:")
+    plan = _preview(client, _rid(job), "delete_all")
+    assert "checkpoint-000500" not in {d["name"] for d in plan["delete"]}
+    _apply(client, _rid(job), "delete_all", plan)
+    assert (run / "checkpoint-000500").is_dir()
+
+
+def _deny_state_read(monkeypatch, folder: Path) -> None:
+    """``training_state.json`` of ``folder`` lists and stats, but can't be read."""
+    real = Path.read_text
+    denied = os.path.normcase(str(folder / "training_state.json"))
+
+    def read_text(self, *args, **kwargs):
+        if os.path.normcase(str(self)) == denied:
+            raise PermissionError(13, "Access is denied", str(self))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+
+
+def test_a_state_record_that_cant_be_read_keeps_its_folder(client, mgr, tmp_path, monkeypatch):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    _deny_state_read(monkeypatch, run / "checkpoint-000100")
+    items = {i["name"]: i for i in client.get(f"/api/storage/runs/{_rid(job)}").json()["items"]}
+    assert items["checkpoint-000100"]["problem"].startswith("unreadable:")
+    plan = _preview(client, _rid(job), "delete_all")
+    assert "checkpoint-000100" not in {d["name"] for d in plan["delete"]}
+    _apply(client, _rid(job), "delete_all", plan)
+    assert (run / "checkpoint-000100" / "training_state.json").is_file()
+
+
+def test_a_state_record_denied_after_the_preview_is_not_deleted(client, mgr, tmp_path, monkeypatch):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    plan = _preview(client, _rid(job), "keep_last")
+    real_hold = mgr.hold_run_folder
+
+    def deny_under_the_hold(*args, **kwargs):
+        _deny_state_read(monkeypatch, run / "checkpoint-000100")
+        return real_hold(*args, **kwargs)
+
+    monkeypatch.setattr(mgr, "hold_run_folder", deny_under_the_hold)
+    r = _apply(client, _rid(job), "keep_last", plan)
+    assert r.status_code in (200, 409), r.text
+    assert (run / "checkpoint-000100" / "training_state.json").is_file()
+
+
+def test_a_read_error_at_the_last_look_refuses_the_delete(client, mgr, tmp_path, monkeypatch):
+    from app.core.run_storage.inventory import TreeSize
+
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    plan = _preview(client, _rid(job), "keep_last")
+    real = service.tree_bytes
+    monkeypatch.setattr(service, "tree_bytes", lambda path: TreeSize(0, False, "denied")
+                        if Path(path).name == "checkpoint-000100" else real(path))
+    res = {x["name"]: x for x in _apply(client, _rid(job), "keep_last", plan).json()["results"]}
+    assert res["checkpoint-000100"]["deleted"] is False and "denied" in res["checkpoint-000100"]["error"]
+    assert (run / "checkpoint-000100").is_dir()
+
+
+def _trained(folder: Path, lora: str, *datasets: str) -> None:
+    config = {"lora_name": lora, "datasets": [{"dataset_name": d} for d in datasets]}
+    (folder / "training_state.json").write_text(json.dumps({"global_step": 100, "config": config}))
+
+
+def test_a_run_is_filtered_by_the_dataset_it_was_trained_on(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path, datasets=("B",))  # the config was edited after the training on A
+    run = _fixture(tmp_path, [100])
+    _trained(run / "checkpoint-000100", "run1", "A")
+    assert _mine(client.get("/api/storage/runs", params={"dataset": "A"}).json(), job)
+    assert not _mine(client.get("/api/storage/runs", params={"dataset": "B"}).json(), job)
+
+
+def test_recorded_prefixes_reach_the_row_detail_and_apply(client, mgr, tmp_path, monkeypatch):
+    job = _job(mgr, tmp_path, lora="run2")
+    run = tmp_path / RUN
+    _state(run, 100)
+    _trained(run / "checkpoint-000100", "run1")
+    for name in ("run1_000100_high_noise.safetensors", "run1_000100_low_noise.safetensors"):
+        (run / name).write_bytes(b"x" * 100)
+    _rows(monkeypatch, _row_of(job, output_dir=str(run)))
+    row = next(r for r in _mine(client.get("/api/storage/runs").json(), job) if r["run_name"] == RUN)
+    assert (row["state_count"], row["weights_count"]) == (1, 2)
+    detail = client.get(f"/api/storage/runs/{row['run_id']}").json()
+    assert len(detail["items"]) == 3
+    plan = _preview(client, row["run_id"], "delete_all")
+    r = _apply(client, row["run_id"], "delete_all", plan)
+    assert r.status_code == 200 and all(x["deleted"] for x in r.json()["results"]), r.text
+    assert sorted(p.name for p in run.iterdir()) == []
+
+
+TRAINER_FOLDERS = ("lora_sdxl_base_1.0", "untitled_sdxl_base_1.0")
+
+
+def test_a_pending_job_without_naming_fields_blocks_the_trainers_folder(client, mgr, tmp_path):
+    # The trainer fills a missing lora_name and definition_id with its own
+    # defaults: its checkpoints and its log go to these folders.
+    pending = mgr.create_job("flux/dev", {"output_dir": str(tmp_path)})
+    assert pending.status == JobStatus.PENDING
+    for name in TRAINER_FOLDERS:
+        _state(tmp_path / name, 100)
+        _state(tmp_path / name, 200)
+    rows = {r["run_name"]: r for r in _mine(client.get("/api/storage/runs").json(), pending)}
+    for name in TRAINER_FOLDERS:
+        assert rows[name]["exists"] and "pending" in rows[name]["blocked"], rows.keys()
+        plan = _preview(client, rows[name]["run_id"], "keep_last")
+        assert [d["name"] for d in plan["delete"]] == ["checkpoint-000100"]
+        before = _listing(tmp_path)
+        r = _apply(client, rows[name]["run_id"], "keep_last", plan)
+        assert r.status_code == 409 and "pending" in r.json()["detail"], r.text
+        assert _listing(tmp_path) == before
+
+
+def test_an_unreadable_active_config_blocks_every_surface(client, mgr, tmp_path, monkeypatch):
+    job = _job(mgr, tmp_path)
+    _fixture(tmp_path, FIX_B)
+    broken = {"id": "broken-job", "status": "pending", "config": "{not json", "created_at": 9.0,
+              "pid": None, "output_dir": None, "lora_files": [], "dataset_names": []}
+    plan = _preview(client, _rid(job), "keep_last")
+    _rows(monkeypatch, _row_of(job), broken)
+    assert "broken-job" in _mine(client.get("/api/storage/runs").json(), job)[0]["blocked"]
+    assert "broken-job" in client.get(f"/api/storage/runs/{_rid(job)}").json()["blocked"]
+    assert "broken-job" in _preview(client, _rid(job), "keep_last")["blocked"]
+    r = _apply(client, _rid(job), "keep_last", plan)
+    assert r.status_code == 409 and "broken-job" in r.json()["detail"]

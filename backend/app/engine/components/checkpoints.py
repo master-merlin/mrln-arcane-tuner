@@ -251,7 +251,8 @@ def resolve_lora_name(config: dict[str, Any]) -> str:
     """
     import re
 
-    raw = config.get("lora_name", "lora")
+    raw = config.get("lora_name")
+    raw = "lora" if raw is None else str(raw)  # a stored null reads as left out
 
     def _replacer(match: re.Match) -> str:  # type: ignore[type-arg]
         key = match.group(1)

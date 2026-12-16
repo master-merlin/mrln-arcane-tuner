@@ -9,7 +9,7 @@ says so, and the destructive ones ask you to confirm.
 This guide covers the two screens that make up the Datasets tab (the
 **Library**, where every dataset lives, and the **Workspace**, where you work
 on one dataset at a time) and the modals reachable from both — captioning,
-masking, cache administration, the Analyze panel, and the confirm dialogs
+masking, storage (latent cache and training checkpoints), the Analyze panel, and the confirm dialogs
 that guard anything permanent.
 
 ## What you can actually do with it
@@ -42,8 +42,8 @@ that guard anything permanent.
 
 Opens at `/datasets` (the app's default route). The header shows **Dataset
 Library** in Global scope, or **Project — Datasets** inside a project scope,
-plus the dataset count and image count for the active scope, **Rescan**
-/ **Import Dataset** / **New Dataset** buttons and, when the library needs it,
+plus the dataset count and image count for the active scope, **Storage**
+/ **Rescan** / **Import Dataset** / **New Dataset** buttons and, when the library needs it,
 a **Repair cache** banner (see "Thumbnail cache repair" below). There is no
 density control here — density only applies to the Workspace Browse grid
 (below), one dataset at a time.
@@ -108,7 +108,7 @@ Hovering a card reveals its action row:
 | **Edit metadata** | Opens the dataset form (name, category, trigger word, tags, description, notes) pre-filled. |
 | **Rescan files** | Opens the Rescan modal (incremental or full). |
 | **Analyze dataset** | Opens the Analyze modal — distributions, near-duplicates, per-file table, Harmonize, Crop all. |
-| **Cache administration** | Opens the Cache modal. Disabled ("No cache data") when the dataset has never been cached. |
+| **Storage** | Opens the Storage modal for this dataset: on the latent cache when it has one, else on its training checkpoints. |
 | **Download as zip** | Streams a plain zip of the dataset's files. |
 | **Export (portable zip + metadata)** | One click, no picker — downloads the dataset's own portable archive (see "Move on" below). |
 | **Upload images to this dataset** | Adds files to the existing dataset (matches the same import path as drag-and-drop). |
@@ -528,15 +528,18 @@ Two modes:
   captions, masks and HPS scores.
 - **Full Rescan** — recomputes media hashes, HPS and metadata from scratch.
   It does not delete the training cache (latents / text embeddings) — use
-  **Cache administration** below if you want that space back. Captions and
+  **Storage** below if you want that space back. Captions and
   mask files are never deleted by either mode. Full Rescan can take several
   minutes on a large dataset and runs as a background task — closing the
   modal does not cancel it.
 
-### Cache administration
+### Storage
 
-Opened via the **Cache** button/action (disabled when the dataset has no
-cache yet).
+Opened from a dataset card's **Storage** action (scoped to that dataset) or
+from the **Storage** button in the Datasets header (every dataset and every
+training run). It has two sections.
+
+**Latent cache**
 
 ![Cache administration — per model / version / type breakdown](images/cache-admin-modal.png)
 
@@ -545,7 +548,57 @@ Shows disk usage broken down by **model → version → cache type**
 te2, etc.), so you can clear exactly the version or type you no longer need
 instead of wiping the whole `.cache/` folder. Every purge is behind its own
 confirm dialog and cannot be undone — the cache rebuilds automatically the
-next time a training run prepares this dataset, just not for free.
+next time a training run prepares this dataset, just not for free. Opened
+from the header, it first asks which cached dataset to show.
+
+**Checkpoints**
+
+Lists the training run folders (`{output folder}/{LoRA name}_{model}`; several
+jobs that use the same name share one folder), each with its full path and the
+ids of its jobs, so two runs of one name under different output folders stay
+apart. Opened from a card, it shows the runs trained on that dataset: the
+datasets each run's saved resume states recorded, or, where none can be read,
+the datasets its jobs were created with. Open a run to see its resume states
+(`checkpoint-NNNNNN`, `final`) and the LoRA weights saved at each step
+(`{name}_NNNNNN.safetensors`; a two-expert model such as Wan 2.2 saves a
+`{name}_NNNNNN_high_noise.safetensors` and a `…_low_noise.safetensors` pair,
+which go or stay together), with sizes, the validation score nearest each step
+where the run measured one, and a **resume** mark on the state a resume would
+use. An entry that can't be read shows why; it is never deleted.
+
+Pick a preset and press **Preview** to see what it would delete and how much
+it frees; nothing is touched until you press **Delete** and confirm:
+
+| Preset | Keeps |
+| --- | --- |
+| Keep only the last checkpoint | The newest save (its state and its weights): `final` when the run finished. |
+| Keep all weights, only the last resume state | Every step's weights; only the newest resume state. |
+| Keep final only | `final` and the final weights; the `checkpoint-NNNNNN` copy of the last step goes too. Offered only when the run finished. |
+| Delete all checkpoints | Nothing: every resume state and every step's weights go. |
+| Keep every Nth checkpoint | Every Nth save (N from 2 to 1000) and the newest one. |
+| Keep the best by validation score | The save with the lowest validation loss at or before its step. Shown only for runs that measured validation. |
+
+Every preset except **Delete all** also keeps `final`, the newest state a
+resume can use, and any state a job was resumed from. Samples, logs, the
+validation history and the job records are never deleted here.
+
+A run folder can't be cleaned while one of its jobs is pending, running or
+paused, while a trainer process of one of its jobs may still be alive, or
+while an active job's settings can't be read; the run shows why. A job whose
+settings leave out the LoRA name or the model counts for every folder the
+trainer may fill them in with (`lora_…`, `untitled_…`, `…_sdxl_base_1.0`). While a
+cleanup runs on a folder, no job can start on it, be created or edited onto
+it, resume from it or delete its files.
+
+The confirm names the folder, the number of items and the space freed. On
+**Delete** the server reads the jobs and the folder again and recomputes the
+plan: if the items it would delete differ from the preview (a new checkpoint
+was saved, a job now resumes from one of them, a job moved away), or any of
+them is no longer the same file (its identity or change time differs), the
+delete is refused or that item is skipped: preview again. A change to an item
+the preview keeps does not refuse the delete. A file that is locked (for
+example by an antivirus scan) is reported by name and the rest still go.
+Links inside a run folder are never followed, sized or deleted.
 
 ### Mass caption
 
@@ -748,18 +801,20 @@ all (resizes to the bucket target) — in that order, since Harmonize's
 canonical names are what the crop-target lookup and Analyze's Files tab key
 off afterward.
 
-**Clear disk space without losing work.** Cache administration → clear the
+**Clear disk space without losing work.** Storage → Latent cache → clear the
 specific model/version/type you no longer train against. Captions and masks
 are never touched by a cache purge; only the trainer's derived latents/text
-embeddings are, and they regenerate automatically.
+embeddings are, and they regenerate automatically. Storage → Checkpoints →
+**Keep all weights, only the last resume state** frees the large resume
+states of finished runs while keeping every LoRA you might still compare.
 
 ## What survives an update
 
 Captions, masks, tags, categories, trigger words, notes, dataset version
 numbers and pinned covers are stored in the app's own database and dataset
 folders — an app update never touches them. A **Full Rescan** recomputes
-media metadata but does not purge the training cache; use Cache
-administration for that. Neither rescan mode drops captions or masks.
+media metadata but does not purge the training cache; use Storage
+for that. Neither rescan mode drops captions or masks.
 
 ## Where things live
 

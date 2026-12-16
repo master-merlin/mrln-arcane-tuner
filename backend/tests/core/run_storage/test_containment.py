@@ -9,6 +9,8 @@ import pytest
 from app.core.job_manager import JobManager
 from app.core.run_storage import cleanup
 from app.core.run_storage.cleanup import remove_file_verified, remove_tree_verified
+from app.core.run_storage.inventory import real_child
+from tests.support.failing_resolve import resolve_failing_at
 from tests.support.links import make_link
 
 BACKEND_ROOT = Path(__file__).resolve().parents[3]
@@ -215,9 +217,7 @@ def test_an_unreadable_job_folder_is_not_reported_absent(tmp_path, monkeypatch):
 
 def _real(path: str, parent: str):
     """The path ``real_child`` returns; its refusal must then name a reason."""
-    from app.core.run_storage.inventory import real_child
-
-    real, refusal = real_child(path, parent)
+    real,refusal = real_child(path, parent)
     assert (real is None) is (refusal is not None), (real, refusal)
     return real
 
@@ -230,21 +230,18 @@ def _run_and_sibling(tmp_path):
 
 
 def test_real_child_returns_the_real_path_of_a_direct_child_folder(tmp_path):
-
     run = _run_and_sibling(tmp_path)
     expected = (tmp_path / "run" / "checkpoint-000100").resolve()
     assert _real(str(run / "checkpoint-000100"), str(run)) == expected
 
 
 def test_real_child_refuses_a_literal_dotdot_into_a_sibling(tmp_path):
-
     run = _run_and_sibling(tmp_path)
     escaping = str(run) + os.sep + os.path.join("..", "run2", "checkpoint-000100")
     assert _real(escaping, str(run)) is None
 
 
 def test_real_child_refuses_a_grandchild_the_parent_itself_and_missing_paths(tmp_path):
-
     run = _run_and_sibling(tmp_path)
     (run / "a" / "b").mkdir(parents=True)
     assert _real(str(run / "a" / "b"), str(run)) is None
@@ -255,7 +252,6 @@ def test_real_child_refuses_a_grandchild_the_parent_itself_and_missing_paths(tmp
 
 @pytest.mark.parametrize("kind", ["symlink_dir", "junction"])
 def test_real_child_refuses_a_child_linked_into_a_sibling(tmp_path, kind):
-
     run = _run_and_sibling(tmp_path)
     make_link(kind, run / "checkpoint-000200", tmp_path / "run2" / "checkpoint-000100")
     assert _real(str(run / "checkpoint-000200"), str(run)) is None
@@ -263,7 +259,6 @@ def test_real_child_refuses_a_child_linked_into_a_sibling(tmp_path, kind):
 
 @pytest.mark.parametrize("kind", ["symlink_dir", "junction"])
 def test_real_child_refuses_a_child_linked_inside_its_own_parent(tmp_path, kind):
-
     run = _run_and_sibling(tmp_path)
     make_link(kind, run / "checkpoint-000200", run / "checkpoint-000100")
     assert _real(str(run / "checkpoint-000200"), str(run)) is None
@@ -271,7 +266,6 @@ def test_real_child_refuses_a_child_linked_inside_its_own_parent(tmp_path, kind)
 
 @pytest.mark.parametrize("kind", ["symlink_dir", "junction"])
 def test_real_child_returns_the_target_side_path_under_a_linked_parent(tmp_path, kind):
-
     (tmp_path / "real" / "run" / "checkpoint-000100").mkdir(parents=True)
     make_link(kind, tmp_path / "out", tmp_path / "real")
     run = tmp_path / "out" / "run"
@@ -303,8 +297,7 @@ def test_real_child_agrees_with_a_lexical_model_on_generated_paths(tmp_path):
     one; the expected value uses no path resolver at all."""
     import random
 
-
-    run = tmp_path / "d1" / "d2" / "d3" / "d4" / "run"
+    run =tmp_path / "d1" / "d2" / "d3" / "d4" / "run"
     run.mkdir(parents=True)
     rng = random.Random(263)
     names = ("checkpoint-000100", "..", ".", "run2", "a")
@@ -330,19 +323,10 @@ def test_real_child_agrees_with_a_lexical_model_on_generated_paths(tmp_path):
 ])
 @pytest.mark.parametrize("failing", ["path", "parent"])
 def test_real_child_names_the_resolution_error_of_either_side(tmp_path, monkeypatch, exc, failing):
-    from app.core.run_storage.inventory import real_child
-
     run = _run_and_sibling(tmp_path)
     child = run / "checkpoint-000100"
     broken = child if failing == "path" else run
-    resolve = Path.resolve
-
-    def failing_resolve(self, strict=False):
-        if self == broken:
-            raise exc
-        return resolve(self, strict=strict)
-
-    monkeypatch.setattr(Path, "resolve", failing_resolve)
+    monkeypatch.setattr(Path, "resolve", resolve_failing_at(broken, exc))
     real, refusal = real_child(str(child), str(run))
     assert real is None
     assert type(exc).__name__ in refusal and str(exc) in refusal

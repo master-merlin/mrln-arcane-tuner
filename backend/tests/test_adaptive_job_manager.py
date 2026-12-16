@@ -26,6 +26,7 @@ from unittest.mock import MagicMock, patch
 
 from app.core.job import JobStatus
 from app.core.job_manager import JobManager
+from tests.support.failing_resolve import resolve_failing_at
 
 
 def _make_config(**overrides) -> dict:
@@ -384,16 +385,9 @@ def test_restart_for_rebuild_fails_the_job_when_the_checkpoint_cannot_be_resolve
     mgr, job, _ = jm_job
     run_dir, ckpt = _run_with_checkpoint(mgr, tmp_path)
     broken = Path(ckpt if failing == "checkpoint" else run_dir)
-    resolve = Path.resolve
-
-    def failing_resolve(self, strict=False):
-        if self == broken:
-            raise exc
-        return resolve(self, strict=strict)
-
     with patch.object(mgr, "_get_job_output_dir", return_value=run_dir), \
             patch.object(mgr, "restart_job") as restart:
-        with patch.object(Path, "resolve", failing_resolve):
+        with patch.object(Path, "resolve", resolve_failing_at(broken, exc)):
             mgr._restart_for_rebuild(job.id, _REBUILD)
     _assert_escape_rejected(job, restart)
     assert f"{type(exc).__name__}: {exc}" in job.error

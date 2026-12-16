@@ -19,6 +19,8 @@ import pytest
 BACKEND = Path(__file__).resolve().parents[1]
 ALLOWED = frozenset({"tests/support/trainer_module.py"})
 _SKIPPED_DIRS = {"venv", "__pycache__", "node_modules"}
+# First-party code only, as test_no_discarded_subprocess_output scopes it (plus tests/).
+_FIRST_PARTY_DIRS = ("app", "scripts", "tests")
 # ``backend/conftest.py`` puts ``backend`` on sys.path, so both names load the same file.
 _NAMES = {"run_trainer", "backend.run_trainer"}
 
@@ -54,20 +56,25 @@ def _imports_the_trainer_module(source: str) -> bool:
 
 
 def _python_files(root: Path) -> tuple[list[str], list[str]]:
-    """Every ``.py`` under ``root`` (no venv, caches or dot folders), as sorted
-    posix paths relative to ``root``, and every folder the walk could not read
-    (never skipped in silence)."""
-    found: list[str] = []
+    """Every first-party ``.py`` under ``root``: its top-level files and those
+    under ``app/``, ``scripts/`` and ``tests/`` (no venv, caches or dot folders;
+    never user data such as datasets or outputs), as sorted posix paths relative
+    to ``root``, and every folder the walk could not read (never skipped in
+    silence)."""
+    found: list[str] = [p.name for p in root.glob("*.py") if p.is_file()]
     unreadable: list[str] = []
 
     def note(error: OSError) -> None:
         where = Path(error.filename) if error.filename else root
         unreadable.append(where.relative_to(root).as_posix() + "/")
 
-    for folder, dirs, names in os.walk(root, onerror=note):
-        dirs[:] = [d for d in dirs if d not in _SKIPPED_DIRS and not d.startswith(".")]
-        found.extend(Path(folder, n).relative_to(root).as_posix()
-                     for n in names if n.endswith(".py"))
+    for top in _FIRST_PARTY_DIRS:
+        if not (root / top).is_dir():
+            continue
+        for folder, dirs, names in os.walk(root / top, onerror=note):
+            dirs[:] = [d for d in dirs if d not in _SKIPPED_DIRS and not d.startswith(".")]
+            found.extend(Path(folder, n).relative_to(root).as_posix()
+                         for n in names if n.endswith(".py"))
     return sorted(found), sorted(unreadable)
 
 
@@ -116,21 +123,26 @@ def test_the_matcher_flags_every_spelling_of_the_trainer_module():
 
 def test_the_scan_finds_offenders_through_file_discovery(tmp_path, monkeypatch):
     """Positive control through the same discovery the real scan uses: a raw
-    import, a broken file and an unreadable folder are each reported."""
+    import, a broken file and an unreadable folder are each reported; user data
+    outside the first-party folders is never read."""
     files = {
-        "pkg/raw.py": "import run_trainer\n",
-        "pkg/qual.py": "from backend import run_trainer as trainer\n",
-        "pkg/dyn.py": 'import importlib\nimportlib.import_module(name="backend.run_trainer")\n',
-        "pkg/broken.py": "def (\n",
-        "pkg/literal.py": 'SCRIPT = "import run_trainer"\n',
-        "locked/hidden.py": "import run_trainer\n",
+        "app/pkg/raw.py": "import run_trainer\n",
+        "app/pkg/qual.py": "from backend import run_trainer as trainer\n",
+        "app/pkg/dyn.py": 'import importlib\nimportlib.import_module(name="backend.run_trainer")\n',
+        "app/pkg/broken.py": "def (\n",
+        "app/pkg/literal.py": 'SCRIPT = "import run_trainer"\n',
+        "app/locked/hidden.py": "import run_trainer\n",
+        "app/venv/lib/x.py": "import run_trainer\n",
+        "scripts/tool.py": "import run_trainer\n",
         "tests/support/trainer_module.py": "import run_trainer\n",
-        "venv/lib/x.py": "import run_trainer\n",
+        "top.py": "import run_trainer\n",
+        "datasets/user/x.py": "import run_trainer\n",
+        "outputs/run/x.py": "import run_trainer\n",
     }
     for rel, source in files.items():
         (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / rel).write_text(source, encoding="utf-8")
-    locked = tmp_path / "locked"
+    locked = tmp_path / "app" / "locked"
     scandir = os.scandir
 
     def refusing_scandir(path="."):
@@ -140,7 +152,8 @@ def test_the_scan_finds_offenders_through_file_discovery(tmp_path, monkeypatch):
 
     monkeypatch.setattr(os, "scandir", refusing_scandir)
     assert _offenders(tmp_path, {"tests/support/trainer_module.py"}) == [
-        "locked/", "pkg/broken.py", "pkg/dyn.py", "pkg/qual.py", "pkg/raw.py",
+        "app/locked/", "app/pkg/broken.py", "app/pkg/dyn.py", "app/pkg/qual.py",
+        "app/pkg/raw.py", "scripts/tool.py", "top.py",
     ]
 
 

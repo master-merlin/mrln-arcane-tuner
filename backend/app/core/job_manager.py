@@ -2113,6 +2113,8 @@ class JobManager:
                     (job.finished_at if job else row.get("finished_at")) or None,
                     (job.started_at if job else None, row.get("started_at")),
                 ),
+                # Read once here, not once per run checked against.
+                folder_keys=frozenset(self._folder_keys(config)) if isinstance(config, dict) else frozenset(),
             ))
         return refs
 
@@ -2170,9 +2172,14 @@ class JobManager:
         key = run_key(run.run_dir)
         for ref in refs:
             active = self._ref_active(ref)
-            if active and ref.config_error is None and key in self._folder_keys(ref.config):
+            if active and ref.config_error is None and key in self._ref_keys(ref):
                 return active
         return None
+
+    @classmethod
+    def _ref_keys(cls, ref: JobRef) -> frozenset[str]:
+        """``_folder_keys`` of the ref's config, as ``storage_job_refs`` read them."""
+        return ref.folder_keys if ref.folder_keys is not None else frozenset(cls._folder_keys(ref.config))
 
     @classmethod
     def _folder_keys(cls, config: dict) -> set[str]:
@@ -2202,7 +2209,7 @@ class JobManager:
         own = {r.id for r in run.jobs}
         others = [
             r for r in (self.storage_job_refs() if refs is None else refs)
-            if r.id not in own and (r.config_error is not None or key in self._folder_keys(r.config))
+            if r.id not in own and (r.config_error is not None or key in self._ref_keys(r))
         ]
         return [*run.jobs, *others]
 
@@ -2211,14 +2218,22 @@ class JobManager:
 
         That trainer runs the config it was launched with, and the storage
         guards read the folders it acts on (``_folder_keys``) from the job's
-        config: an edit would hide them. Failing to look is never "gone".
+        config: an edit would hide them. Only the job's recorded pids are
+        looked at (a launch records its pid). Failing to look is never "gone".
         """
+        from app.core.db.repositories.job_repo import JobHistoryRepository
         from app.core.run_storage import guards
 
-        ref = next((r for r in self.storage_job_refs() if r.id == job_id), None)
-        pids = ref.pids if ref else ()
-        lifetime = (ref.created_at or None, ref.finished_at) if ref else (None, None)
-        return live_trainer_reason(guards.scan_trainers(), [job_id], pids, dict.fromkeys(pids, lifetime))
+        job, row = self.get_job(job_id), JobHistoryRepository().get_by_id(job_id) or {}
+        pids = tuple(dict.fromkeys(p for p in (job.pid if job else None, row.get("pid")) if p))
+        lifetime = (
+            float((job.created_at if job else row.get("created_at")) or 0.0) or None,
+            attempt_finish(
+                (job.finished_at if job else row.get("finished_at")) or None,
+                (job.started_at if job else None, row.get("started_at")),
+            ),
+        )
+        return live_trainer_reason(guards.trainers_of(pids), [job_id], pids, dict.fromkeys(pids, lifetime))
 
     def run_folder_block(self, run: RunFolder, trainers: Trainers, refs: list[JobRef] | None = None) -> str | None:
         """Why the run folder must not be cleaned now, or None.

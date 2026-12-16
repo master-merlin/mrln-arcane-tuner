@@ -235,7 +235,8 @@ def test_an_edit_never_hides_what_a_surviving_trainer_was_launched_with(tmp_path
         "gone": [],
     }[trainer]
     listing = _failing if procs is None else _listing(*procs)
-    monkeypatch.setattr(guards, "scan_trainers", lambda: scan_trainers(listing))
+    looked = []
+    monkeypatch.setattr(guards, "trainers_of", lambda pids: looked.append(tuple(pids)) or scan_trainers(listing))
     edited = _config(tmp_path, "run3")
     if trainer == "gone":
         mgr.update_job_config(resumer.id, edited)
@@ -243,9 +244,30 @@ def test_an_edit_never_hides_what_a_surviving_trainer_was_launched_with(tmp_path
         return
     with pytest.raises(ValueError, match="trainer|process"):
         mgr.update_job_config(resumer.id, edited)
+    assert looked == [(4242,)]  # the job's own pid only, never the whole process table
     assert resumer.config["resume_from_checkpoint"] == str(source)
     trainers = scan_trainers(listing)
     assert mgr.run_folder_block(_run_of(mgr, owner.id), trainers)
+
+
+def test_trainers_of_looks_at_the_given_pids_only():
+    import subprocess
+    import sys
+
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "run_trainer", "J-edit"])
+    try:
+        gone = subprocess.Popen([sys.executable, "-c", "pass"])
+        gone.wait(30)
+        from app.core.run_storage.guards import trainers_of
+
+        trainers = trainers_of([child.pid, gone.pid])
+        assert trainers.error is None
+        assert [pid for pid, _ in trainers.cmdlines] == [child.pid]
+        assert live_trainer_reason(trainers, ["J-edit"], [child.pid, gone.pid])
+        assert trainers_of([]) == Trainers((), frozenset(), None, {})
+    finally:
+        child.kill()
+        child.wait(30)
 
 
 def _held_setup(tmp_path):

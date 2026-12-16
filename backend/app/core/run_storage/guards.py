@@ -59,6 +59,25 @@ def scan_trainers(process_iter: Callable | None = None) -> Trainers:
     return Trainers(tuple(cmdlines), frozenset(unreadable), None, started)
 
 
+def trainers_of(pids: Collection[int]) -> Trainers:
+    """``scan_trainers`` looking at ``pids`` only: one process each, not the
+    whole table (a full scan can take seconds on Windows). A pid that is gone
+    is left out; one whose details are denied is unreadable."""
+
+    def listing(attrs):  # noqa: ANN001, ANN202
+        import psutil
+
+        for pid in pids:
+            try:
+                proc = psutil.Process(pid)
+                proc.info = proc.as_dict(attrs, ad_value=None)
+            except psutil.NoSuchProcess:
+                continue
+            yield proc
+
+    return scan_trainers(listing)
+
+
 def attempt_finish(finished: float | None, starts: Collection[float | None]) -> float | None:
     """When the job's latest attempt ended: ``finished``, unless an attempt
     started after it (a relaunch whose end is not known yet): then None."""

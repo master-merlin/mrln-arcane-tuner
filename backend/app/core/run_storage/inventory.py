@@ -74,6 +74,7 @@ class JobRef:
     dataset_names: tuple[str, ...] = ()  # the datasets its record lists (job_datasets rows)
     config_error: str | None = None  # the stored config could not be read
     finished_at: float | None = None  # when its last run ended; None: unknown or not over
+    folder_keys: frozenset[str] | None = None  # the folders its config acts on, read once; None: not read yet
 
 
 @dataclass(frozen=True)

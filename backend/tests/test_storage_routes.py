@@ -679,6 +679,21 @@ def test_a_locked_older_state_folder_never_reaches_removal(client, mgr, tmp_path
     assert _listing(locked) == [("pad.bin", 998), ("training_state.json", 2)]
 
 
+def test_the_list_reads_each_jobs_folders_once(client, mgr, tmp_path, monkeypatch):
+    """Which jobs act on which folder is worked out once per listing, not
+    once per run: the list stays linear in the job count."""
+    for n in range(1, 6):
+        _job(mgr, tmp_path, lora=f"run{n}")
+    refs = len(mgr.storage_job_refs())
+    real, calls = JobManager._folder_keys.__func__, []
+    monkeypatch.setattr(JobManager, "_folder_keys",
+                        classmethod(lambda cls, config: calls.append(1) or real(cls, config)))
+    r = client.get("/api/storage/runs")
+    assert r.status_code == 200, r.text
+    assert len(r.json()) >= 5
+    assert len(calls) <= refs, f"{len(calls)} folder reads for {refs} jobs"
+
+
 def test_a_save_in_use_is_removed_whole_or_not_at_all(client, mgr, tmp_path):
     """A file another reader holds open can be read, but on Windows it can't
     be deleted: the save is never left half removed."""

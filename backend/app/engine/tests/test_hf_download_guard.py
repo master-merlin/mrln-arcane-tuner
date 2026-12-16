@@ -696,6 +696,58 @@ class TestDownloadWithStallGuard:
         assert result == "/resolved/xet-grow"
         assert len(children.procs) == 1, "a growing partial must keep resetting the timer"
 
+    @pytest.mark.parametrize("failing", ["partial-stat", "blobs-listing", "logs-listing"])
+    def test_intermittent_probe_errors_do_not_hold_off_the_stall(
+        self, tmp_path, caches, monkeypatch, failing,
+    ):
+        """A probe read that fails is no observation: every other read failing on an
+        unchanged cache must not read as a change, so the stalled child is still killed once
+        the stall window passes."""
+        from app.engine.utils import hf_download_guard
+
+        hub_cache, xet_cache = caches
+        (xet_cache / "logs").mkdir()
+        (xet_cache / "logs" / "xet_0001.log").write_bytes(b"started\n")
+        partial = hub_cache / "models--org--flaky-probe" / "blobs" / "qqqq.12345678.incomplete"
+        partial.parent.mkdir(parents=True)
+
+        def write_partial():  # after the guard's first sweep, as the child's own download
+            partial.write_bytes(b"half")
+
+        target = {"partial-stat": partial, "blobs-listing": partial.parent,
+                  "logs-listing": xet_cache / "logs"}[failing]
+        real = os.stat if failing == "partial-stat" else os.listdir
+        calls = itertools.count()
+
+        def flaky(path, *args, **kwargs):
+            if os.path.normcase(os.fspath(path)) == os.path.normcase(str(target)) \
+                    and next(calls) % 2:
+                raise PermissionError(path)
+            return real(path, *args, **kwargs)
+
+        monkeypatch.setattr(hf_download_guard.os, "stat" if failing == "partial-stat"
+                            else "listdir", flaky)
+        done, clock = tmp_path / "done", StepClock()
+        probe = default_probe("org/flaky-probe")
+        children = Children(lambda attempt: waiting_child(done, "/resolved/never"))
+        try:
+            with pytest.raises(RuntimeError, match="stalled"):
+                download_with_stall_guard(
+                    repo_id="org/flaky-probe",
+                    stall_timeout_s=0.3,
+                    max_attempts=1,
+                    poll_interval_s=0.01,
+                    clock=clock,
+                    spawn_fn=children,
+                    probe_bytes_fn=scripted_probe(
+                        clock, [write_partial] + [None] * 200, probe, done, dt=0.1,
+                    ),
+                )
+        finally:
+            children.kill_all()
+
+        assert clock.t <= 0.3 + 0.3, clock.t
+
     def test_stall_kill_removes_unheld_partials_keeps_held_and_complete(
         self, tmp_path, monkeypatch,
     ):

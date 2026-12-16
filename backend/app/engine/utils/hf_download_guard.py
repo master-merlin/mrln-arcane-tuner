@@ -106,6 +106,8 @@ _LOCK_RETRY_S = 0.05
 # A partial's name: ``<etag>[.<8hex>]<suffix>``, the token hub 1.x adds per attempt.
 _PARTIAL_SUFFIX = ".incomplete"
 _ATTEMPT_TOKEN = re.compile(r"\.[0-9a-f]{8}$")
+# The watchdog's last probe value before any probe succeeded.
+_NOT_SEEN = object()
 
 _ENV_STALL_TIMEOUT_S = "MRLN_HF_STALL_TIMEOUT_S"
 _ENV_MAX_ATTEMPTS = "MRLN_HF_DOWNLOAD_ATTEMPTS"
@@ -272,34 +274,37 @@ def _blobs_signature(blobs_dir: Optional[str]) -> tuple[frozenset, tuple]:
     ``*.incomplete`` there, from a fresh ``os.stat``: a directory listing's
     cached stat goes stale on Windows while a writer holds the file open. Any
     change counts as activity: growth, an etag restart's shrink, a same-size
-    write's newer mtime, or a partial completing into a blob."""
+    write's newer mtime, or a partial completing into a blob. A dir or file
+    confirmed absent is part of the signature; any other read failure raises
+    ``OSError``: a failed read is no observation, never a change."""
     try:
         names = frozenset(os.listdir(blobs_dir)) if blobs_dir else frozenset()
-    except OSError:
-        return frozenset(), ()
+    except FileNotFoundError:
+        names = frozenset()
     partials = []
-    for name in sorted(n for n in names if n.endswith(".incomplete")):
+    for name in sorted(n for n in names if n.endswith(_PARTIAL_SUFFIX)):
         try:
             st = os.stat(os.path.join(blobs_dir, name))
-        except OSError:
-            continue
+        except FileNotFoundError:
+            continue  # gone since the listing: completed or removed
         partials.append((name, st.st_size, st.st_mtime))
     return names, tuple(partials)
 
 
 def _xet_log_signature(logs_dir: Optional[str]) -> Optional[tuple[float, str, int]]:
     """``(mtime, name, size)`` of the newest file in hf_xet's ``logs/`` dir,
-    from a fresh ``os.stat``, or None: only its log lines were seen to move
-    in the xet cache while a download ran, and the rest of it is large."""
+    from a fresh ``os.stat``, or None when there is none: only its log lines
+    were seen to move in the xet cache while a download ran, and the rest of
+    it is large. A read failure other than absence raises ``OSError``."""
     try:
         names = os.listdir(logs_dir) if logs_dir else []
-    except OSError:
+    except FileNotFoundError:
         return None
     newest = None
     for name in names:
         try:
             st = os.stat(os.path.join(logs_dir, name))
-        except OSError:
+        except FileNotFoundError:
             continue
         sig = (st.st_mtime, name, st.st_size)
         if newest is None or sig > newest:
@@ -331,13 +336,24 @@ def _make_default_probe(repo_cache_dir: Optional[str]) -> Callable[[], object]:
     xet cache is shared by every repo, so another process's xet download
     also reads as activity here; that is why a change in the log signature
     alone counts only for ``XET_LOG_ONLY_GRACE_S`` after the last data
-    change (``_run_one_attempt``)."""
+    change (``_run_one_attempt``).
+
+    A failed read is no observation: a failed blobs read raises, which the
+    watchdog takes as an unchanged poll, so read failures count toward the
+    stall; a failed log read keeps the last log signature read, so it neither
+    fakes activity nor hides the data part."""
     blobs_dir = os.path.join(repo_cache_dir, "blobs") if repo_cache_dir else None
     xet_dir = _hf_cache_dir("HF_XET_CACHE")
     logs_dir = os.path.join(xet_dir, "logs") if xet_dir else None
+    last_log: list = [None]
 
     def _probe() -> ProbeSignature:
-        return ProbeSignature(_blobs_signature(blobs_dir), _xet_log_signature(logs_dir))
+        data = _blobs_signature(blobs_dir)
+        try:
+            last_log[0] = _xet_log_signature(logs_dir)
+        except OSError:
+            pass
+        return ProbeSignature(data, last_log[0])
 
     return _probe
 
@@ -534,7 +550,9 @@ def _run_one_attempt(
     simply by ``stall_timeout_s`` being generous (default 180s). A change of
     a ``ProbeSignature`` in its xet log part alone counts as activity only
     within ``XET_LOG_ONLY_GRACE_S`` of the last data change (or the
-    attempt's start): the shared logs cannot keep a stalled child alive.
+    attempt's start): the shared logs cannot keep a stalled child alive. A
+    probe that raises is no observation: the poll counts as unchanged, so
+    read failures run toward the stall, never reset it.
 
     The child's stdout/stderr pipes are actively drained the whole time
     (see ``_PipeTail``) so a chatty child can never wedge itself on pipe
@@ -545,7 +563,7 @@ def _run_one_attempt(
     try:
         last_sig = probe()
     except Exception:
-        last_sig = None
+        last_sig = _NOT_SEEN
     last_activity_t = last_data_t = clock()
 
     try:
@@ -556,8 +574,10 @@ def _run_one_attempt(
             try:
                 cur_sig = probe()
             except Exception:
-                cur_sig = last_sig
-            if cur_sig != last_sig:
+                cur_sig = last_sig  # a failed probe is no observation: an unchanged poll
+            if last_sig is _NOT_SEEN:
+                last_sig = cur_sig  # the first value read is the baseline, not a change
+            elif cur_sig != last_sig:
                 log_only = _log_only_change(last_sig, cur_sig)
                 last_sig = cur_sig
                 if not log_only:

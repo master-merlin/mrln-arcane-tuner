@@ -71,6 +71,7 @@ mocking ``subprocess`` — see ``app/engine/tests/test_hf_download_guard.py``.
 """
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import re
@@ -309,6 +310,38 @@ def _guard_repo_dir(repo_id: str, root: Optional[str] = None) -> Optional[str]:
         return None
 
 
+_EXTENDED = "\\\\?\\"
+_EXTENDED_UNC = "\\\\?\\UNC\\"
+_DIR_MAX = 247  # hub's limit for a dir: MAX_PATH less room for an 8.3 name
+
+
+def _long_path(path: str, max_length: int = 255) -> str:
+    """*path* in the form hub reaches it by (hub's ``as_extended_path``): on
+    Windows, past *max_length* characters, its ``\\\\?\\`` extended form
+    (``\\\\?\\UNC\\`` for a share), since hub writes a long cache path only
+    under it and a host without long-path support finds no plain one;
+    unchanged otherwise. *max_length* is 255 for a file, ``_DIR_MAX`` for a
+    dir."""
+    if os.name != "nt":
+        return path
+    absolute = os.path.abspath(path)
+    if len(absolute) <= max_length or absolute.startswith(_EXTENDED):
+        return path
+    if absolute.startswith("\\\\"):
+        return _EXTENDED_UNC + absolute[2:]
+    return _EXTENDED + absolute
+
+
+def _short_path(path: str) -> str:
+    """*path* without the extended prefix ``_long_path`` adds: what two forms
+    of one path are compared by."""
+    if path[:len(_EXTENDED_UNC)].upper() == _EXTENDED_UNC.upper():
+        return "\\\\" + path[len(_EXTENDED_UNC):]
+    if path.startswith(_EXTENDED):
+        return path[len(_EXTENDED):]
+    return path
+
+
 def _blobs_signature(
     blobs_dir: Optional[str], seen: Optional[dict] = None,
 ) -> tuple[frozenset, tuple]:
@@ -323,7 +356,7 @@ def _blobs_signature(
     raises ``OSError``: a failed read is no observation, never a change."""
     seen = {} if seen is None else seen
     try:
-        names = frozenset(os.listdir(blobs_dir)) if blobs_dir else frozenset()
+        names = frozenset(os.listdir(_long_path(blobs_dir, _DIR_MAX))) if blobs_dir else frozenset()
     except FileNotFoundError:
         names = frozenset()
     for gone in set(seen) - names:
@@ -331,7 +364,7 @@ def _blobs_signature(
     partials = []
     for name in sorted(n for n in names if n.endswith(_PARTIAL_SUFFIX)):
         try:
-            st = os.stat(os.path.join(blobs_dir, name))
+            st = os.stat(_long_path(os.path.join(blobs_dir, name)))
         except FileNotFoundError:
             seen.pop(name, None)
             continue  # gone since the listing: completed or removed
@@ -350,13 +383,13 @@ def _xet_log_signature(logs_dir: Optional[str]) -> Optional[tuple[float, str, in
     were seen to move in the xet cache while a download ran, and the rest of
     it is large. A read failure other than absence raises ``OSError``."""
     try:
-        names = os.listdir(logs_dir) if logs_dir else []
+        names = os.listdir(_long_path(logs_dir, _DIR_MAX)) if logs_dir else []
     except FileNotFoundError:
         return None
     newest = None
     for name in names:
         try:
-            st = os.stat(os.path.join(logs_dir, name))
+            st = os.stat(_long_path(os.path.join(logs_dir, name)))
         except FileNotFoundError:
             continue
         sig = (st.st_mtime, name, st.st_size)
@@ -421,7 +454,7 @@ def _partials(repo_cache_dir: str) -> set[str]:
     logged, when it cannot be read."""
     blobs = os.path.join(repo_cache_dir, "blobs")
     try:
-        with os.scandir(blobs) as it:
+        with os.scandir(_long_path(blobs, _DIR_MAX)) as it:
             return {e.name for e in it if _PARTIAL_NAME.fullmatch(e.name)}
     except FileNotFoundError:
         return set()
@@ -439,15 +472,19 @@ def _sweep_target_contained(repo_cache_dir: str) -> bool:
     that fails otherwise cannot establish containment and skips the sweep."""
     parent = os.path.dirname(repo_cache_dir)
     folder = os.path.basename(repo_cache_dir)
+
+    def resolve(path: str) -> str:
+        return _short_path(os.path.realpath(_long_path(path, _DIR_MAX), strict=True))
+
     try:
-        root = os.path.realpath(parent, strict=True)
-        blobs = os.path.realpath(os.path.join(repo_cache_dir, "blobs"), strict=True)
+        root = resolve(parent)
+        blobs = resolve(os.path.join(repo_cache_dir, "blobs"))
     except FileNotFoundError:
         return False  # no blobs dir yet: nothing to sweep
     except OSError as exc:
         return _sweep_skipped(repo_cache_dir, "blobs dir lookup failed", exc)
     try:
-        locks = os.path.realpath(os.path.join(parent, ".locks", folder), strict=True)
+        locks = resolve(os.path.join(parent, ".locks", folder))
     except FileNotFoundError:
         locks = None
     except OSError as exc:
@@ -477,7 +514,7 @@ def _sweep_repo_dir(repo_id: str, root: Optional[str]) -> Optional[str]:
         _sweep_skipped(repo_id, "hub cache root cannot be resolved")
         return None
     try:
-        if not stat.S_ISDIR(os.stat(root).st_mode):
+        if not stat.S_ISDIR(os.stat(_long_path(root, _DIR_MAX)).st_mode):
             _sweep_skipped(root, "hub cache root is not a dir")
             return None
     except FileNotFoundError:
@@ -492,22 +529,27 @@ def _sweep_repo_dir(repo_id: str, root: Optional[str]) -> Optional[str]:
     return _guard_repo_dir(repo_id, root)
 
 
-def _blob_lock_path(repo_cache_dir: str, partial_name: str) -> str:
-    """The lock hub holds for a partial's blob for its whole download:
-    ``<hub cache>/.locks/<repo folder>/<etag>.lock``. *partial_name* has hub
-    1.x's form (``_PARTIAL_NAME``); any other name raises."""
+def _blob_etag(partial_name: str) -> str:
+    """The etag of a partial's blob, the part hub locks it by. *partial_name*
+    has hub 1.x's form (``_PARTIAL_NAME``); any other name raises."""
     match = _PARTIAL_NAME.fullmatch(partial_name)
     if not match:
         raise ValueError(f"not a partial's name: {partial_name!r}")
+    return match.group(1)
+
+
+def _blob_lock_path(repo_cache_dir: str, blob_etag: str) -> str:
+    """The lock hub holds for a blob for its whole download:
+    ``<hub cache>/.locks/<repo folder>/<etag>.lock``."""
     return os.path.join(
         os.path.dirname(repo_cache_dir), ".locks", os.path.basename(repo_cache_dir),
-        match.group(1) + ".lock",
+        blob_etag + ".lock",
     )
 
 
 def _remove_partial(path: str) -> int:
     try:
-        os.remove(path)
+        os.remove(_long_path(path))
     except FileNotFoundError:
         return 0  # already gone: nothing kept
     except OSError as exc:
@@ -516,38 +558,40 @@ def _remove_partial(path: str) -> int:
     return 1
 
 
-def _sweep_one(repo_cache_dir: str, name: str) -> Optional[int]:
-    """Remove one partial if its blob's lock file exists and no process holds
-    it, trying it once: 1 if it went, 0 if it stays, None while the lock is
-    held. The lock is taken, and held, while the partial goes. A partial with
-    no lock file stays: nothing then proves the name a dead partial (a
-    completed blob whose server-given etag has the partial's form is locked
-    under its whole name), so a leftover whose lock file was removed stays
-    too, logged."""
+def _sweep_one(repo_cache_dir: str, blob_etag: str, names: Sequence[str]) -> Optional[int]:
+    """Remove the partials *names* of one blob if its lock file exists and no
+    process holds it, trying it once: how many went, or None while the lock is
+    held. The lock is taken once, and held while every partial of the blob
+    goes: Windows' release unlinks the lock file, so a lock taken per partial
+    would leave the later ones without it. A partial with no lock file stays:
+    nothing then proves the name a dead partial (a completed blob whose
+    server-given etag has the partial's form is locked under its whole name),
+    so a leftover whose lock file was removed stays too, logged."""
     import filelock
 
-    path = os.path.join(repo_cache_dir, "blobs", name)
-    lock_path = _blob_lock_path(repo_cache_dir, name)
+    paths = [os.path.join(repo_cache_dir, "blobs", name) for name in names]
+    lock_path = _long_path(_blob_lock_path(repo_cache_dir, blob_etag))
+
+    def kept(log: Callable[..., None], **why) -> int:
+        for path in paths:
+            log("hf_guarded_download_partial_kept", path=path, **why)
+        return 0
+
     try:
         os.stat(lock_path)
     except FileNotFoundError:
-        logger.info("hf_guarded_download_partial_kept", path=path, reason="no lock file")
-        return 0
+        return kept(logger.info, reason="no lock file")
     except OSError as exc:
-        logger.warning("hf_guarded_download_partial_kept", path=path,
-                       reason="lock unreadable", error=str(exc))
-        return 0
+        return kept(logger.warning, reason="lock unreadable", error=str(exc))
     lock = filelock.FileLock(lock_path, timeout=0)
     try:
         lock.acquire()
     except filelock.Timeout:
         return None
     except (NotImplementedError, OSError) as exc:
-        logger.warning("hf_guarded_download_partial_kept", path=path,
-                       reason="lock cannot be judged", error=repr(exc))
-        return 0
+        return kept(logger.warning, reason="lock cannot be judged", error=repr(exc))
     try:
-        return _remove_partial(path)
+        return sum(_remove_partial(path) for path in paths)
     finally:
         try:
             lock.release()
@@ -565,7 +609,8 @@ def _sweep_partials(
 ) -> int:
     """Remove every partial (``_partials``) in the repo's ``blobs/`` whose blob
     lock file exists and no process holds; return how many went. Only that
-    lock taken (held while the partial goes) lets a partial go; no lock file,
+    lock taken, once per blob and held while all its partials go
+    (``_sweep_one``), lets a partial go; no lock file,
     a held lock, one that cannot be judged, or a failed remove keeps it,
     logged. Every lock is tried once, then the
     still-held ones are retried until ``lock_wait_s`` has passed, one wait for
@@ -576,16 +621,18 @@ def _sweep_partials(
     try:
         if not _sweep_target_contained(repo_cache_dir):
             return 0
-        removed, held = 0, sorted(_partials(repo_cache_dir))
-        deadline = clock() + lock_wait_s
+        held: dict[str, list[str]] = {}
+        for name in sorted(_partials(repo_cache_dir)):
+            held.setdefault(_blob_etag(name), []).append(name)
+        removed, deadline = 0, clock() + lock_wait_s
         while held:
-            results = [(name, _sweep_one(repo_cache_dir, name)) for name in held]
-            removed += sum(r for _name, r in results if r)
-            held = [name for name, r in results if r is None]
+            results = {e: _sweep_one(repo_cache_dir, e, names) for e, names in held.items()}
+            removed += sum(r for r in results.values() if r)
+            held = {e: held[e] for e, r in results.items() if r is None}
             if not held or clock() >= deadline:
                 break
             sleep(min(_LOCK_RETRY_S, max(0.0, deadline - clock())))
-        for name in held:
+        for name in itertools.chain.from_iterable(held.values()):
             logger.info("hf_guarded_download_partial_kept",
                         path=os.path.join(repo_cache_dir, "blobs", name), reason="lock held")
     except Exception as exc:

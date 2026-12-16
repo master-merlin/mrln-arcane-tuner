@@ -1585,6 +1585,83 @@ class TestSweepPartials:
         assert _sweep_partials(None) == 0
         assert _sweep_partials(str(tmp_path / "nope")) == 0
 
+    def test_sweep_removes_every_dead_partial_of_one_blob(self, tmp_path):
+        """Killed attempts at one blob leave several partials beside one lock file. The lock
+        is taken once for them all: Windows' release unlinks the lock file, so a lock taken
+        per partial would leave the later ones without the proof they are dead."""
+        from app.engine.utils.hf_download_guard import _sweep_partials
+
+        names = [part("same", token) for token in ("00000001", "00000002", "00000003")]
+        for name in names:
+            repo_dir, _ = repo_with_partial(tmp_path, name, b"dead")
+        lock = lock_for(tmp_path, etag("same"))
+        with held_lock(lock):
+            assert _sweep_partials(str(repo_dir)) == 0
+            assert sorted(os.listdir(repo_dir / "blobs")) == sorted(names)
+        lock.touch()  # freed but left behind, as by a killed holder
+        assert _sweep_partials(str(repo_dir)) == 3
+        assert os.listdir(repo_dir / "blobs") == []
+
+
+def test_long_path_is_hubs_own_extended_form():
+    """The guard reaches a cache path by the same form hub writes it under: hub's
+    ``as_extended_path`` (``\\\\?\\`` past 255 characters, ``\\\\?\\UNC\\`` for a share)."""
+    from huggingface_hub.utils._paths import as_extended_path
+
+    from app.engine.utils.hf_download_guard import _long_path, _short_path
+
+    drive = "C:\\cache\\" + "d" * 300
+    share = "\\\\server\\share\\" + "d" * 300
+    for path in ("C:\\cache\\blob", drive, share, "\\\\?\\" + drive, "rel\\" + "d" * 300):
+        for max_length in (255, 247):
+            assert _long_path(path, max_length) == as_extended_path(path, max_length)
+    if os.name == "nt":
+        assert _long_path(drive) == "\\\\?\\" + drive
+        assert _long_path(share) == "\\\\?\\UNC\\" + share[2:]
+        assert _short_path(_long_path(drive)) == drive
+        assert _short_path(_long_path(share)) == share
+    assert _short_path("C:\\cache\\blob") == "C:\\cache\\blob"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the extended form exists only on Windows")
+def test_probe_and_sweep_reach_a_long_path_by_its_extended_form(tmp_path, monkeypatch):
+    """On a Windows host without long-path support a plain path past MAX_PATH is not found;
+    hub then writes the partial under its ``\\\\?\\`` form, and the probe and the sweep reach
+    it by the same form."""
+    from app.engine.utils import hf_download_guard
+
+    base = tmp_path / ("d" * 200)  # the hub root, blobs dir, lock and partial all past 260
+    name = part("long", "12345678")
+    repo_dir, partial = repo_with_partial(base, name, b"dead")
+    assert len(str(repo_dir / "blobs")) > 260
+    real = {f: getattr(os, f) for f in ("stat", "listdir", "scandir", "remove", "open")}
+    real_realpath = os.path.realpath
+
+    def refuse_plain_long(path):
+        text = os.fspath(path)
+        if len(os.path.abspath(text)) >= 260 and not text.startswith("\\\\?\\"):
+            raise FileNotFoundError(2, "path too long", text)
+
+    def guarded(fn):
+        def call(path=".", *args, **kwargs):
+            refuse_plain_long(path)
+            return fn(path, *args, **kwargs)
+        return call
+
+    for fn, impl in real.items():
+        monkeypatch.setattr(hf_download_guard.os, fn, guarded(impl))
+
+    def realpath(path, *, strict=False):
+        refuse_plain_long(path)
+        return real_realpath(path, strict=strict)
+
+    monkeypatch.setattr(hf_download_guard.os.path, "realpath", realpath)
+    probe = hf_download_guard._make_default_probe(str(repo_dir), None)
+    assert [p[:2] for p in probe().data[1]] == [(name, 4)]
+    assert hf_download_guard._sweep_partials(str(repo_dir)) == 1
+    monkeypatch.undo()
+    assert not partial.exists()
+
 
 class TestDefaultSpawnWorker:
     """The guard's REAL default spawn path — ``-m`` module resolution from

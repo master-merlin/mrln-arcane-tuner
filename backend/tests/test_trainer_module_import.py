@@ -26,8 +26,12 @@ _FIRST_PARTY_DIRS = ("app", "scripts", "tests")
 _NAMES = {"run_trainer", "backend.run_trainer"}
 
 
-def _imports_the_trainer_module(source: str) -> bool:
-    """Whether ``source`` imports the trainer module itself; unparsable counts as yes."""
+def _imports_the_trainer_module(source: str, package: str = "backend") -> bool:
+    """Whether ``source`` imports the trainer module itself; unparsable counts as yes.
+
+    ``package`` is the package of the file ``source`` sits in: a relative name
+    whose package the code does not spell out is resolved against it.
+    """
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError):
@@ -49,7 +53,8 @@ def _imports_the_trainer_module(source: str) -> bool:
         if isinstance(node, ast.Call):
             func = node.func
             name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
-            if name in importers and any(n in _NAMES for n in _imported_names(node)):
+            if name in importers and any(
+                    n in _NAMES for n in _imported_names(node, package, name == "__import__")):
                 return True
             if name in _FILE_LOADERS and any(_names_the_trainer(n) for n in _call_strings(node)):
                 return True
@@ -62,26 +67,36 @@ def _call_arg(call: ast.Call, index: int, keyword: str) -> ast.expr | None:
     return next((k.value for k in call.keywords if k.arg == keyword), None)
 
 
-def _imported_names(call: ast.Call) -> list[str]:
+def _literal(node: ast.expr | None, kind: type) -> object | None:
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, kind) else None
+
+
+def _imported_names(call: ast.Call, package: str, dunder: bool) -> list[str]:
     """The absolute module names an ``import_module``/``__import__`` call names.
 
-    A relative name is resolved against a literal ``package``; against any
-    other package it is taken as ``backend``'s, so it is never passed unseen.
+    A relative name is resolved against a literal ``package``, else against the
+    file's own ``package`` (``__package__``, ``__import__``'s caller), so it is
+    never passed unseen. ``__import__`` (``dunder``) takes its depth from a
+    literal ``level`` and also names each literal ``fromlist`` entry's module.
     """
-    name = _call_arg(call, 0, "name")
-    if not (isinstance(name, ast.Constant) and isinstance(name.value, str)):
+    text = _literal(_call_arg(call, 0, "name"), str)
+    if text is None:
         return []
-    if not name.value.startswith("."):
-        return [name.value]
-    package = _call_arg(call, 1, "package")
-    if not (isinstance(package, ast.Constant) and isinstance(package.value, str)):
-        package_name = "backend"
+    if dunder:
+        level = _literal(_call_arg(call, 4, "level"), int)
+        text = "." * (level or 0) + text
     else:
-        package_name = package.value
-    try:
-        return [importlib.util.resolve_name(name.value, package_name)]
-    except (ImportError, ValueError):
-        return []
+        package = _literal(_call_arg(call, 1, "package"), str) or package
+    if text.startswith("."):
+        try:
+            text = importlib.util.resolve_name(text, package)
+        except (ImportError, ValueError):
+            return []
+    names = [text]
+    fromlist = _call_arg(call, 3, "fromlist") if dunder else None
+    if isinstance(fromlist, (ast.List, ast.Tuple, ast.Set)):
+        names += [f"{text}.{e}" for e in (_literal(n, str) for n in fromlist.elts) if e]
+    return names
 
 
 # Loaders by file or by runner: any string in their arguments that is the
@@ -138,9 +153,16 @@ def _offenders(
         except (OSError, UnicodeDecodeError):
             found.append(rel)
             continue
-        if _imports_the_trainer_module(source):
+        if _imports_the_trainer_module(source, _package_of(rel)):
             found.append(rel)
     return found
+
+
+def _package_of(rel: str) -> str:
+    """The package a file at ``rel`` (posix, relative to ``backend``) runs in,
+    named from ``backend``: the deepest name, so every relative depth that can
+    reach the trainer module resolves to it."""
+    return ".".join(("backend", *Path(rel).parent.parts))
 
 
 def test_the_matcher_flags_every_spelling_of_the_trainer_module():
@@ -165,13 +187,37 @@ def test_the_matcher_flags_every_spelling_of_the_trainer_module():
         'importlib.import_module(".run_trainer", package="backend")',
         'importlib.import_module(name="..run_trainer", package="backend.tests")',
         'importlib.import_module(".run_trainer", __package__)',
+        '__import__("backend", fromlist=["run_trainer"])',
+        '__import__("backend", None, None, ("run_trainer",))',
+        '__import__("", globals(), fromlist=["run_trainer"], level=1)',
     ):
         assert _imports_the_trainer_module(source), source
     for source in ('SCRIPT = "import run_trainer"', "import run_trainer_utils",
                    'load("run_trainer")',
                    'importlib.import_module(".run_trainer", "app.engine")',
-                   'importlib.import_module(".hf_fetch_worker", "backend")'):
+                   'importlib.import_module(".hf_fetch_worker", "backend")',
+                   '__import__("app", fromlist=["run_trainer"])',
+                   '__import__("backend", fromlist=["hf_fetch_worker"])'):
         assert not _imports_the_trainer_module(source), source
+
+
+def test_the_matcher_resolves_an_implicit_package_by_the_files_place():
+    """A relative name against a package the code does not spell out
+    (``__package__``, ``__import__``'s ``level``) is resolved against the
+    package of the file it sits in, at its own depth."""
+    for source, package in (
+        ('importlib.import_module("..run_trainer", __package__)', "backend.tests"),
+        ('importlib.import_module("...run_trainer", __package__)', "backend.tests.deep"),
+        ('__import__("run_trainer", globals(), locals(), [], 2)', "backend.tests"),
+        ('__import__("", globals(), fromlist=["run_trainer"], level=2)', "backend.tests"),
+    ):
+        assert _imports_the_trainer_module(source, package), (source, package)
+    for source, package in (
+        ('importlib.import_module(".run_trainer", __package__)', "backend.tests"),
+        ('importlib.import_module("..run_trainer", __package__)', "backend.app.engine"),
+        ('__import__("", globals(), fromlist=["run_trainer"], level=1)', "backend.app"),
+    ):
+        assert not _imports_the_trainer_module(source, package), (source, package)
 
 
 def test_the_matcher_flags_loading_the_trainer_module_by_file_or_runner():
@@ -206,6 +252,11 @@ def test_the_scan_finds_offenders_through_file_discovery(tmp_path, monkeypatch):
         "app/pkg/dyn.py": 'import importlib\nimportlib.import_module(name="backend.run_trainer")\n',
         "app/pkg/rel.py": 'import importlib\nimportlib.import_module(".run_trainer", "backend")\n',
         "app/pkg/other.py": 'import importlib\nimportlib.import_module(".run_trainer", "app.x")\n',
+        "app/pkg/dunder.py": '__import__("backend", fromlist=["run_trainer"])\n',
+        "app/pkg/dunder_other.py": '__import__("app", fromlist=["run_trainer"])\n',
+        "app/pkg/implicit.py": 'import importlib\nimportlib.import_module("...run_trainer", __package__)\n',
+        "app/pkg/implicit_other.py": 'import importlib\nimportlib.import_module("..run_trainer", __package__)\n',
+        "tests/implicit.py": 'import importlib\nimportlib.import_module("..run_trainer", __package__)\n',
         "app/pkg/broken.py": "def (\n",
         "app/pkg/literal.py": 'SCRIPT = "import run_trainer"\n',
         "app/locked/hidden.py": "import run_trainer\n",
@@ -229,8 +280,9 @@ def test_the_scan_finds_offenders_through_file_discovery(tmp_path, monkeypatch):
 
     monkeypatch.setattr(os, "scandir", refusing_scandir)
     assert _offenders(tmp_path, {"tests/support/trainer_module.py"}) == [
-        "app/locked/", "app/pkg/broken.py", "app/pkg/dyn.py", "app/pkg/qual.py",
-        "app/pkg/raw.py", "app/pkg/rel.py", "scripts/tool.py", "top.py",
+        "app/locked/", "app/pkg/broken.py", "app/pkg/dunder.py", "app/pkg/dyn.py",
+        "app/pkg/implicit.py", "app/pkg/qual.py", "app/pkg/raw.py", "app/pkg/rel.py",
+        "scripts/tool.py", "tests/implicit.py", "top.py",
     ]
 
 

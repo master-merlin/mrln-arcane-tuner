@@ -718,6 +718,9 @@ class JobManager:
             raise ValueError(f"Cannot edit the config of a {status} job")
 
         _check_naming_fields(new_config)
+        trainer = self._surviving_trainer_reason(job_id)
+        if trainer:
+            raise ValueError(f"Cannot edit the config while {trainer}")
         # Keep the self-reference the rest of the pipeline relies on.
         new_config = dict(new_config)
         new_config["job_id"] = job_id
@@ -2202,6 +2205,20 @@ class JobManager:
             if r.id not in own and (r.config_error is not None or key in self._folder_keys(r.config))
         ]
         return [*run.jobs, *others]
+
+    def _surviving_trainer_reason(self, job_id: str) -> str | None:
+        """Why the job's config may not change now: a trainer of it may live on.
+
+        That trainer runs the config it was launched with, and the storage
+        guards read the folders it acts on (``_folder_keys``) from the job's
+        config: an edit would hide them. Failing to look is never "gone".
+        """
+        from app.core.run_storage import guards
+
+        ref = next((r for r in self.storage_job_refs() if r.id == job_id), None)
+        pids = ref.pids if ref else ()
+        lifetime = (ref.created_at or None, ref.finished_at) if ref else (None, None)
+        return live_trainer_reason(guards.scan_trainers(), [job_id], pids, dict.fromkeys(pids, lifetime))
 
     def run_folder_block(self, run: RunFolder, trainers: Trainers, refs: list[JobRef] | None = None) -> str | None:
         """Why the run folder must not be cleaned now, or None.

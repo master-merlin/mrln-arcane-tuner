@@ -213,6 +213,41 @@ def test_a_surviving_trainer_resuming_from_the_run_blocks_it(tmp_path, rows, tra
     assert mgr.run_folder_block(_run_of(mgr, owner.id), scan_trainers(_listing(proc)))
 
 
+@pytest.mark.parametrize("trainer", ["readable", "unreadable", "listing-fails", "gone"])
+def test_an_edit_never_hides_what_a_surviving_trainer_was_launched_with(tmp_path, rows, monkeypatch, trainer):
+    """A stopped job's trainer may live on with the config it was launched
+    with: while it may, the config stays, so the guards still see the
+    checkpoint it resumes from. Once it is shown gone, the edit goes through."""
+    from app.core.run_storage import guards
+
+    mgr = JobManager()
+    owner = mgr.create_job("flux/dev", _config(tmp_path))
+    owner.status = JobStatus.COMPLETED
+    source = tmp_path / "run1_dev" / "checkpoint-000100"
+    source.mkdir(parents=True)
+    launched = dict(_config(tmp_path, "run2"), resume_from_checkpoint=str(source))
+    resumer = mgr.create_job("flux/dev", launched)
+    resumer.status, resumer.pid = JobStatus.STOPPED, 4242
+    procs = {
+        "readable": [_Proc(4242, ["python", "run_trainer.py", "--config", f'{{"job_id": "{resumer.id}"}}'])],
+        "unreadable": [_Proc(4242, None, create_time=resumer.created_at + 10)],
+        "listing-fails": None,
+        "gone": [],
+    }[trainer]
+    listing = _failing if procs is None else _listing(*procs)
+    monkeypatch.setattr(guards, "scan_trainers", lambda: scan_trainers(listing))
+    edited = _config(tmp_path, "run3")
+    if trainer == "gone":
+        mgr.update_job_config(resumer.id, edited)
+        assert "resume_from_checkpoint" not in resumer.config
+        return
+    with pytest.raises(ValueError, match="trainer|process"):
+        mgr.update_job_config(resumer.id, edited)
+    assert resumer.config["resume_from_checkpoint"] == str(source)
+    trainers = scan_trainers(listing)
+    assert mgr.run_folder_block(_run_of(mgr, owner.id), trainers)
+
+
 def _held_setup(tmp_path):
     mgr = JobManager()
     job = mgr.create_job("flux/dev", _config(tmp_path))

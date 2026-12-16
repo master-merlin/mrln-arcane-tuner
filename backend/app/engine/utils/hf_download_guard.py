@@ -56,8 +56,8 @@ earlier attempt's ``.incomplete`` file, and hub deletes it only in a
 ``blobs/``. Hub holds ``<hub cache>/.locks/<repo folder>/<blob>.lock`` for a
 blob's whole download, so the lock, not the file's age or a failed remove
 (which succeeds on Linux even while the file is open), tells a live partial
-from a dead one. Before the first attempt and after each stall kill the
-guard removes every partial whose lock no process holds, this run's and
+from a dead one. Before the first attempt and after each failed attempt
+(stalled or error) the guard removes every partial whose lock no process holds, this run's and
 earlier runs' alike (``_sweep_partials``); a held lock, a lock that cannot
 be judged, or a failed remove keeps the partial. What survives a kill is
 the completed blobs, which the next attempt reuses.
@@ -75,7 +75,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
-from typing import Callable, Optional, Sequence
+from typing import Callable, NamedTuple, Optional, Sequence
 
 import structlog
 
@@ -93,8 +93,13 @@ DEFAULT_BACKOFF_S: tuple[float, ...] = (5.0, 15.0)
 DEFAULT_POLL_INTERVAL_S = 1.0
 # How long the sweep after a stall kill waits, once, for held blob locks: on Windows a
 # venv's python.exe is a launcher, and the killed interpreter behind it drops
-# its locks a moment after the launcher is reaped (measured: about 16 ms).
+# its locks only shortly after the launcher is reaped.
 KILLED_LOCK_WAIT_S = 2.0
+# How long after the last data change (a blob name, or a partial's size or
+# mtime) xet log lines alone still count as activity. The xet logs are shared
+# by every process, so another download's logging must not keep a stalled
+# child alive forever: past this span only data changes reset the stall timer.
+XET_LOG_ONLY_GRACE_S = 300.0
 # How often that sweep retries the locks still held during its one wait.
 _LOCK_RETRY_S = 0.05
 
@@ -222,6 +227,9 @@ def _make_default_spawn(
 
 
 def _absolute(path: object) -> Optional[str]:
+    # The deliberate exception to resolving nothing against the cwd: a relative
+    # HF_HUB_CACHE / HF_XET_CACHE is resolved as hub resolves it, against the cwd,
+    # because the worker and the sweep must see the very cache hub would use.
     if not isinstance(path, str) or not path:
         return None
     return os.path.abspath(os.path.expanduser(path))
@@ -295,24 +303,37 @@ def _xet_log_signature(logs_dir: Optional[str]) -> Optional[tuple[float, str, in
     return newest
 
 
+class ProbeSignature(NamedTuple):
+    """The default probe's value: ``data`` is the repo's ``_blobs_signature``,
+    ``log`` the xet cache's ``_xet_log_signature``."""
+
+    data: tuple[frozenset, tuple]
+    log: Optional[tuple[float, str, int]]
+
+
+def _log_only_change(last: object, cur: object) -> bool:
+    """True when two probe values differ only in their xet log signature."""
+    return (isinstance(last, ProbeSignature) and isinstance(cur, ProbeSignature)
+            and last.data == cur.data)
+
+
 def _make_default_probe(repo_cache_dir: Optional[str]) -> Callable[[], object]:
     """Build the production 'cache-dir prober' for a repo's cache dir.
 
-    Returns the ``_blobs_signature`` of the repo's ``blobs/`` dir together
-    with the ``_xet_log_signature`` of the xet cache; the watchdog only ever
-    compares consecutive probe values for equality, so any equatable return
-    type works — tests inject plain byte-count probes. The xet cache is
-    shared by every repo, so another process's xet download also reads as
-    activity here. ACCEPTED RISK: while any other xet download keeps logging,
-    a truly stalled child of this one is never stall-killed (nothing bounds
-    the other process's activity); a false stall would kill a healthy
-    download instead."""
+    Returns a ``ProbeSignature``: the ``_blobs_signature`` of the repo's
+    ``blobs/`` dir and the ``_xet_log_signature`` of the xet cache. The
+    watchdog compares consecutive probe values for equality, so any
+    equatable return type works — tests inject plain byte-count probes. The
+    xet cache is shared by every repo, so another process's xet download
+    also reads as activity here; that is why a change in the log signature
+    alone counts only for ``XET_LOG_ONLY_GRACE_S`` after the last data
+    change (``_run_one_attempt``)."""
     blobs_dir = os.path.join(repo_cache_dir, "blobs") if repo_cache_dir else None
     xet_dir = _hf_cache_dir("HF_XET_CACHE")
     logs_dir = os.path.join(xet_dir, "logs") if xet_dir else None
 
-    def _probe() -> tuple[tuple[frozenset, tuple], Optional[tuple[float, str, int]]]:
-        return _blobs_signature(blobs_dir), _xet_log_signature(logs_dir)
+    def _probe() -> ProbeSignature:
+        return ProbeSignature(_blobs_signature(blobs_dir), _xet_log_signature(logs_dir))
 
     return _probe
 
@@ -366,6 +387,8 @@ def _blob_lock_path(repo_cache_dir: str, partial_name: str) -> str:
 def _remove_partial(path: str) -> int:
     try:
         os.remove(path)
+    except FileNotFoundError:
+        return 0  # already gone: nothing kept
     except OSError as exc:
         logger.warning("hf_guarded_download_partial_kept", path=path, error=str(exc))
         return 0
@@ -477,7 +500,10 @@ def _run_one_attempt(
     resets until it re-earned the old byte count and falsely kill it), or
     the child exited (a natural exit is handled below, not treated as a
     stall). Metadata/etag phases that touch nothing on disk are covered
-    simply by ``stall_timeout_s`` being generous (default 180s).
+    simply by ``stall_timeout_s`` being generous (default 180s). A change of
+    a ``ProbeSignature`` in its xet log part alone counts as activity only
+    within ``XET_LOG_ONLY_GRACE_S`` of the last data change (or the
+    attempt's start): the shared logs cannot keep a stalled child alive.
 
     The child's stdout/stderr pipes are actively drained the whole time
     (see ``_PipeTail``) so a chatty child can never wedge itself on pipe
@@ -489,7 +515,7 @@ def _run_one_attempt(
         last_sig = probe()
     except Exception:
         last_sig = None
-    last_activity_t = clock()
+    last_activity_t = last_data_t = clock()
 
     try:
         while True:
@@ -501,9 +527,13 @@ def _run_one_attempt(
             except Exception:
                 cur_sig = last_sig
             if cur_sig != last_sig:
+                log_only = _log_only_change(last_sig, cur_sig)
                 last_sig = cur_sig
-                last_activity_t = now
-            elif now - last_activity_t >= stall_timeout_s:
+                if not log_only:
+                    last_data_t = now
+                if not log_only or now - last_data_t < XET_LOG_ONLY_GRACE_S:
+                    last_activity_t = now
+            if now - last_activity_t >= stall_timeout_s:
                 _kill(proc)
                 # Surface the child's own last words. The natural-exit path
                 # below reads the tails; the stall path used to discard them
@@ -557,13 +587,15 @@ def download_with_stall_guard(
     Polls an on-disk progress signature (``probe_bytes_fn`` — by default the
     repo's blob names and partials' sizes and mtimes, and the xet cache's
     newest log file; ANY change counts as activity, covering growth,
-    etag-restart shrinks, and same-size preallocated writes); a child with no on-disk
-    activity for ``stall_timeout_s`` is killed and the attempt retried (up
-    to ``max_attempts``, with a short backoff between attempts). A killed
-    attempt's ``.incomplete`` files are not resumable in hub 1.x: before the
-    first attempt and after each stall kill, every partial whose blob lock no
-    process holds is removed (``_sweep_partials``); completed blobs are kept
-    and reused by the next attempt.
+    etag-restart shrinks, and same-size preallocated writes, but log lines
+    alone only within ``XET_LOG_ONLY_GRACE_S`` of the last data change); a
+    child with no on-disk activity for ``stall_timeout_s`` is killed and the
+    attempt retried (up to ``max_attempts``, with a short backoff between
+    attempts). A failed attempt's ``.incomplete`` files are not resumable in
+    hub 1.x: before the first attempt and after each failed attempt (stalled
+    or error), every partial whose blob lock no process holds is removed
+    (``_sweep_partials``); completed blobs are kept and reused by the next
+    attempt.
 
     ``stall_timeout_s`` / ``max_attempts`` default from the
     ``MRLN_HF_STALL_TIMEOUT_S`` / ``MRLN_HF_DOWNLOAD_ATTEMPTS`` env vars (read
@@ -601,8 +633,11 @@ def download_with_stall_guard(
         )
         if outcome.ok:
             return outcome.path  # type: ignore[return-value]
-        if outcome.reason == "stalled":
-            _sweep_partials(repo_dir, lock_wait_s=KILLED_LOCK_WAIT_S)
+        # Only a killed child's locks can outlive it for a moment; an exited
+        # one has dropped them, so its sweep does not wait on held locks.
+        _sweep_partials(
+            repo_dir, lock_wait_s=KILLED_LOCK_WAIT_S if outcome.reason == "stalled" else 0.0,
+        )
 
         last_reason, last_detail = outcome.reason, outcome.detail
         logger.warning(

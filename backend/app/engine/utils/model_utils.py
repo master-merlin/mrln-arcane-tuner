@@ -272,24 +272,24 @@ class ModelPathResolver:
                     # SAFETY RAIL: the optimization must NEVER fail a resolve.
                     # If the offline resolve unexpectedly raises (e.g. the
                     # cache was evicted between the manifest check and here),
-                    # fall through to the guarded (resumable) download below.
+                    # fall through to the guarded download below.
                     logger.debug(
                         "snapshot_fastpath_fell_through", repo=repo_id,
                         error=str(e),
                     )
 
-            # A real (or partial-resume) transfer. We can't attach an emitting
-            # tqdm for BYTE progress — HF only routes tqdm_class to the coarse
-            # "Fetching N files" bar (its docstring: "tqdm_class is not passed to
-            # each individual download"), which sits frozen at 0/N while a single
+            # A real transfer. We can't attach an emitting tqdm for BYTE
+            # progress — HF only routes tqdm_class to the coarse "Fetching N
+            # files" bar (its docstring: "tqdm_class is not passed to each
+            # individual download"), which sits frozen at 0/N while a single
             # multi-GB shard downloads. snapshot_byte_progress instead polls the
-            # on-disk cache growth against the repo's total size for true,
-            # resume-aware byte progress — the SAME on-disk signal the guard's
-            # own stall watchdog polls, so it keeps working when the bytes are
-            # written by a child process instead of this one. The online
-            # download re-checks etags and fetches only what's missing, so a
-            # partial cache (whether from an old interruption or a guard-killed
-            # attempt) self-heals.
+            # on-disk cache growth against the repo's total size, so it keeps
+            # working when the bytes are written by a child process instead of
+            # this one. The guard's stall watchdog has its own probe (fresh
+            # stats of the repo's blobs plus hf_xet's log files). A failed
+            # attempt's partials are removed, not resumed; only completed blobs
+            # carry over, and the next download re-checks etags and fetches
+            # only the files still missing.
             logger.info("downloading_snapshot_from_hub", repo=repo_id)
             with snapshot_byte_progress(
                 repo_id=repo_id, model_id=progress_id, category="training",

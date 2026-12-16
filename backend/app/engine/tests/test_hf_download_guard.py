@@ -621,6 +621,81 @@ class TestDownloadWithStallGuard:
         assert len(children.procs) == 1, "xet log writes must reset the stall timer"
         assert not (hub_cache / "models--org--xet-repo").exists()
 
+    def test_xet_log_only_activity_is_bounded(self, tmp_path, caches, monkeypatch):
+        """The xet logs are shared by every process: log lines alone count as
+        activity only for ``XET_LOG_ONLY_GRACE_S`` after the last data change.
+        A child whose only sign of life is log lines is killed once the grace
+        and then the stall window have passed."""
+        from app.engine.utils import hf_download_guard
+
+        _, xet_cache = caches
+        logs = xet_cache / "logs"
+        logs.mkdir()
+        monkeypatch.setattr(hf_download_guard, "XET_LOG_ONLY_GRACE_S", 0.5)
+        done, clock = tmp_path / "done", StepClock()
+
+        def log_line():
+            with open(logs / "xet_0001.log", "ab") as f:
+                f.write(b"chunk\n")
+
+        steps = [None] + [log_line] * 200
+        children = Children(lambda attempt: waiting_child(done, "/resolved/never"))
+        try:
+            with pytest.raises(RuntimeError, match="stalled"):
+                download_with_stall_guard(
+                    repo_id="org/xet-chatter",
+                    stall_timeout_s=0.3,
+                    max_attempts=1,
+                    poll_interval_s=0.01,
+                    clock=clock,
+                    spawn_fn=children,
+                    probe_bytes_fn=scripted_probe(
+                        clock, steps, default_probe("org/xet-chatter"), done, dt=0.1,
+                    ),
+                )
+        finally:
+            children.kill_all()
+
+        assert 0.5 + 0.3 <= clock.t <= 0.5 + 0.3 + 0.3, clock.t
+
+    def test_growing_partial_keeps_log_activity_counted(self, tmp_path, caches, monkeypatch):
+        """While the repo's partial keeps growing, the stall timer keeps
+        resetting long past the log-only grace: only log-only spans are bounded."""
+        from app.engine.utils import hf_download_guard
+
+        hub_cache, xet_cache = caches
+        logs = xet_cache / "logs"
+        logs.mkdir()
+        partial = hub_cache / "models--org--xet-grow" / "blobs" / "abcd.12345678.incomplete"
+        partial.parent.mkdir(parents=True)
+        monkeypatch.setattr(hf_download_guard, "XET_LOG_ONLY_GRACE_S", 0.5)
+        done, clock = tmp_path / "done", StepClock()
+
+        def log_line():
+            with open(logs / "xet_0001.log", "ab") as f:
+                f.write(b"chunk\n")
+
+        steps = [None] + [step for _ in range(15) for step in (append_byte(partial), log_line)]
+        children = Children(lambda attempt: waiting_child(done, "/resolved/xet-grow"))
+        try:
+            result = download_with_stall_guard(
+                repo_id="org/xet-grow",
+                stall_timeout_s=0.3,
+                max_attempts=2,
+                backoff_s=(0.01,),
+                poll_interval_s=0.01,
+                clock=clock,
+                spawn_fn=children,
+                probe_bytes_fn=scripted_probe(
+                    clock, steps, default_probe("org/xet-grow"), done, dt=0.1,
+                ),
+            )
+        finally:
+            children.kill_all()
+
+        assert result == "/resolved/xet-grow"
+        assert len(children.procs) == 1, "a growing partial must keep resetting the timer"
+
     def test_stall_kill_removes_unheld_partials_keeps_held_and_complete(
         self, tmp_path, monkeypatch,
     ):
@@ -755,6 +830,33 @@ class TestDownloadWithStallGuard:
         msg = str(exc_info.value)
         assert "boom" in msg
         assert "org/broken-repo" in msg
+
+    def test_error_attempt_leaves_no_lock_free_partial(self, tmp_path):
+        """An attempt that exits with an error is swept like a stalled one:
+        the partial it left, its lock free, is gone once the guard gives up."""
+        _, complete = repo_with_partial(tmp_path, "aaaa", b"done", "error-repo")
+        partial = complete.parent / "dddd.55555555.incomplete"
+        children = Children(lambda attempt: (
+            "import sys\n"
+            f"open(r'{partial}', 'wb').write(b'half')\n"
+            "sys.stderr.write('connection reset')\n"
+            "sys.exit(1)\n"
+        ))
+        try:
+            with pytest.raises(RuntimeError, match="connection reset"):
+                download_with_stall_guard(
+                    repo_id="org/error-repo",
+                    stall_timeout_s=30,
+                    max_attempts=1,
+                    poll_interval_s=0.01,
+                    spawn_fn=children,
+                    probe_bytes_fn=lambda: 0,
+                )
+        finally:
+            children.kill_all()
+
+        assert not partial.exists()
+        assert complete.read_bytes() == b"done"
 
     def test_env_knobs_used_when_not_passed_explicitly(self, tmp_path, monkeypatch):
         """MRLN_HF_STALL_TIMEOUT_S / MRLN_HF_DOWNLOAD_ATTEMPTS are read at
@@ -995,6 +1097,17 @@ class TestSweepPartials:
             assert partial.read_bytes() == b"open"
         assert hf_download_guard._sweep_partials(str(repo_dir)) == 1
         assert not partial.exists()
+
+    def test_partial_already_gone_is_not_reported_kept(self, tmp_path):
+        """A partial removed by someone else between the listing and the remove
+        is gone, which is what the sweep wants: no ``partial_kept`` warning."""
+        from structlog.testing import capture_logs
+
+        from app.engine.utils.hf_download_guard import _remove_partial
+
+        with capture_logs() as logs:
+            assert _remove_partial(str(tmp_path / "iiii.66666666.incomplete")) == 0
+        assert events(logs, "hf_guarded_download_partial_kept") == []
 
     def test_sweep_missing_blobs_dir_is_zero(self, tmp_path):
         from app.engine.utils.hf_download_guard import _sweep_partials

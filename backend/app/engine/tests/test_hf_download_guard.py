@@ -659,8 +659,13 @@ class TestDownloadWithStallGuard:
         assert 0.5 + 0.3 <= clock.t <= 0.5 + 0.3 + 0.3, clock.t
 
     def test_growing_partial_keeps_log_activity_counted(self, tmp_path, caches, monkeypatch):
-        """While the repo's partial keeps growing, the stall timer keeps
-        resetting long past the log-only grace: only log-only spans are bounded."""
+        """A data change renews the log-only grace: after the first grace has run out, one byte
+        of growth lets log lines alone keep resetting the timer for longer than the stall
+        window. Without the renewal the child is killed during those log lines.
+
+        Each probe sees the step at virtual time 0.1 * n; the baseline is at 0.1. Logs at
+        0.1-0.4 fall in the first grace (until 0.6), the byte lands at 0.6, and the logs at
+        0.7-1.0 span 0.4 > the 0.3 stall window, all within the renewed grace (until 1.1)."""
         from app.engine.utils import hf_download_guard
 
         hub_cache, xet_cache = caches
@@ -675,7 +680,7 @@ class TestDownloadWithStallGuard:
             with open(logs / "xet_0001.log", "ab") as f:
                 f.write(b"chunk\n")
 
-        steps = [None] + [step for _ in range(15) for step in (append_byte(partial), log_line)]
+        steps = [None] + [log_line] * 4 + [None, append_byte(partial)] + [log_line] * 4
         children = Children(lambda attempt: waiting_child(done, "/resolved/xet-grow"))
         try:
             result = download_with_stall_guard(
@@ -694,7 +699,7 @@ class TestDownloadWithStallGuard:
             children.kill_all()
 
         assert result == "/resolved/xet-grow"
-        assert len(children.procs) == 1, "a growing partial must keep resetting the timer"
+        assert len(children.procs) == 1, "growth must renew the log-only grace"
 
     @pytest.mark.parametrize("failing", ["partial-stat", "blobs-listing", "logs-listing"])
     def test_intermittent_probe_errors_do_not_hold_off_the_stall(
@@ -771,7 +776,9 @@ class TestDownloadWithStallGuard:
         # Each attempt's child holds its blob's lock until it is killed, as hub does.
         silent = Children(lambda attempt: (
             "import os, sys, time, filelock\n"
-            f"filelock.FileLock(r'{locks / 'cccc.lock'}').acquire()\n"
+            # a named lock: a discarded one is finalized, and released, at once
+            f"lock = filelock.FileLock(r'{locks / 'cccc.lock'}')\n"
+            "lock.acquire()\n"
             f"open(r'{blobs / f'cccc.{attempt:08x}.incomplete'}', 'wb').write(b'half')\n"
             f"open(r'{tmp_path / f'ready{attempt}'}', 'w').close()\n"
             f"time.sleep({CHILD_WALL_DEADLINE_S})\n"
@@ -788,6 +795,8 @@ class TestDownloadWithStallGuard:
             while not ready.exists() and proc.poll() is None and time.monotonic() < deadline:
                 time.sleep(0.01)
             assert ready.exists(), "attempt child never wrote its partial"
+            with pytest.raises(filelock.Timeout):  # the child still holds its blob's lock
+                filelock.FileLock(str(locks / "cccc.lock"), timeout=0).acquire()
             created.append(blobs / f"cccc.{attempt:08x}.incomplete")
             if len(created) == 1:  # another process starts a download mid-attempt
                 holders.enter_context(held_lock(foreign_lock))
@@ -1165,10 +1174,12 @@ class TestSweepPartials:
             _backend_root, _default_child_env, _guard_repo_dir,
         )
 
-        monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(constants, "HF_HUB_CACHE", "rel-hub")
-        monkeypatch.setattr(constants, "HF_XET_CACHE", "rel-xet")
-        assert os.path.abspath(_backend_root()) != os.path.abspath(tmp_path)
+        cwd = (tmp_path / "a dir with spaces").resolve()
+        cwd.mkdir()
+        monkeypatch.chdir(cwd)
+        monkeypatch.setattr(constants, "HF_HUB_CACHE", "rel hub")
+        monkeypatch.setattr(constants, "HF_XET_CACHE", "rel xet")
+        assert os.path.abspath(_backend_root()) != str(cwd)
         out = subprocess.run(
             [sys.executable, "-c", (
                 "import os\n"
@@ -1178,9 +1189,9 @@ class TestSweepPartials:
             )],
             cwd=_backend_root(), env=_default_child_env(),
             capture_output=True, text=True, timeout=CHILD_WALL_DEADLINE_S, check=True,
-        ).stdout.split()
-        assert out == [str(tmp_path / "rel-hub"), str(tmp_path / "rel-xet")]
-        assert _guard_repo_dir("org/x") == str(tmp_path / "rel-hub" / "models--org--x")
+        ).stdout.splitlines()
+        assert out == [str(cwd / "rel hub"), str(cwd / "rel xet")]
+        assert _guard_repo_dir("org/x") == str(cwd / "rel hub" / "models--org--x")
 
     @pytest.mark.parametrize("override", ["link-root", "link-then-dotdot"])
     def test_cache_roots_resolve_as_hub_resolves_them(self, tmp_path, monkeypatch, override):

@@ -30,15 +30,15 @@ KNOWN, ACCEPTED REGRESSION: with the transfer happening in a child process,
 the parent's ``_capture_per_file`` hook (per-file byte breakdown for the
 top-bar's file list) can't observe the child's tqdm — the ``files`` list in
 progress payloads is empty for a guarded download. Aggregate bytes/percent
-still work correctly because those come from polling the filesystem
-(``_on_disk_bytes``), not from tqdm state.
+come from the parent's own filesystem poll (``download_progress``), not
+from tqdm state; that poll is not this module's.
 
 XET FINDING (checked against ``huggingface_hub`` 1.33.0 + ``hf_xet`` 1.8.0):
 ``_download_to_tmp_and_move`` hands both ``xet_get`` and ``http_get`` a
 per-process ``<blob>.<random8hex>.incomplete`` path in the repo's ``blobs/``
-dir, and hf_xet writes straight into it; its own cache dir
-(``huggingface_hub.constants.HF_XET_CACHE``: ``$HF_XET_CACHE``, else
-``$HF_HOME/xet``) moves only by the log lines it appends there. Healthy
+dir, and hf_xet writes straight into it; in the downloads checked, its own
+cache dir (``huggingface_hub.constants.HF_XET_CACHE``: ``$HF_XET_CACHE``,
+else ``$HF_HOME/xet``) moved only by the log lines it appends there. Healthy
 downloads used to be stall-killed because the probe read ``blobs/`` through
 ``os.scandir``'s cached directory-entry stat, which on Windows (NTFS) keeps
 the size and mtime a file had when it was opened for as long as the writer
@@ -50,14 +50,15 @@ it writes — no need to force ``HF_HUB_DISABLE_XET=1``.
 
 PARTIALS (hub 1.x): the random suffix means a new attempt never resumes an
 earlier attempt's ``.incomplete`` file, and hub deletes it only in a
-``finally`` that a killed child never runs. After a stall kill the guard
-removes the ``.incomplete`` files that attempt created
-(``_remove_new_partials``); a pre-existing one (from before the attempt
-started) is left alone. A partial another process created DURING the attempt
-is indistinguishable by name and is removed too; that is accepted because a
-stall kill only fires after nothing in ``blobs/`` changed for the whole stall
-window, so such a writer has been idle that long as well. What survives a kill is the
-completed blobs and the xet chunk cache, which the next attempt reuses.
+``finally`` that a killed child never runs, so dead partials piled up in
+``blobs/``. Hub holds ``<hub cache>/.locks/<repo folder>/<blob>.lock`` for a
+blob's whole download, so the lock, not the file's age or a failed remove
+(which succeeds on Linux even while the file is open), tells a live partial
+from a dead one. Before the first attempt and after each stall kill the
+guard removes every partial whose lock no process holds, this run's and
+earlier runs' alike (``_sweep_partials``); a held lock, a lock that cannot
+be judged, or a failed remove keeps the partial. What survives a kill is
+the completed blobs, which the next attempt reuses.
 
 Design: ``spawn_fn`` / ``probe_bytes_fn`` / ``poll_interval_s`` / ``clock``
 are all injectable with production defaults, so tests exercise the
@@ -88,6 +89,10 @@ DEFAULT_STALL_TIMEOUT_S = 180.0
 DEFAULT_MAX_ATTEMPTS = 3
 DEFAULT_BACKOFF_S: tuple[float, ...] = (5.0, 15.0)
 DEFAULT_POLL_INTERVAL_S = 1.0
+# How long the sweep after a stall kill waits for each blob lock: on Windows a
+# venv's python.exe is a launcher, and the killed interpreter behind it drops
+# its locks a moment after the launcher is reaped (measured: about 16 ms).
+KILLED_LOCK_WAIT_S = 2.0
 
 _ENV_STALL_TIMEOUT_S = "MRLN_HF_STALL_TIMEOUT_S"
 _ENV_MAX_ATTEMPTS = "MRLN_HF_DOWNLOAD_ATTEMPTS"
@@ -140,6 +145,12 @@ def _default_child_env() -> dict:
     path should appear there — see ``hf_fetch_worker``'s stdout contract).
     """
     env = os.environ.copy()
+    # The worker runs with cwd=backend root, where hub would resolve a relative
+    # cache override differently: hand it the parent's absolute caches, so the
+    # probe and the sweep watch the very dirs the worker writes.
+    for name, root in (("HF_HUB_CACHE", _hub_cache_root()), ("HF_XET_CACHE", _xet_cache_dir())):
+        if root:
+            env[name] = root
     env.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
     env.setdefault("HF_HUB_DISABLE_SYMLINKS", "1")
     env.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "30")
@@ -205,15 +216,51 @@ def _make_default_spawn(
     return _spawn
 
 
-def _xet_cache_dir() -> Optional[str]:
-    """hf_xet's own cache dir (``huggingface_hub.constants.HF_XET_CACHE``:
-    ``$HF_XET_CACHE``, else ``$HF_HOME/xet``), read at call time, or None."""
+def _absolute(path: object) -> Optional[str]:
+    if not isinstance(path, str) or not path:
+        return None
+    return os.path.abspath(os.path.expanduser(path))
+
+
+def _hub_cache_root() -> Optional[str]:
+    """Hub's cache dir (``huggingface_hub.constants.HF_HUB_CACHE``, which holds
+    hub's own override precedence), absolute against this process's cwd, read
+    at call time, or None."""
     try:
         from huggingface_hub import constants
 
-        return constants.HF_XET_CACHE
+        return _absolute(constants.HF_HUB_CACHE)
     except Exception:
         return None
+
+
+def _xet_cache_dir() -> Optional[str]:
+    """hf_xet's own cache dir (``huggingface_hub.constants.HF_XET_CACHE``:
+    ``$HF_XET_CACHE``, else ``$HF_HOME/xet``), absolute, read at call time, or
+    None."""
+    try:
+        from huggingface_hub import constants
+
+        return _absolute(constants.HF_XET_CACHE)
+    except Exception:
+        return None
+
+
+def _guard_repo_dir(repo_id: str) -> Optional[str]:
+    """``<hub cache>/models--<org>--<name>`` for a valid *repo_id*, or None
+    (logged) when the id is invalid: it names the dir the sweep deletes in, so
+    it is never built from an id hub itself would refuse."""
+    root = _hub_cache_root()
+    if not root:
+        return None
+    try:
+        from huggingface_hub.utils import validate_repo_id
+
+        validate_repo_id(repo_id)
+    except Exception as exc:
+        logger.warning("hf_guarded_download_repo_id_invalid", repo=repo_id, error=str(exc))
+        return None
+    return os.path.join(root, "models--" + repo_id.replace("/", "--"))
 
 
 def _tree_signature(root: Optional[str]) -> tuple[int, int, float]:
@@ -244,11 +291,11 @@ def _make_default_probe(repo_id: str) -> Callable[[], object]:
     with that of the xet cache; the watchdog only ever compares consecutive
     probe values for equality, so any equatable return type works — tests
     inject plain byte-count probes. The xet cache is shared by every repo,
-    so another process's xet download also reads as activity here: a missed
-    stall costs one more timeout, a false one kills a healthy download."""
-    from app.api.events.download_progress import _repo_cache_dir
-
-    cache_dir = _repo_cache_dir(repo_id)
+    so another process's xet download also reads as activity here. ACCEPTED
+    RISK: while any other xet download keeps logging, a truly stalled child
+    of this one is never stall-killed (nothing bounds the other process's
+    activity); a false stall would kill a healthy download instead."""
+    cache_dir = _guard_repo_dir(repo_id)
     blobs_dir = os.path.join(cache_dir, "blobs") if cache_dir else None
     xet_dir = _xet_cache_dir()
 
@@ -258,31 +305,117 @@ def _make_default_probe(repo_id: str) -> Callable[[], object]:
     return _probe
 
 
-def _partials(repo_cache_dir: Optional[str]) -> set[str]:
-    """Names of the ``*.incomplete`` files in the repo's ``blobs/`` dir."""
-    if not repo_cache_dir:
-        return set()
+def _partials(repo_cache_dir: str) -> set[str]:
+    """Names of the ``*.incomplete`` files in the repo's ``blobs/`` dir: none
+    when the dir does not exist yet; none, logged, when it cannot be read."""
+    blobs = os.path.join(repo_cache_dir, "blobs")
     try:
-        with os.scandir(os.path.join(repo_cache_dir, "blobs")) as it:
+        with os.scandir(blobs) as it:
             return {e.name for e in it if e.name.endswith(".incomplete")}
-    except OSError:
+    except FileNotFoundError:
+        return set()
+    except OSError as exc:
+        logger.warning("hf_guarded_download_partials_unreadable", path=blobs, error=str(exc))
         return set()
 
 
-def _remove_new_partials(repo_cache_dir: Optional[str], before: set[str]) -> None:
-    """Remove the ``*.incomplete`` files a killed attempt left behind: those
-    in ``blobs/`` now that were not there before it started. Complete blobs
-    and partials that predate the attempt are never touched. A partial another
-    process opened during the attempt is removed as well (names can't tell
-    them apart); it has been as idle as the killed child for the whole stall
-    window, or the kill would not have fired. A file that cannot be removed
-    (still open elsewhere) is logged and left."""
-    for name in sorted(_partials(repo_cache_dir) - before):
-        path = os.path.join(repo_cache_dir or "", "blobs", name)
+def _same_path(a: str, b: str) -> bool:
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(b)
+
+
+def _sweep_target_contained(repo_cache_dir: str) -> bool:
+    """True when the repo's ``blobs/`` and ``.locks/`` dirs resolve to exactly
+    where they belong under the hub cache: a symlinked or junctioned repo dir
+    would point the sweep at files outside the cache, so it is skipped (logged)."""
+    root = os.path.realpath(os.path.dirname(repo_cache_dir))
+    folder = os.path.basename(repo_cache_dir)
+    blobs = os.path.join(repo_cache_dir, "blobs")
+    locks = os.path.join(os.path.dirname(repo_cache_dir), ".locks", folder)
+    ok = _same_path(blobs, os.path.join(root, folder, "blobs"))
+    if ok and os.path.lexists(locks):
+        ok = _same_path(locks, os.path.join(root, ".locks", folder))
+    if not ok:
+        logger.warning("hf_guarded_download_sweep_skipped", repo_dir=repo_cache_dir,
+                       reason="blobs or locks dir resolves outside the hub cache")
+    return ok
+
+
+def _blob_lock_path(repo_cache_dir: str, partial_name: str) -> str:
+    """The lock hub holds for a blob's whole download:
+    ``<hub cache>/.locks/<repo folder>/<blob>.lock``, where ``<blob>`` is the
+    partial's name up to its first dot (``<blob>.<8hex>.incomplete`` and the
+    legacy ``<blob>.incomplete`` map to the same lock)."""
+    return os.path.join(
+        os.path.dirname(repo_cache_dir), ".locks", os.path.basename(repo_cache_dir),
+        partial_name.split(".", 1)[0] + ".lock",
+    )
+
+
+def _remove_partial(path: str) -> int:
+    try:
+        os.remove(path)
+    except OSError as exc:
+        logger.warning("hf_guarded_download_partial_kept", path=path, error=str(exc))
+        return 0
+    return 1
+
+
+def _sweep_one(repo_cache_dir: str, name: str, lock_wait_s: float) -> int:
+    """Remove one partial if no process holds its blob lock; 1 if it went."""
+    import filelock
+
+    path = os.path.join(repo_cache_dir, "blobs", name)
+    lock_path = _blob_lock_path(repo_cache_dir, name)
+    try:
+        os.stat(lock_path)
+    except FileNotFoundError:
+        return _remove_partial(path)  # no lock file: no process holds it
+    except OSError as exc:
+        logger.warning("hf_guarded_download_partial_kept", path=path,
+                       reason="lock unreadable", error=str(exc))
+        return 0
+    lock = filelock.FileLock(lock_path, timeout=lock_wait_s)
+    try:
+        lock.acquire()
+    except filelock.Timeout:
+        logger.info("hf_guarded_download_partial_kept", path=path, reason="lock held")
+        return 0
+    except (NotImplementedError, OSError) as exc:
+        logger.warning("hf_guarded_download_partial_kept", path=path,
+                       reason="lock cannot be judged", error=repr(exc))
+        return 0
+    try:
+        return _remove_partial(path)
+    finally:
         try:
-            os.remove(path)
-        except OSError as exc:
-            logger.warning("hf_guarded_download_partial_kept", path=path, error=str(exc))
+            lock.release()
+        except Exception as exc:
+            logger.warning("hf_guarded_download_lock_release_failed",
+                           path=lock_path, error=repr(exc))
+
+
+def _sweep_partials(repo_cache_dir: Optional[str], lock_wait_s: float = 0.0) -> int:
+    """Remove every ``*.incomplete`` in the repo's ``blobs/`` whose blob lock
+    no process holds; return how many went. Only a lock file confirmed absent
+    (the guard never creates one) or a lock taken within ``lock_wait_s`` (held
+    while the partial goes) lets a partial go; a held lock, one that cannot be
+    judged, or a failed remove keeps it, logged. A ``blobs/`` or ``.locks/``
+    dir that resolves outside the hub cache skips the sweep. Never raises."""
+    if not repo_cache_dir:
+        return 0
+    try:
+        if not _sweep_target_contained(repo_cache_dir):
+            return 0
+        names = sorted(_partials(repo_cache_dir))
+        removed = sum(_sweep_one(repo_cache_dir, name, lock_wait_s) for name in names)
+    except Exception as exc:
+        logger.warning("hf_guarded_download_sweep_failed", repo_dir=repo_cache_dir, error=repr(exc))
+        return 0
+    if removed:
+        logger.info(
+            "hf_guarded_download_partials_removed", repo_dir=repo_cache_dir, count=removed,
+        )
+    return removed
 
 
 # Pipe draining and child killing are shared with the ffmpeg runner, which has
@@ -397,9 +530,10 @@ def download_with_stall_guard(
     shrinks, and same-size preallocated writes); a child with no on-disk
     activity for ``stall_timeout_s`` is killed and the attempt retried (up
     to ``max_attempts``, with a short backoff between attempts). A killed
-    attempt's in-flight ``.incomplete`` files are not resumable in hub 1.x;
-    completed blobs and the xet chunk cache are kept and reused by the
-    next attempt.
+    attempt's ``.incomplete`` files are not resumable in hub 1.x: before the
+    first attempt and after each stall kill, every partial whose blob lock no
+    process holds is removed (``_sweep_partials``); completed blobs are kept
+    and reused by the next attempt.
 
     ``stall_timeout_s`` / ``max_attempts`` default from the
     ``MRLN_HF_STALL_TIMEOUT_S`` / ``MRLN_HF_DOWNLOAD_ATTEMPTS`` env vars (read
@@ -421,9 +555,8 @@ def download_with_stall_guard(
 
     spawn = spawn_fn or _make_default_spawn(repo_id, filename, revision)
     probe = probe_bytes_fn or _make_default_probe(repo_id)
-    from app.api.events.download_progress import _repo_cache_dir
-
-    repo_dir = _repo_cache_dir(repo_id)
+    repo_dir = _guard_repo_dir(repo_id)
+    _sweep_partials(repo_dir)
 
     last_reason = "error"
     last_detail = ""
@@ -432,7 +565,6 @@ def download_with_stall_guard(
             "hf_guarded_download_attempt", repo=repo_id, filename=filename,
             attempt=attempt, max_attempts=attempts_total,
         )
-        partials_before = _partials(repo_dir)
         outcome = _run_one_attempt(
             spawn=spawn, probe=probe, stall_timeout_s=timeout,
             poll_interval_s=poll_interval_s, clock=clock,
@@ -440,7 +572,7 @@ def download_with_stall_guard(
         if outcome.ok:
             return outcome.path  # type: ignore[return-value]
         if outcome.reason == "stalled":
-            _remove_new_partials(repo_dir, partials_before)
+            _sweep_partials(repo_dir, lock_wait_s=KILLED_LOCK_WAIT_S)
 
         last_reason, last_detail = outcome.reason, outcome.detail
         logger.warning(
@@ -457,8 +589,7 @@ def download_with_stall_guard(
         raise RuntimeError(
             f"HF download stalled: no progress for {timeout:.0f}s on attempt "
             f"{attempts_total}/{attempts_total} for '{repo_id}' — check "
-            "network/proxy; completed files and the xet chunk cache are kept "
-            "for the next try"
+            "network/proxy; completed files are kept for the next try"
         )
     raise RuntimeError(
         f"HF download failed for '{repo_id}' after {attempts_total} attempts: "

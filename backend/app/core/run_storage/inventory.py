@@ -61,18 +61,25 @@ def parent_of(path: str) -> str:
     return os.path.dirname(path.rstrip(os.sep) or path)
 
 
-def real_child_of(path: str, parent: str) -> bool:
-    """Whether ``path``'s real folder sits directly in ``parent``'s real folder.
+def real_child(path: str, parent: str) -> Path | None:
+    """``path``'s real path when it is one real folder directly in ``parent``, else ``None``.
 
-    Both sides are resolved by the filesystem (strict), so ``..`` and links are
-    read as the OS reads them. A path that cannot be resolved is outside: any
-    failure gives ``False``, never a pass.
+    Both sides are resolved strictly by the filesystem, so ``..`` is read as
+    the OS reads it. ``path`` itself must not be a link or junction (even one
+    pointing back into ``parent``), and its name must be a plain segment;
+    ``parent`` may be reached through a link. A path that cannot be resolved
+    is refused, never passed. The returned path is the one to use, on read
+    and on store: never the unresolved input.
     """
     try:
-        real = Path(path).resolve(strict=True)
-        return real.parent == Path(parent).resolve(strict=True) and real != real.parent
+        target = Path(path)
+        if target.name in ("", ".", "..") or is_link(target):
+            return None
+        real = target.resolve(strict=True)
+        real_parent = Path(parent).resolve(strict=True)
     except (OSError, RuntimeError, ValueError):
-        return False
+        return None
+    return real if real.parent == real_parent else None
 
 
 @dataclass(frozen=True)

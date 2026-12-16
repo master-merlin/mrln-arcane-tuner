@@ -220,75 +220,104 @@ def _run_and_sibling(tmp_path):
     return run
 
 
-def test_real_child_of_accepts_a_direct_child_folder(tmp_path):
-    from app.core.run_storage.inventory import real_child_of
+def test_real_child_returns_the_real_path_of_a_direct_child_folder(tmp_path):
+    from app.core.run_storage.inventory import real_child
 
     run = _run_and_sibling(tmp_path)
-    assert real_child_of(str(run / "checkpoint-000100"), str(run)) is True
+    expected = (tmp_path / "run" / "checkpoint-000100").resolve()
+    assert real_child(str(run / "checkpoint-000100"), str(run)) == expected
 
 
-def test_real_child_of_rejects_a_literal_dotdot_into_a_sibling(tmp_path):
-    from app.core.run_storage.inventory import real_child_of
+def test_real_child_refuses_a_literal_dotdot_into_a_sibling(tmp_path):
+    from app.core.run_storage.inventory import real_child
 
     run = _run_and_sibling(tmp_path)
     escaping = str(run) + os.sep + os.path.join("..", "run2", "checkpoint-000100")
-    assert real_child_of(escaping, str(run)) is False
+    assert real_child(escaping, str(run)) is None
 
 
-def test_real_child_of_rejects_a_grandchild_the_parent_itself_and_missing_paths(tmp_path):
-    from app.core.run_storage.inventory import real_child_of
+def test_real_child_refuses_a_grandchild_the_parent_itself_and_missing_paths(tmp_path):
+    from app.core.run_storage.inventory import real_child
 
     run = _run_and_sibling(tmp_path)
     (run / "a" / "b").mkdir(parents=True)
-    assert real_child_of(str(run / "a" / "b"), str(run)) is False
-    assert real_child_of(str(run), str(run)) is False
-    assert real_child_of(str(run / "missing"), str(run)) is False
-    assert real_child_of(str(run / "checkpoint-000100"), str(tmp_path / "gone")) is False
+    assert real_child(str(run / "a" / "b"), str(run)) is None
+    assert real_child(str(run), str(run)) is None
+    assert real_child(str(run / "missing"), str(run)) is None
+    assert real_child(str(run / "checkpoint-000100"), str(tmp_path / "gone")) is None
 
 
 @pytest.mark.parametrize("kind", ["symlink_dir", "junction"])
-def test_real_child_of_rejects_a_child_linked_into_a_sibling(tmp_path, kind):
-    from app.core.run_storage.inventory import real_child_of
+def test_real_child_refuses_a_child_linked_into_a_sibling(tmp_path, kind):
+    from app.core.run_storage.inventory import real_child
 
     run = _run_and_sibling(tmp_path)
     make_link(kind, run / "checkpoint-000200", tmp_path / "run2" / "checkpoint-000100")
-    assert real_child_of(str(run / "checkpoint-000200"), str(run)) is False
+    assert real_child(str(run / "checkpoint-000200"), str(run)) is None
 
 
 @pytest.mark.parametrize("kind", ["symlink_dir", "junction"])
-def test_real_child_of_accepts_a_child_under_a_linked_parent(tmp_path, kind):
-    from app.core.run_storage.inventory import real_child_of
+def test_real_child_refuses_a_child_linked_inside_its_own_parent(tmp_path, kind):
+    from app.core.run_storage.inventory import real_child
+
+    run = _run_and_sibling(tmp_path)
+    make_link(kind, run / "checkpoint-000200", run / "checkpoint-000100")
+    assert real_child(str(run / "checkpoint-000200"), str(run)) is None
+
+
+@pytest.mark.parametrize("kind", ["symlink_dir", "junction"])
+def test_real_child_returns_the_target_side_path_under_a_linked_parent(tmp_path, kind):
+    from app.core.run_storage.inventory import real_child
 
     (tmp_path / "real" / "run" / "checkpoint-000100").mkdir(parents=True)
     make_link(kind, tmp_path / "out", tmp_path / "real")
     run = tmp_path / "out" / "run"
-    assert real_child_of(str(run / "checkpoint-000100"), str(run)) is True
+    expected = (tmp_path / "real" / "run" / "checkpoint-000100").resolve()
+    assert real_child(str(run / "checkpoint-000100"), str(run)) == expected
 
 
-def test_real_child_of_agrees_with_the_filesystem_on_generated_paths(tmp_path):
-    """Seeded paths of ``..``, ``.`` and names under a run folder deep enough
-    that four ``..`` stay inside ``tmp_path``. Every named folder on a path is
-    made first, so the OS's own reading of ``..`` and the lexical one agree;
-    the expected value comes from ``os.path.realpath``, not ``Path.resolve``."""
+def _lexical_child(segments: list[str]) -> bool:
+    """A pure walk from the run folder: ``.`` stays, ``..`` steps up. Leaving the
+    run folder is final (its name is never drawn, so no walk comes back). The
+    guard takes only a plain last name: a path ending in ``..`` is refused."""
+    named = [s for s in segments if s != "."]
+    if named and named[-1] == "..":
+        return False
+    depth = 0
+    for segment in segments:
+        if segment == ".":
+            continue
+        depth += -1 if segment == ".." else 1
+        if depth < 0:
+            return False
+    return depth == 1
+
+
+def test_real_child_agrees_with_a_lexical_model_on_generated_paths(tmp_path):
+    """Seeded paths of ``..``, ``.`` and names under a run folder four levels
+    inside ``tmp_path``, so four ``..`` stay inside it. Every named step is made
+    first and nothing is a link, so the OS's reading of ``..`` is the lexical
+    one; the expected value uses no path resolver at all."""
     import random
 
-    from app.core.run_storage.inventory import real_child_of
+    from app.core.run_storage.inventory import real_child
 
-    run = tmp_path / "d1" / "d2" / "d3" / "run"
+    run = tmp_path / "d1" / "d2" / "d3" / "d4" / "run"
     run.mkdir(parents=True)
-    real_run = os.path.realpath(run)
     rng = random.Random(263)
     names = ("checkpoint-000100", "..", ".", "run2", "a")
     seen: set[bool] = set()
+    made: list[Path] = []
     for _ in range(200):
         segments = [rng.choice(names) for _ in range(rng.randint(1, 4))]
         path = str(run)
         for segment in segments:
             path = path + os.sep + segment
             if segment not in ("..", "."):
+                made.append(Path(os.path.normpath(path)))
                 os.makedirs(path, exist_ok=True)
-        real = os.path.realpath(path)
-        expected = os.path.exists(real) and os.path.dirname(real) == real_run
-        assert real_child_of(path, str(run)) is expected, segments
+        expected = _lexical_child(segments)
+        assert (real_child(path, str(run)) is not None) is expected, segments
         seen.add(expected)
+    assert made and all(p.is_relative_to(tmp_path / "d1") for p in made)
     assert seen == {True, False}

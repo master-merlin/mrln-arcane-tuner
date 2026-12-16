@@ -19,6 +19,7 @@ import logging
 import os
 import re
 import time
+from pathlib import Path
 
 import pytest
 from unittest.mock import MagicMock, patch
@@ -305,11 +306,21 @@ def test_restart_for_rebuild_rejects_sibling_dir_sharing_the_run_prefix(jm_job, 
     assert job.status == JobStatus.FAILED
 
 
+_ESCAPES = "checkpoint escapes the run dir"
+
+
 def _sibling_run_checkpoint(tmp_path):
     sibling = tmp_path / "run2" / "checkpoint-000100"
     sibling.mkdir(parents=True)
     (sibling / "training_state.json").write_text("{}", encoding="utf-8")
     return sibling
+
+
+def _assert_escape_rejected(job, restart):
+    """Rejected by containment: a regex rejection says ``invalid checkpoint dir``."""
+    restart.assert_not_called()
+    assert job.status == JobStatus.FAILED
+    assert _ESCAPES in (job.error or ""), job.error
 
 
 def test_restart_for_rebuild_rejects_a_dotdot_sibling_where_the_os_keeps_dotdot(
@@ -326,15 +337,14 @@ def test_restart_for_rebuild_rejects_a_dotdot_sibling_where_the_os_keeps_dotdot(
             patch("app.core.job_manager._RESUMABLE_DIR_RE", re.compile(r"^.*$")), \
             patch.object(mgr, "restart_job") as restart:
         mgr._restart_for_rebuild(job.id, {**_REBUILD, "checkpoint_dir": escaping})
-    restart.assert_not_called()
-    assert job.status == JobStatus.FAILED
+    _assert_escape_rejected(job, restart)
 
 
 @pytest.mark.parametrize("kind", ["symlink_dir", "junction"])
 def test_restart_for_rebuild_rejects_a_checkpoint_linked_into_another_run(
         jm_job, tmp_path, kind):
     """A checkpoint folder the trainer would have made by mkdir, but which is a
-    link into a sibling run: its real parent is not the run folder."""
+    link into a sibling run."""
     from tests.support.links import make_link
 
     mgr, job, _ = jm_job
@@ -344,16 +354,46 @@ def test_restart_for_rebuild_rejects_a_checkpoint_linked_into_another_run(
     with patch.object(mgr, "_get_job_output_dir", return_value=run_dir), \
             patch.object(mgr, "restart_job") as restart:
         mgr._restart_for_rebuild(job.id, {**_REBUILD, "checkpoint_dir": "checkpoint-000200"})
-    restart.assert_not_called()
-    assert job.status == JobStatus.FAILED
+    _assert_escape_rejected(job, restart)
+
+
+@pytest.mark.parametrize("kind", ["symlink_dir", "junction"])
+def test_restart_for_rebuild_rejects_a_checkpoint_linked_inside_its_own_run(
+        jm_job, tmp_path, kind):
+    """The trainer makes its checkpoint folder by mkdir: a link is never its
+    own work, even one whose target sits in the same run."""
+    from tests.support.links import make_link
+
+    mgr, job, _ = jm_job
+    run_dir, ckpt = _run_with_checkpoint(mgr, tmp_path)
+    make_link(kind, tmp_path / "run" / "checkpoint-000200", Path(ckpt))
+    with patch.object(mgr, "_get_job_output_dir", return_value=run_dir), \
+            patch.object(mgr, "restart_job") as restart:
+        mgr._restart_for_rebuild(job.id, {**_REBUILD, "checkpoint_dir": "checkpoint-000200"})
+    _assert_escape_rejected(job, restart)
+
+
+@pytest.mark.parametrize("exc", [
+    OSError(13, "denied"), RuntimeError("link loop"), ValueError("embedded null"),
+])
+def test_restart_for_rebuild_fails_the_job_when_the_checkpoint_cannot_be_resolved(
+        jm_job, tmp_path, exc):
+    """A failed resolve is outside, never inside: the job FAILS through the
+    rejection path."""
+    mgr, job, _ = jm_job
+    run_dir, _ckpt = _run_with_checkpoint(mgr, tmp_path)
+    with patch.object(mgr, "_get_job_output_dir", return_value=run_dir), \
+            patch.object(mgr, "restart_job") as restart:
+        with patch.object(Path, "resolve", side_effect=exc):
+            mgr._restart_for_rebuild(job.id, _REBUILD)
+    _assert_escape_rejected(job, restart)
 
 
 @pytest.mark.parametrize("kind", ["symlink_dir", "junction"])
 def test_restart_for_rebuild_accepts_a_run_under_a_linked_output_root(
         jm_job, tmp_path, kind):
     """Both sides resolve, so a run under a linked output root stays accepted,
-    and the stored path is the unresolved one the guard was given."""
-    from app.core.run_storage.inventory import anchored
+    and every store holds the path the guard returned: the real one."""
     from tests.support.links import make_link
 
     mgr, job, _ = jm_job
@@ -366,8 +406,10 @@ def test_restart_for_rebuild_accepts_a_run_under_a_linked_output_root(
             patch.object(mgr, "restart_job") as restart:
         mgr._restart_for_rebuild(job.id, _REBUILD)
         assert _wait_until(lambda: restart.call_count == 1)
-    expected = anchored(os.path.join(run_dir, "checkpoint-000100"))
-    assert job.config["resume_from_checkpoint"] == expected
+    real = str(ckpt.resolve())
+    assert job.config["resume_from_checkpoint"] == real
+    assert mgr._persist_config.call_args[0][1]["resume_from_checkpoint"] == real
+    assert mgr._persist_status.call_args.kwargs["resumed_from"] == real
 
 
 def test_restart_for_rebuild_rejects_unresumable_checkpoint(jm_job, tmp_path):

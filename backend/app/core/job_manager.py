@@ -41,7 +41,7 @@ from app.core.run_storage.inventory import (
     anchored,
     group_runs,
     parent_of,
-    real_child_of,
+    real_child,
     run_key,
 )
 
@@ -2664,10 +2664,10 @@ class JobManager:
         params is what actually reclaims the optimizer-state VRAM.
 
         Every field here arrives in a LOG FILE, so none of it is trusted.
-        ``checkpoint_dir`` is validated exactly like the user-facing resume
-        path (anchored name regex + containment of its real path inside the
-        run dir's) and the anchored path it validated is what gets persisted
-        (absolute, never the link-resolved one); an empty keep list is rejected
+        ``checkpoint_dir`` must match the anchored name regex and pass the
+        containment guard (``real_child``: one real, non-link folder directly
+        in the run dir's real path); the path the guard RETURNS is the only
+        one read and persisted after it; an empty keep list is rejected
         because an empty ``targeted_layers`` means "train everything"
         downstream — the inverse of a narrowing rebuild. A rejected handoff
         FAILS the job with the reason surfaced: the trainer has already exited
@@ -2684,16 +2684,18 @@ class JobManager:
             if isinstance(raw_patterns, list) else []
 
         run_dir = anchored(self._get_job_output_dir(job))
-        ckpt_path = anchored(os.path.join(run_dir, checkpoint_dir))
+        candidate = anchored(os.path.join(run_dir, checkpoint_dir))
         try:
             if not _RESUMABLE_DIR_RE.match(checkpoint_dir):
                 raise ValueError(f"invalid checkpoint dir {checkpoint_dir!r}")
             # Containment by the real paths (strict resolve of both sides),
-            # never text: on POSIX ``ckpt_path`` keeps its ``..``, and a
-            # sibling run named "<run>2" passes a prefix check. The stored
-            # path below stays ``ckpt_path`` as given, not the resolved one.
-            if not real_child_of(ckpt_path, run_dir):
+            # never text: on POSIX ``candidate`` keeps its ``..``, and a
+            # sibling run named "<run>2" passes a prefix check. Everything
+            # below reads and stores only the path the guard returned.
+            checkpoint = real_child(candidate, run_dir)
+            if checkpoint is None:
                 raise ValueError("checkpoint escapes the run dir")
+            ckpt_path = str(checkpoint)
             if not os.path.isfile(os.path.join(ckpt_path, "training_state.json")):
                 raise ValueError(f"checkpoint {checkpoint_dir!r} is not resumable")
             if not keep_patterns:

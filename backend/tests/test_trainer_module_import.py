@@ -101,12 +101,29 @@ def _imported_names(call: ast.Call, package: str, dunder: bool) -> list[str]:
     return names
 
 
+_UNREAD = object()  # a ``__package__`` the dict display may set, but not literally
+
+
 def _globals_package(node: ast.expr | None) -> str | None:
-    """The literal ``__package__`` of a literal globals dict, if it names one."""
-    if not isinstance(node, ast.Dict):
-        return None
-    return next((_literal(v, str) for k, v in zip(node.keys, node.values)
-                 if k is not None and _literal(k, str) == "__package__"), None)
+    """The ``__package__`` a literal globals dict ends with, if it is literal."""
+    package = _package_entry(node, None) if isinstance(node, ast.Dict) else None
+    return package if isinstance(package, str) else None
+
+
+def _package_entry(node: ast.Dict, package: object) -> object:
+    """``package`` after ``node``'s entries and ``**`` unpackings, in order.
+
+    As the display builds the dict, the last ``__package__`` wins; an entry or
+    unpacking that may set it with no literal value leaves it ``_UNREAD``.
+    """
+    for key, value in zip(node.keys, node.values):
+        if key is None:
+            package = _package_entry(value, package) if isinstance(value, ast.Dict) else _UNREAD
+        elif not isinstance(key, ast.Constant):
+            package = _UNREAD
+        elif key.value == "__package__":
+            package = _literal(value, str) or _UNREAD
+    return package
 
 
 # Loaders by file or by runner: any string in their arguments that is the
@@ -243,6 +260,33 @@ def test_the_matcher_resolves_dunder_import_against_a_literal_package_in_its_glo
     for source, package in (
         ('__import__("run_trainer", {"__package__": "app.engine"}, level=1)', "backend"),
         ('__import__("", {"__package__": "app"}, fromlist=["run_trainer"], level=1)', "backend"),
+    ):
+        assert not _imports_the_trainer_module(source, package), (source, package)
+
+
+def test_the_matcher_reads_the_globals_package_as_the_dict_display_builds_it():
+    """A dict display assigns its entries and ``**`` unpackings in order, so
+    the last ``__package__`` wins; an unpacking it can't read leaves the
+    package unknown, and the file's own package is used."""
+    for source, package in (
+        ('__import__("run_trainer", {"__package__": "app", "__package__": "backend"}, level=1)',
+         "app.engine"),
+        ('__import__("run_trainer", {"__package__": "app", **{"__package__": "backend"}}, level=1)',
+         "app.engine"),
+        ('__import__("run_trainer", {**{"__package__": "app"}, "__package__": "backend"}, level=1)',
+         "app.engine"),
+        ('__import__("run_trainer", {"__package__": "app.engine", **extra}, level=1)', "backend"),
+        ('__import__("run_trainer", {"__package__": "app", **{"x": 1}, **{"__package__": "backend"}},'
+         ' level=1)', "app.engine"),
+    ):
+        assert _imports_the_trainer_module(source, package), (source, package)
+    for source, package in (
+        ('__import__("run_trainer", {"__package__": "backend", "__package__": "app"}, level=1)',
+         "backend"),
+        ('__import__("run_trainer", {"__package__": "backend", **{"__package__": "app"}}, level=1)',
+         "backend"),
+        ('__import__("run_trainer", {**extra, "__package__": "app.engine"}, level=1)', "backend"),
+        ('__import__("run_trainer", {"__package__": "app", **{"x": 1}}, level=1)', "backend"),
     ):
         assert not _imports_the_trainer_module(source, package), (source, package)
 

@@ -8,6 +8,7 @@ breaks unrelated tests that happen to share its worker.
 from __future__ import annotations
 
 import ast
+import importlib.util
 import logging
 import os
 import sys
@@ -48,13 +49,39 @@ def _imports_the_trainer_module(source: str) -> bool:
         if isinstance(node, ast.Call):
             func = node.func
             name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
-            targets = node.args[:1] + [k.value for k in node.keywords if k.arg == "name"]
-            if name in importers and any(
-                    isinstance(t, ast.Constant) and t.value in _NAMES for t in targets):
+            if name in importers and any(n in _NAMES for n in _imported_names(node)):
                 return True
             if name in _FILE_LOADERS and any(_names_the_trainer(n) for n in _call_strings(node)):
                 return True
     return False
+
+
+def _call_arg(call: ast.Call, index: int, keyword: str) -> ast.expr | None:
+    if len(call.args) > index:
+        return call.args[index]
+    return next((k.value for k in call.keywords if k.arg == keyword), None)
+
+
+def _imported_names(call: ast.Call) -> list[str]:
+    """The absolute module names an ``import_module``/``__import__`` call names.
+
+    A relative name is resolved against a literal ``package``; against any
+    other package it is taken as ``backend``'s, so it is never passed unseen.
+    """
+    name = _call_arg(call, 0, "name")
+    if not (isinstance(name, ast.Constant) and isinstance(name.value, str)):
+        return []
+    if not name.value.startswith("."):
+        return [name.value]
+    package = _call_arg(call, 1, "package")
+    if not (isinstance(package, ast.Constant) and isinstance(package.value, str)):
+        package_name = "backend"
+    else:
+        package_name = package.value
+    try:
+        return [importlib.util.resolve_name(name.value, package_name)]
+    except (ImportError, ValueError):
+        return []
 
 
 # Loaders by file or by runner: any string in their arguments that is the
@@ -132,10 +159,18 @@ def test_the_matcher_flags_every_spelling_of_the_trainer_module():
         '__import__("backend.run_trainer")',
         '__import__(name="run_trainer")',
         'from importlib import import_module as load\nload("backend.run_trainer")',
+        "from .. import run_trainer",
+        "from .run_trainer import main",
+        'importlib.import_module(".run_trainer", "backend")',
+        'importlib.import_module(".run_trainer", package="backend")',
+        'importlib.import_module(name="..run_trainer", package="backend.tests")',
+        'importlib.import_module(".run_trainer", __package__)',
     ):
         assert _imports_the_trainer_module(source), source
     for source in ('SCRIPT = "import run_trainer"', "import run_trainer_utils",
-                   'load("run_trainer")'):
+                   'load("run_trainer")',
+                   'importlib.import_module(".run_trainer", "app.engine")',
+                   'importlib.import_module(".hf_fetch_worker", "backend")'):
         assert not _imports_the_trainer_module(source), source
 
 
@@ -169,6 +204,8 @@ def test_the_scan_finds_offenders_through_file_discovery(tmp_path, monkeypatch):
         "app/pkg/raw.py": "import run_trainer\n",
         "app/pkg/qual.py": "from backend import run_trainer as trainer\n",
         "app/pkg/dyn.py": 'import importlib\nimportlib.import_module(name="backend.run_trainer")\n',
+        "app/pkg/rel.py": 'import importlib\nimportlib.import_module(".run_trainer", "backend")\n',
+        "app/pkg/other.py": 'import importlib\nimportlib.import_module(".run_trainer", "app.x")\n',
         "app/pkg/broken.py": "def (\n",
         "app/pkg/literal.py": 'SCRIPT = "import run_trainer"\n',
         "app/locked/hidden.py": "import run_trainer\n",
@@ -193,7 +230,7 @@ def test_the_scan_finds_offenders_through_file_discovery(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "scandir", refusing_scandir)
     assert _offenders(tmp_path, {"tests/support/trainer_module.py"}) == [
         "app/locked/", "app/pkg/broken.py", "app/pkg/dyn.py", "app/pkg/qual.py",
-        "app/pkg/raw.py", "scripts/tool.py", "top.py",
+        "app/pkg/raw.py", "app/pkg/rel.py", "scripts/tool.py", "top.py",
     ]
 
 

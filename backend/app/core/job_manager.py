@@ -2694,9 +2694,19 @@ class JobManager:
             # never text: on POSIX ``candidate`` keeps its ``..``, and a
             # sibling run named "<run>2" passes a prefix check. Everything
             # below reads and stores only the path the guard returned.
-            # A folder that is not there is not resumable, never an escape.
-            if not os.path.lexists(candidate):
-                raise ValueError(f"checkpoint {checkpoint_dir!r} is not resumable: it does not exist")
+            # A folder that is not there is not resumable, never an escape;
+            # any other failure to read it is refused by containment, named.
+            try:
+                os.lstat(candidate)
+            except FileNotFoundError:
+                raise ValueError(
+                    f"checkpoint {checkpoint_dir!r} is not resumable: it does not exist"
+                ) from None
+            except (OSError, ValueError) as exc:
+                raise ValueError(
+                    "checkpoint escapes the run dir: it cannot be resolved "
+                    f"({type(exc).__name__}: {exc})"
+                ) from None
             checkpoint, refusal = real_child(candidate, run_dir)
             if checkpoint is None:
                 raise ValueError(f"checkpoint escapes the run dir: {refusal}")

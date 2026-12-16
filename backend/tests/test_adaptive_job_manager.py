@@ -14,6 +14,7 @@ mock event loop and the DB/queue side effects patched out.
 """
 
 import asyncio
+import copy
 import json
 import logging
 import os
@@ -413,6 +414,10 @@ def test_restart_for_rebuild_accepts_a_run_under_a_linked_output_root(
         checked.append(os.fspath(path))
         return isfile(path)
 
+    # A copy at write time: the mock keeps the live dict, which a later
+    # in-memory correction would hide.
+    persisted: list[dict] = []
+    mgr._persist_config.side_effect = lambda _jid, cfg: persisted.append(copy.deepcopy(cfg))
     with patch.object(mgr, "_get_job_output_dir", return_value=run_dir), \
             patch.object(mgr, "restart_job") as restart:
         with patch("app.core.job_manager.os.path.isfile", recording_isfile):
@@ -423,7 +428,7 @@ def test_restart_for_rebuild_accepts_a_run_under_a_linked_output_root(
     state_reads = [p for p in checked if p.endswith("training_state.json")]
     assert state_reads == [os.path.join(real, "training_state.json")]
     assert job.config["resume_from_checkpoint"] == real
-    assert mgr._persist_config.call_args[0][1]["resume_from_checkpoint"] == real
+    assert [cfg["resume_from_checkpoint"] for cfg in persisted] == [real]
     assert mgr._persist_status.call_args.kwargs["resumed_from"] == real
 
 
@@ -449,6 +454,28 @@ def test_restart_for_rebuild_reports_a_missing_checkpoint_as_not_resumable(jm_jo
     assert job.status == JobStatus.FAILED
     assert "is not resumable" in (job.error or ""), job.error
     assert _ESCAPES not in (job.error or "")
+
+
+def test_restart_for_rebuild_reports_an_unreadable_checkpoint_as_unresolvable(
+        jm_job, tmp_path):
+    """Only a checkpoint that is not there is "missing": an access failure on
+    the first read goes to the containment refusal, with its reason."""
+    mgr, job, _ = jm_job
+    run_dir, ckpt = _run_with_checkpoint(mgr, tmp_path)
+    lstat = os.lstat
+
+    def denied_lstat(path, *args, **kwargs):
+        if os.path.normcase(os.fspath(path)) == os.path.normcase(ckpt):
+            raise PermissionError(13, "denied")
+        return lstat(path, *args, **kwargs)
+
+    with patch.object(mgr, "_get_job_output_dir", return_value=run_dir), \
+            patch.object(mgr, "restart_job") as restart:
+        with patch("app.core.job_manager.os.lstat", denied_lstat):
+            mgr._restart_for_rebuild(job.id, _REBUILD)
+    _assert_escape_rejected(job, restart)
+    assert "PermissionError: [Errno 13] denied" in job.error
+    assert "does not exist" not in job.error
 
 
 def test_restart_for_rebuild_rejects_empty_keep_patterns(jm_job, tmp_path):

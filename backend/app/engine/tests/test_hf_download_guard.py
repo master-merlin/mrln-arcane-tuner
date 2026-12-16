@@ -158,12 +158,18 @@ def part(tag: str, token: str, size: int = 40) -> str:
     return f"{etag(tag, size)}.{token}.incomplete"
 
 
-def repo_with_partial(tmp_path, name: str, content: bytes, repo: str = "sweep"):
-    """``(repo dir, file)``: ``name`` written with ``content`` in ``org/<repo>``'s ``blobs/``."""
+def repo_with_partial(
+    tmp_path, name: str, content: bytes, repo: str = "sweep", locked: bool = True,
+):
+    """``(repo dir, file)``: ``name`` written with ``content`` in ``org/<repo>``'s ``blobs/``;
+    with ``locked``, beside it the free lock file a killed hub download leaves for its blob
+    (``<etag>.lock``, the name's part before its first dot)."""
     repo_dir = tmp_path / "hub" / f"models--org--{repo}"
     (repo_dir / "blobs").mkdir(parents=True, exist_ok=True)
     partial = repo_dir / "blobs" / name
     partial.write_bytes(content)
+    if locked:
+        lock_for(tmp_path, name.split(".")[0], repo).touch()
     return repo_dir, partial
 
 
@@ -958,9 +964,11 @@ class TestDownloadWithStallGuard:
 
     def test_error_attempt_leaves_no_lock_free_partial(self, tmp_path):
         """An attempt that exits with an error is swept like a stalled one:
-        the partial it left, its lock free, is gone once the guard gives up."""
-        _, complete = repo_with_partial(tmp_path, etag("aaaa"), b"done", "error-repo")
+        the partial it left, its lock file left free, is gone once the guard gives up."""
+        _, complete = repo_with_partial(
+            tmp_path, etag("aaaa"), b"done", "error-repo", locked=False)
         partial = complete.parent / part("dddd", "55555555")
+        lock_for(tmp_path, etag("dddd"), "error-repo").touch()
         children = Children(lambda attempt: (
             "import sys\n"
             f"open(r'{partial}', 'wb').write(b'half')\n"
@@ -1024,6 +1032,45 @@ def events(logs, name: str) -> list[dict]:
     return [entry for entry in logs if entry.get("event") == name]
 
 
+CACHE_ENV = ("HF_HOME", "HF_HUB_CACHE", "HF_XET_CACHE")
+
+
+class _Launched(Exception):
+    pass
+
+
+def worker_launch(monkeypatch, repo_id: str = "org/x") -> dict:
+    """The ``Popen`` keyword arguments the default spawn starts the worker with (its ``cwd`` and
+    ``env``), captured without starting it."""
+    from app.engine.utils import hf_download_guard
+
+    seen: dict = {}
+
+    def popen(cmd, **kwargs):
+        seen.update(kwargs)
+        raise _Launched
+
+    with monkeypatch.context() as patched:
+        patched.setattr(hf_download_guard.subprocess, "Popen", popen)
+        with pytest.raises(_Launched):
+            hf_download_guard._make_default_spawn(repo_id, None, None)()
+    return seen
+
+
+def worker_hub_cache(launch: dict) -> str:
+    """The hub cache a worker started with ``launch``'s cwd and env reads, resolved as hub
+    resolves it (``Path(cache).expanduser().resolve()``)."""
+    return subprocess.run(
+        [sys.executable, "-c", (
+            "from pathlib import Path\n"
+            "from huggingface_hub import constants\n"
+            "print(Path(constants.HF_HUB_CACHE).expanduser().resolve())\n"
+        )],
+        cwd=launch.get("cwd"), env=launch["env"],
+        capture_output=True, text=True, timeout=CHILD_WALL_DEADLINE_S, check=True,
+    ).stdout.strip()
+
+
 class TestSweepPartials:
     @pytest.mark.parametrize("error", [
         filelock.Timeout("x"),
@@ -1077,9 +1124,11 @@ class TestSweepPartials:
         from app.engine.utils.hf_download_guard import _sweep_partials
 
         repo_dir, partial = repo_with_partial(tmp_path, part("vvvv", "12345678", size), b"live")
-        with held_lock(lock_for(tmp_path, etag("vvvv", size))):
+        lock = lock_for(tmp_path, etag("vvvv", size))
+        with held_lock(lock):
             assert _sweep_partials(str(repo_dir)) == 0
             assert partial.read_bytes() == b"live"
+        lock.touch()  # freed but left behind, as by a killed holder (Windows' release unlinks it)
         assert _sweep_partials(str(repo_dir)) == 1
         assert not partial.exists()
 
@@ -1144,6 +1193,59 @@ class TestSweepPartials:
         free = filelock.FileLock(str(lock), timeout=0)
         free.acquire()
         free.release()
+
+    def test_sweep_keeps_partial_without_its_lock_file(self, tmp_path):
+        """Only a partial whose blob lock file exists, taken free, goes. With no lock file
+        nothing proves the name is a dead partial: a completed blob whose server-supplied etag
+        has the partial's form (hub then holds ``<that whole name>.lock``, not the etag-prefix
+        lock) stays, and so does a leftover whose lock file was removed."""
+        from structlog.testing import capture_logs
+
+        from app.engine.utils.hf_download_guard import _sweep_partials
+
+        repo_dir, leftover = repo_with_partial(
+            tmp_path, part("nolk", "12345678"), b"left", locked=False)
+        odd_etag = part("odd", "12345678")
+        _, blob = repo_with_partial(tmp_path, odd_etag, b"complete", locked=False)
+        lock_for(tmp_path, odd_etag).touch()
+        with capture_logs() as logs:
+            assert _sweep_partials(str(repo_dir)) == 0
+        assert leftover.read_bytes() == b"left"
+        assert blob.read_bytes() == b"complete"
+        kept = events(logs, "hf_guarded_download_partial_kept")
+        assert sorted(entry["path"] for entry in kept) == sorted([str(leftover), str(blob)])
+        assert {entry["reason"] for entry in kept} == {"no lock file"}
+
+    def test_sweep_target_logged_when_root_cannot_be_inspected(self, tmp_path, monkeypatch):
+        """A hub cache root whose inspection fails (here, access denied) is not taken for an
+        absent one: the sweep is skipped with a warning, so kept partials are never silent."""
+        from structlog.testing import capture_logs
+
+        from app.engine.utils import hf_download_guard
+
+        root = str(tmp_path / "hub")
+        real_stat = os.stat
+
+        def stat(path, *args, **kwargs):
+            if os.path.normcase(os.fspath(path)) == os.path.normcase(root):
+                raise PermissionError(path)
+            return real_stat(path, *args, **kwargs)
+
+        with monkeypatch.context() as patched, capture_logs() as logs:
+            patched.setattr(hf_download_guard.os, "stat", stat)
+            assert hf_download_guard._sweep_repo_dir("org/x", root) is None
+        skipped = events(logs, "hf_guarded_download_sweep_skipped")
+        assert [entry["log_level"] for entry in skipped] == ["warning"]
+        assert "PermissionError" in skipped[0]["error"]
+
+    def test_sweep_target_none_without_root_dir(self, tmp_path):
+        from structlog.testing import capture_logs
+
+        from app.engine.utils.hf_download_guard import _sweep_repo_dir
+
+        with capture_logs() as logs:
+            assert _sweep_repo_dir("org/x", str(tmp_path / "absent")) is None
+        assert logs == []
 
     def test_sweep_removes_partial_whose_holder_was_killed(self, tmp_path):
         """A killed hub child leaves its lock file behind (POSIX never deletes it); the OS
@@ -1229,10 +1331,13 @@ class TestSweepPartials:
             redirect_dir(repo_dir / "blobs", outside)
             partial = outside / part("mmmm", "99999999")
             partial.write_bytes(b"elsewhere")
+            lock_for(tmp_path, etag("mmmm")).touch()
         else:
-            _, partial = repo_with_partial(tmp_path, part("mmmm", "99999999"), b"elsewhere")
+            _, partial = repo_with_partial(
+                tmp_path, part("mmmm", "99999999"), b"elsewhere", locked=False)
             (tmp_path / "hub" / ".locks").mkdir()
             redirect_dir(tmp_path / "hub" / ".locks" / repo_dir.name, outside)
+            (outside / f"{etag('mmmm')}.lock").touch()
         with capture_logs() as logs:
             assert _sweep_partials(str(repo_dir)) == 0
         assert partial.read_bytes() == b"elsewhere"
@@ -1244,39 +1349,93 @@ class TestSweepPartials:
         assert _guard_repo_dir("org/../../escape") is None
         assert _guard_repo_dir("org/fine").endswith("models--org--fine")
 
-    def test_relative_cache_override_resolves_alike_in_guard_and_worker(
-        self, tmp_path, monkeypatch,
+    @pytest.mark.parametrize("setting", ["relative", "nested-vars"])
+    def test_worker_reads_the_cache_setting_as_the_guard_does(
+        self, tmp_path, monkeypatch, setting,
     ):
-        """The worker runs with cwd=backend root; a relative cache override must still name
-        the dirs the guard probes and sweeps."""
+        """The worker gets the parent's own cache settings and cwd, never a rewritten path, so
+        hub in the worker reads them exactly as hub read them in the guard's process: a relative
+        override against the same cwd, and a value whose variables expand to another ``$NAME``
+        expanded once, as hub expands it, never twice."""
         from huggingface_hub import constants
 
-        from app.engine.utils.hf_download_guard import (
-            _backend_root, _default_child_env, _guard_repo_dir,
-        )
+        from app.engine.utils.hf_download_guard import _backend_root, _resolve_caches
 
         cwd = (tmp_path / "a dir with spaces").resolve()
         cwd.mkdir()
         monkeypatch.chdir(cwd)
-        monkeypatch.setattr(constants, "HF_HUB_CACHE", "rel hub")
-        monkeypatch.setattr(constants, "HF_XET_CACHE", "rel xet")
         assert os.path.abspath(_backend_root()) != str(cwd)
-        out = subprocess.run(
-            [sys.executable, "-c", (
-                "import os\n"
-                "from huggingface_hub import constants\n"
-                "print(os.path.abspath(constants.HF_HUB_CACHE))\n"
-                "print(os.path.abspath(constants.HF_XET_CACHE))\n"
-            )],
-            cwd=_backend_root(), env=_default_child_env(),
-            capture_output=True, text=True, timeout=CHILD_WALL_DEADLINE_S, check=True,
-        ).stdout.splitlines()
-        assert out == [str(cwd / "rel hub"), str(cwd / "rel xet")]
-        assert _guard_repo_dir("org/x") == str(cwd / "rel hub" / "models--org--x")
+        if setting == "relative":
+            raw = "rel hub"
+        else:
+            monkeypatch.setenv("STAGE", "test")
+            monkeypatch.setenv("CACHE_BASE", os.path.join(str(tmp_path), "$STAGE", "data"))
+            raw = os.path.join("$CACHE_BASE", "hub")
+        monkeypatch.setenv("HF_HUB_CACHE", raw)
+        monkeypatch.setattr(constants, "HF_HUB_CACHE", os.path.expandvars(raw))  # hub's import
+
+        guard_root = _resolve_caches().hub
+        launch = worker_launch(monkeypatch)
+        assert {k: launch["env"].get(k) for k in CACHE_ENV} == {
+            k: os.environ.get(k) for k in CACHE_ENV}
+        assert worker_hub_cache(launch) == guard_root
+        if setting == "nested-vars":
+            assert guard_root == os.path.join(str(tmp_path), "$STAGE", "data", "hub")
+
+    def test_failed_cache_lookup_never_changes_where_the_worker_downloads(
+        self, tmp_path, monkeypatch,
+    ):
+        """A cache setting hub itself cannot resolve (here, ``~`` with no home dir) leaves the
+        worker's environment exactly the parent's, on every attempt: the worker meets the same
+        setting hub would, never a path the guard made up. The sweep is skipped, logged; the
+        probe watches what it can read."""
+        from huggingface_hub import constants
+        from structlog.testing import capture_logs
+
+        from app.engine.utils import hf_download_guard
+
+        monkeypatch.setenv("HF_HUB_CACHE", os.path.join("~", "hub"))
+        monkeypatch.setattr(constants, "HF_HUB_CACHE", os.path.join("~", "hub"))
+        real_absolute = hf_download_guard._absolute
+
+        def absolute(path, strict=False):
+            if path == constants.HF_HUB_CACHE:
+                raise RuntimeError("Could not determine home directory.")
+            return real_absolute(path, strict=strict)
+
+        launches, probed = [], []
+        real_popen = subprocess.Popen
+
+        def popen(cmd, **kwargs):
+            launches.append(kwargs)
+            return real_popen([sys.executable, "-c", "import sys; sys.exit(1)"],
+                              stdin=kwargs["stdin"], stdout=kwargs["stdout"],
+                              stderr=kwargs["stderr"], text=True)
+
+        def make_probe(repo_dir, *args):
+            probed.append(repo_dir)
+            return lambda: 0
+
+        monkeypatch.setattr(hf_download_guard, "_absolute", absolute)
+        monkeypatch.setattr(hf_download_guard, "_make_default_probe", make_probe)
+        with monkeypatch.context() as patched, capture_logs() as logs:
+            patched.setattr(hf_download_guard.subprocess, "Popen", popen)
+            with pytest.raises(RuntimeError, match="after 2 attempts"):
+                download_with_stall_guard(
+                    repo_id="org/x", stall_timeout_s=30, max_attempts=2, backoff_s=(0.0,),
+                    poll_interval_s=0.01,
+                )
+        assert len(launches) == 2
+        for launch in launches:
+            assert launch.get("cwd") is None
+            assert {k: launch["env"].get(k) for k in CACHE_ENV} == {
+                k: os.environ.get(k) for k in CACHE_ENV}
+        assert probed == [None, None]
+        assert len(events(logs, "hf_guarded_download_sweep_skipped")) == 3  # before, after each
 
     @pytest.mark.parametrize("override", ["link-root", "link-then-dotdot"])
     def test_cache_roots_resolve_as_hub_resolves_them(self, tmp_path, monkeypatch, override):
-        """The guard sweeps, and hands the worker, exactly the cache hub itself uses,
+        """The guard sweeps exactly the cache hub itself uses, and the worker reads,
         ``Path(cache).expanduser().resolve()``: through a linked dir, and with a ``..`` after
         one, which the OS follows from the link's target, not lexically. The dir the lexical
         reading names keeps its partial."""
@@ -1284,9 +1443,7 @@ class TestSweepPartials:
 
         from huggingface_hub import constants
 
-        from app.engine.utils.hf_download_guard import (
-            _backend_root, _default_child_env, _guard_repo_dir, _sweep_partials,
-        )
+        from app.engine.utils.hf_download_guard import _guard_repo_dir, _sweep_partials
 
         (tmp_path / "mnt").mkdir()
         redirect_dir(tmp_path / "mnt" / "link", tmp_path / "vol" / "data")
@@ -1294,30 +1451,21 @@ class TestSweepPartials:
             "link-root": tmp_path / "mnt" / "link" / "hub",
             "link-then-dotdot": tmp_path / "mnt" / "link" / ".." / "hub",
         }[override]
+        monkeypatch.setenv("HF_HUB_CACHE", str(given))
         monkeypatch.setattr(constants, "HF_HUB_CACHE", str(given))
-        monkeypatch.setattr(constants, "HF_XET_CACHE", str(given) + "-xet")
         hub_form = str(Path(given).expanduser().resolve())
         lexical = os.path.abspath(given)
         for root in (lexical, hub_form):  # one dir when both name it: hub's write is last
             blobs = Path(root) / "models--org--x" / "blobs"
             blobs.mkdir(parents=True, exist_ok=True)
             (blobs / part("rrrr", "12345678")).write_bytes(root.encode())
+            locks = Path(root) / ".locks" / "models--org--x"
+            locks.mkdir(parents=True, exist_ok=True)
+            (locks / f"{etag('rrrr')}.lock").touch()
         separate = os.path.realpath(lexical) != hub_form
 
-        env = _default_child_env()
-        assert env["HF_HUB_CACHE"] == hub_form
-        assert env["HF_XET_CACHE"] == str(Path(str(given) + "-xet").resolve())
         assert _guard_repo_dir("org/x") == os.path.join(hub_form, "models--org--x")
-        out = subprocess.run(
-            [sys.executable, "-c", (
-                "from pathlib import Path\n"
-                "from huggingface_hub import constants\n"
-                "print(Path(constants.HF_HUB_CACHE).expanduser().resolve())\n"
-            )],
-            cwd=_backend_root(), env=env,
-            capture_output=True, text=True, timeout=CHILD_WALL_DEADLINE_S, check=True,
-        ).stdout.splitlines()
-        assert out == [hub_form]
+        assert worker_hub_cache(worker_launch(monkeypatch)) == hub_form
         assert _sweep_partials(_guard_repo_dir("org/x")) == 1
         assert not (Path(hub_form) / "models--org--x" / "blobs" / part("rrrr", "12345678")).exists()
         if separate:
@@ -1375,10 +1523,14 @@ class TestSweepPartials:
         fresh = tmp_path / "fresh" / "hub"
         monkeypatch.setattr(constants, "HF_HUB_CACHE", str(fresh))
         partial = fresh / "models--org--late" / "blobs" / part("late", "12345678")
+        lock = fresh / ".locks" / "models--org--late" / f"{etag('late')}.lock"
+        wrote = tmp_path / "wrote"
         children = Children(lambda attempt: (
             "import os, sys\n"
-            f"os.makedirs(r'{partial.parent}', exist_ok=True)\n"
-            f"open(r'{partial}', 'wb').write(b'half')\n"
+            f"for path in ({str(partial)!r}, {str(lock)!r}):\n"
+            "    os.makedirs(os.path.dirname(path), exist_ok=True)\n"
+            "    open(path, 'wb').write(b'half')\n"
+            f"open({str(wrote)!r}, 'a').write('{attempt}')\n"
             "sys.exit(1)\n"
         ))
         seen = []
@@ -1388,58 +1540,16 @@ class TestSweepPartials:
             return children()
 
         try:
-            with pytest.raises(RuntimeError):
+            with pytest.raises(RuntimeError, match="after 2 attempts: exit code 1"):
                 download_with_stall_guard(
                     repo_id="org/late", stall_timeout_s=30, max_attempts=2, backoff_s=(0.0,),
                     poll_interval_s=0.01, spawn_fn=spawn, probe_bytes_fn=lambda: 0,
                 )
         finally:
             children.kill_all()
+        assert wrote.read_text() == "12"  # both children wrote their partial
         assert seen == [False, False]
         assert not partial.exists()
-
-    def test_worker_and_watchdog_share_each_attempts_cache_lookup(self, tmp_path, monkeypatch):
-        """Each attempt looks the hub cache up once, and the worker's cache and the dir the
-        watchdog probes both come from that one lookup, even when lookups disagree from one
-        call to the next; a failed lookup falls back to the same path for both."""
-        from huggingface_hub import constants
-
-        from app.engine.utils import hf_download_guard
-
-        hub = str(tmp_path / "hub")
-        real_absolute = hf_download_guard._absolute
-        answers = itertools.cycle(["a", "b", OSError("lookup failed")])
-
-        def absolute(path, strict=False):
-            if path != constants.HF_HUB_CACHE:
-                return real_absolute(path, strict=strict)
-            answer = next(answers)
-            if isinstance(answer, Exception):
-                raise answer
-            return os.path.join(str(tmp_path), f"hub-{answer}")
-
-        worker_roots, probed = [], []
-        real_popen = subprocess.Popen
-
-        def popen(cmd, *, env, **kwargs):
-            worker_roots.append(env.get("HF_HUB_CACHE"))
-            return real_popen([sys.executable, "-c", "import sys; sys.exit(1)"], **kwargs)
-
-        def make_probe(repo_dir, *args):
-            probed.append(repo_dir)
-            return lambda: 0
-
-        monkeypatch.setattr(hf_download_guard, "_absolute", absolute)
-        monkeypatch.setattr(hf_download_guard, "_make_default_probe", make_probe)
-        monkeypatch.setattr(hf_download_guard.subprocess, "Popen", popen)
-        with pytest.raises(RuntimeError):
-            download_with_stall_guard(
-                repo_id="org/x", stall_timeout_s=30, max_attempts=4, backoff_s=(0.0,),
-                poll_interval_s=0.01,
-            )
-        assert len(worker_roots) == 4
-        assert probed == [os.path.join(root, "models--org--x") for root in worker_roots]
-        assert hub in worker_roots  # the failed lookup's fallback: hub's own setting
 
     def test_sweep_keeps_partial_when_remove_fails(self, tmp_path, monkeypatch):
         from app.engine.utils import hf_download_guard
@@ -1452,6 +1562,9 @@ class TestSweepPartials:
             patched.setattr(hf_download_guard.os, "remove", refuse)
             assert hf_download_guard._sweep_partials(str(repo_dir)) == 0
             assert partial.read_bytes() == b"open"
+        # The sweep's own release unlinks the lock file on Windows; a lock file there again
+        # (POSIX keeps it) lets the next sweep remove the partial.
+        lock_for(tmp_path, etag("hhhh")).touch()
         assert hf_download_guard._sweep_partials(str(repo_dir)) == 1
         assert not partial.exists()
 

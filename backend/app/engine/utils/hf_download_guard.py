@@ -57,10 +57,12 @@ earlier attempt's ``.incomplete`` file, and hub deletes it only in a
 blob's whole download, so the lock, not the file's age or a failed remove
 (which succeeds on Linux even while the file is open), tells a live partial
 from a dead one. Before the first attempt and after each failed attempt
-(stalled or error) the guard removes every partial whose lock no process holds, this run's and
-earlier runs' alike (``_sweep_partials``); a held lock, a lock that cannot
-be judged, or a failed remove keeps the partial. What survives a kill is
-the completed blobs, which the next attempt reuses.
+(stalled or error) the guard removes every partial whose lock file exists
+and no process holds it, this run's and earlier runs' alike
+(``_sweep_partials``); no lock file (a killed child leaves its own behind),
+a held lock, a lock that cannot be judged, or a failed remove keeps the
+partial. What survives a kill is the completed blobs, which the next
+attempt reuses.
 
 Design: ``spawn_fn`` / ``probe_bytes_fn`` / ``poll_interval_s`` / ``clock``
 are all injectable with production defaults, so tests exercise the
@@ -72,6 +74,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -152,7 +155,7 @@ def _backend_root() -> str:
     )
 
 
-def _default_child_env(caches: Optional["_Caches"] = None) -> dict:
+def _default_child_env() -> dict:
     """Child env for the worker subprocess.
 
     The ``os.environ.setdefault(...)`` calls at the top of ``model_utils.py``
@@ -163,16 +166,14 @@ def _default_child_env(caches: Optional["_Caches"] = None) -> dict:
     also sets these itself before importing ``huggingface_hub``), plus a
     defensive default download timeout and a quiet stdout (only the resolved
     path should appear there — see ``hf_fetch_worker``'s stdout contract).
+
+    The cache settings (``HF_HOME``, ``HF_HUB_CACHE``, ``HF_XET_CACHE``) are
+    the parent's own, never rewritten: run from the parent's cwd
+    (``_make_default_spawn``), hub in the worker reads them exactly as hub in
+    the parent did, and the guard only watches and cleans what that reading
+    names.
     """
     env = os.environ.copy()
-    # The worker runs with cwd=backend root, where hub would resolve a relative
-    # cache override differently: hand it the attempt's caches (*caches*, one
-    # lookup, else a fresh ``_resolve_caches``), so the probe and the sweep
-    # watch the very dirs the worker writes.
-    caches = caches or _resolve_caches()
-    for name, root in (("HF_HUB_CACHE", caches.hub), ("HF_XET_CACHE", caches.xet)):
-        if root:
-            env[name] = root
     env.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
     env.setdefault("HF_HUB_DISABLE_SYMLINKS", "1")
     env.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "30")
@@ -180,27 +181,36 @@ def _default_child_env(caches: Optional["_Caches"] = None) -> dict:
     return env
 
 
+# Runs ``hf_fetch_worker`` as ``-m`` would from the backend root (that root as
+# ``sys.path[0]``) while the child keeps the parent's cwd, against which hub
+# resolves a relative cache setting: the backend root comes in as argv[1].
+_WORKER_BOOTSTRAP = (
+    "import sys\n"
+    "sys.path[0] = sys.argv.pop(1)\n"
+    "import runpy\n"
+    "runpy.run_module('app.engine.utils.hf_fetch_worker', run_name='__main__', alter_sys=True)\n"
+)
+
+
 def _make_default_spawn(
     repo_id: str, filename: Optional[str], revision: Optional[str],
-    caches: Optional["_Caches"] = None,
 ) -> Callable[[], "subprocess.Popen[str]"]:
     """Build the production ``spawn_fn``: a fresh ``hf_fetch_worker`` child
-    per call, so a retried attempt gets a brand-new process, its caches
-    *caches* (``_default_child_env``)."""
+    per call, so a retried attempt gets a brand-new process, with the
+    parent's cwd and cache settings (``_default_child_env``)."""
     payload = json.dumps({
         "repo_id": repo_id, "filename": filename, "revision": revision,
     })
     backend_root = _backend_root()
 
     def _spawn() -> "subprocess.Popen[str]":
-        cmd = [sys.executable, "-u", "-m", "app.engine.utils.hf_fetch_worker"]
+        cmd = [sys.executable, "-u", "-c", _WORKER_BOOTSTRAP, backend_root]
         creationflags = 0
         if os.name == "nt":
             creationflags = subprocess.CREATE_NO_WINDOW
         proc = subprocess.Popen(
             cmd,
-            cwd=backend_root,
-            env=_default_child_env(caches),
+            env=_default_child_env(),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -242,14 +252,15 @@ def _make_default_spawn(
 
 def _absolute(path: object, strict: bool = False) -> Optional[str]:
     # The deliberate exception to resolving nothing against the cwd: a cache
-    # override is resolved exactly as hub resolves its cache dir
+    # setting is resolved exactly as hub resolves its cache dir
     # (``Path(cache_dir).expanduser().resolve()``, file_download.py), against
-    # the cwd and through links before any ``..``, because the worker and the
-    # sweep must see the very cache hub would use. Never ``abspath``: it
-    # collapses ``..`` lexically, which differs from hub after a symlink.
-    # ``strict`` raises on any lookup that fails: hub's non-strict form keeps
-    # the unresolved rest of the path and may then read a ``..`` lexically.
-    if not isinstance(path, str) or not path:
+    # the cwd (the worker's too: it keeps the parent's) and through links
+    # before any ``..``, because the probe and the sweep must see the very
+    # cache the worker uses. Never ``abspath``: it collapses ``..`` lexically,
+    # which differs from hub after a symlink. ``strict`` raises on any lookup
+    # that fails: hub's non-strict form keeps the unresolved rest of the path
+    # and may then read a ``..`` lexically.
+    if not isinstance(path, str):
         return None
     return str(Path(path).expanduser().resolve(strict=strict))
 
@@ -257,8 +268,9 @@ def _absolute(path: object, strict: bool = False) -> Optional[str]:
 def _hf_cache_dir(name: str, strict: bool = False) -> Optional[str]:
     """``huggingface_hub.constants.<name>`` (``HF_HUB_CACHE`` or
     ``HF_XET_CACHE``, which hold hub's own override precedence), resolved as
-    hub resolves it against this process's cwd, read at call time, or None;
-    with ``strict``, None too when any lookup on the way fails."""
+    hub resolves it against this process's cwd, read at call time, or None
+    when that lookup fails (with ``strict``, any lookup on the way). Only
+    watched and cleaned: the worker gets the setting itself, never this."""
     try:
         from huggingface_hub import constants
 
@@ -268,33 +280,16 @@ def _hf_cache_dir(name: str, strict: bool = False) -> Optional[str]:
 
 
 class _Caches(NamedTuple):
-    """One lookup of hub's cache roots: what one attempt's worker, probe and
-    sweep all use."""
+    """One lookup of hub's cache roots: what one attempt's probe and sweeps
+    watch. None for a root whose lookup failed: nothing of it is watched."""
 
     hub: Optional[str]
     xet: Optional[str]
 
 
-def _cache_root(name: str) -> Optional[str]:
-    """``huggingface_hub.constants.<name>`` resolved by hub's own rule
-    (``_absolute``); when that lookup fails, the setting made absolute, so
-    the worker and the watchdog, handed this one value, never diverge. None
-    when hub has no such setting."""
-    try:
-        from huggingface_hub import constants
-
-        raw = getattr(constants, name)
-    except Exception:
-        return None
-    try:
-        return _absolute(raw)
-    except Exception:
-        return os.path.abspath(raw) if isinstance(raw, str) and raw else None
-
-
 def _resolve_caches() -> _Caches:
     """The hub and xet cache roots, one lookup each: made once per attempt."""
-    return _Caches(_cache_root("HF_HUB_CACHE"), _cache_root("HF_XET_CACHE"))
+    return _Caches(_hf_cache_dir("HF_HUB_CACHE"), _hf_cache_dir("HF_XET_CACHE"))
 
 
 def _guard_repo_dir(repo_id: str, root: Optional[str] = None) -> Optional[str]:
@@ -474,10 +469,21 @@ def _sweep_skipped(repo_cache_dir: str, reason: str, exc: Optional[BaseException
 def _sweep_repo_dir(repo_id: str, root: Optional[str]) -> Optional[str]:
     """The repo dir the sweep may act on, under *root*, the hub cache an
     attempt used: looked up again each time, so a root an attempt created is
-    swept after it. No root dir yet: nothing to sweep. A root that a strict
-    lookup made now does not confirm (a failed lookup, a changed setting)
-    skips this sweep (logged); the download still runs."""
-    if not root or not os.path.isdir(root):
+    swept after it. No root dir yet: nothing to sweep. A root whose lookup
+    failed, one that cannot be inspected, or one that a strict lookup made now
+    does not confirm (a failed lookup, a changed setting) skips this sweep
+    (logged); the download still runs."""
+    if not root:
+        _sweep_skipped(repo_id, "hub cache root cannot be resolved")
+        return None
+    try:
+        if not stat.S_ISDIR(os.stat(root).st_mode):
+            _sweep_skipped(root, "hub cache root is not a dir")
+            return None
+    except FileNotFoundError:
+        return None  # no root dir yet: nothing to sweep
+    except OSError as exc:
+        _sweep_skipped(root, "hub cache root cannot be inspected", exc)
         return None
     confirmed = _hf_cache_dir("HF_HUB_CACHE", strict=True)
     if not confirmed or os.path.normcase(confirmed) != os.path.normcase(root):
@@ -511,10 +517,13 @@ def _remove_partial(path: str) -> int:
 
 
 def _sweep_one(repo_cache_dir: str, name: str) -> Optional[int]:
-    """Remove one partial if no process holds its blob's lock, trying it once:
-    1 if it went, 0 if it stays, None while the lock is held. A lock file
-    confirmed absent is free (the guard never creates one); a present one is
-    taken, and held, while the partial goes."""
+    """Remove one partial if its blob's lock file exists and no process holds
+    it, trying it once: 1 if it went, 0 if it stays, None while the lock is
+    held. The lock is taken, and held, while the partial goes. A partial with
+    no lock file stays: nothing then proves the name a dead partial (a
+    completed blob whose server-given etag has the partial's form is locked
+    under its whole name), so a leftover whose lock file was removed stays
+    too, logged."""
     import filelock
 
     path = os.path.join(repo_cache_dir, "blobs", name)
@@ -522,7 +531,8 @@ def _sweep_one(repo_cache_dir: str, name: str) -> Optional[int]:
     try:
         os.stat(lock_path)
     except FileNotFoundError:
-        return _remove_partial(path)  # no lock file: no process holds it
+        logger.info("hf_guarded_download_partial_kept", path=path, reason="no lock file")
+        return 0
     except OSError as exc:
         logger.warning("hf_guarded_download_partial_kept", path=path,
                        reason="lock unreadable", error=str(exc))
@@ -554,10 +564,10 @@ def _sweep_partials(
     sleep: Callable[[float], None] = time.sleep,
 ) -> int:
     """Remove every partial (``_partials``) in the repo's ``blobs/`` whose blob
-    lock no process holds; return how many went. Only a lock file confirmed absent
-    (the guard never creates one) or a lock taken (held while the partial
-    goes) lets a partial go; a held lock, one that cannot be judged, or a
-    failed remove keeps it, logged. Every lock is tried once, then the
+    lock file exists and no process holds; return how many went. Only that
+    lock taken (held while the partial goes) lets a partial go; no lock file,
+    a held lock, one that cannot be judged, or a failed remove keeps it,
+    logged. Every lock is tried once, then the
     still-held ones are retried until ``lock_wait_s`` has passed, one wait for
     the whole sweep. A ``blobs/`` or ``.locks/`` dir that resolves outside the
     hub cache skips the sweep. Never raises."""
@@ -739,11 +749,12 @@ def download_with_stall_guard(
     last_reason = "error"
     last_detail = ""
     for attempt in range(1, attempts_total + 1):
-        # One cache lookup per attempt: its worker, watchdog and sweeps share it.
+        # One cache lookup per attempt, shared by its watchdog and sweeps; the
+        # worker gets the settings themselves (``_default_child_env``).
         caches = _resolve_caches()
         if attempt == 1:
             _sweep_partials(_sweep_repo_dir(repo_id, caches.hub))
-        spawn = spawn_fn or _make_default_spawn(repo_id, filename, revision, caches)
+        spawn = spawn_fn or _make_default_spawn(repo_id, filename, revision)
         probe = probe_bytes_fn or _make_default_probe(
             _guard_repo_dir(repo_id, caches.hub) if caches.hub else None, caches.xet,
         )

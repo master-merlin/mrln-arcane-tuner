@@ -20,8 +20,8 @@ TWO CALLERS, ONE PRIMARY PATH: this guard is reached from
      loop and NO WS bridge (``download_progress.schedule_emit_from_thread``
      is a no-op there). This module must not assume either exists — and it
      doesn't: it never calls any WS-emit helper, only the pure
-     filesystem-probing helpers (``_repo_cache_dir`` / ``_on_disk_bytes``,
-     plain ``os.scandir`` — no asyncio, no loop lookup). The progress-UX
+     filesystem-probing helpers (``_repo_cache_dir``, plain ``os.walk`` /
+     ``os.stat`` — no asyncio, no loop lookup). The progress-UX
      wrapper (``with_progress`` / ``snapshot_byte_progress``) lives in the
      PARENT (``_resolve_hf``), one layer further out, and is a no-op-safe
      best-effort layer independent of this module.
@@ -33,19 +33,20 @@ progress payloads is empty for a guarded download. Aggregate bytes/percent
 still work correctly because those come from polling the filesystem
 (``_on_disk_bytes``), not from tqdm state.
 
-XET FINDING (checked against ``huggingface_hub`` 1.33.0 + ``hf_xet`` 1.8.0;
-an earlier note checked against hub 0.36 no longer holds): the final file
-still lands in the repo's ``blobs/`` dir — ``_download_to_tmp_and_move``
-hands both ``xet_get`` and ``http_get`` a per-process
-``<blob>.<random8hex>.incomplete`` path there — but hf_xet first fetches and
-caches chunks and shards under its own cache dir
+XET FINDING (checked against ``huggingface_hub`` 1.33.0 + ``hf_xet`` 1.8.0):
+``_download_to_tmp_and_move`` hands both ``xet_get`` and ``http_get`` a
+per-process ``<blob>.<random8hex>.incomplete`` path in the repo's ``blobs/``
+dir, and hf_xet writes straight into it; its own cache dir
 (``huggingface_hub.constants.HF_XET_CACHE``: ``$HF_XET_CACHE``, else
-``$HF_HOME/xet``), and for minutes at a time nothing reaches ``blobs/``. A
-probe that scans only ``blobs/`` killed healthy MOSS-Image-Base downloads
-3/3. The default probe therefore also takes a recursive signature of the xet
-cache (``_tree_signature``) — no need to force ``HF_HUB_DISABLE_XET=1``. The
-repo part keeps the newest blob mtime (``_newest_mtime`` /
-``_dir_signature``) so same-size positional writes still count as activity.
+``$HF_HOME/xet``) moves only by the log lines it appends there. Healthy
+downloads used to be stall-killed because the probe read ``blobs/`` through
+``os.scandir``'s cached directory-entry stat, which on Windows (NTFS) keeps
+the size and mtime a file had when it was opened for as long as the writer
+holds it open: a growing partial looked frozen. POSIX ``scandir`` stats are
+real, so Linux never saw it. The default probe therefore takes a fresh
+``os.stat`` of every blob (``_tree_signature``) and, as a second signal, the
+same signature of the xet cache, which covers a writer that buffers before
+it writes — no need to force ``HF_HUB_DISABLE_XET=1``.
 
 PARTIALS (hub 1.x): the random suffix means a new attempt never resumes an
 earlier attempt's ``.incomplete`` file, and hub deletes it only in a
@@ -204,44 +205,6 @@ def _make_default_spawn(
     return _spawn
 
 
-def _newest_mtime(repo_cache_dir: Optional[str]) -> float:
-    """Newest mtime of any file in the repo's ``blobs/`` dir, or 0.0.
-
-    Companion signal to ``_on_disk_bytes`` for the stall watchdog: a
-    PREALLOCATING writer (e.g. a downloader that reserves the full file size
-    up front, then fills it with positional writes — a plausible hf_xet
-    pattern that on-disk *size* alone would misread as frozen) keeps bumping
-    the file's mtime on every write even though the directory's byte total
-    stopped moving. Treating a newer mtime as activity prevents a false
-    stall-kill on such writers."""
-    if not repo_cache_dir:
-        return 0.0
-    blobs = os.path.join(repo_cache_dir, "blobs")
-    newest = 0.0
-    try:
-        with os.scandir(blobs) as it:
-            for entry in it:
-                try:
-                    if entry.is_file(follow_symlinks=False):
-                        newest = max(newest, entry.stat().st_mtime)
-                except OSError:
-                    continue
-    except OSError:
-        return 0.0
-    return newest
-
-
-def _dir_signature(repo_cache_dir: Optional[str]) -> tuple[int, float]:
-    """Progress signature for a repo cache dir: ``(bytes, newest_mtime)``.
-
-    The watchdog treats ANY signature change as activity, so this covers
-    append writers (bytes grow), etag restarts (bytes shrink), and
-    preallocating/high-offset writers (bytes frozen, mtime moves)."""
-    from app.api.events.download_progress import _on_disk_bytes
-
-    return (_on_disk_bytes(repo_cache_dir), _newest_mtime(repo_cache_dir))
-
-
 def _xet_cache_dir() -> Optional[str]:
     """hf_xet's own cache dir (``huggingface_hub.constants.HF_XET_CACHE``:
     ``$HF_XET_CACHE``, else ``$HF_HOME/xet``), read at call time, or None."""
@@ -255,8 +218,10 @@ def _xet_cache_dir() -> Optional[str]:
 
 def _tree_signature(root: Optional[str]) -> tuple[int, int, float]:
     """``(file count, bytes, newest mtime)`` of every file under *root*,
-    recursively; ``(0, 0, 0.0)`` when it is missing. hf_xet nests its chunk
-    and shard caches in subdirectories, so a flat scan would miss them."""
+    recursively; ``(0, 0, 0.0)`` when it is missing. Each file gets a fresh
+    ``os.stat``: a directory listing's cached stat goes stale on Windows while
+    a writer holds the file open. Any change in the tuple counts as activity:
+    growth, an etag restart's shrink, or a same-size write's newer mtime."""
     count, total, newest = 0, 0, 0.0
     if not root:
         return count, total, newest
@@ -275,9 +240,8 @@ def _tree_signature(root: Optional[str]) -> tuple[int, int, float]:
 def _make_default_probe(repo_id: str) -> Callable[[], object]:
     """Build the production 'cache-dir prober' for *repo_id*.
 
-    Returns the repo's ``_dir_signature`` (on-disk bytes reused from the
-    download-progress poller + newest blob mtime) together with the xet
-    cache's ``_tree_signature``; the watchdog only ever compares consecutive
+    Returns the ``_tree_signature`` of the repo's ``blobs/`` dir together
+    with that of the xet cache; the watchdog only ever compares consecutive
     probe values for equality, so any equatable return type works — tests
     inject plain byte-count probes. The xet cache is shared by every repo,
     so another process's xet download also reads as activity here: a missed
@@ -285,10 +249,11 @@ def _make_default_probe(repo_id: str) -> Callable[[], object]:
     from app.api.events.download_progress import _repo_cache_dir
 
     cache_dir = _repo_cache_dir(repo_id)
+    blobs_dir = os.path.join(cache_dir, "blobs") if cache_dir else None
     xet_dir = _xet_cache_dir()
 
-    def _probe() -> tuple[tuple[int, float], tuple[int, int, float]]:
-        return _dir_signature(cache_dir), _tree_signature(xet_dir)
+    def _probe() -> tuple[tuple[int, int, float], tuple[int, int, float]]:
+        return _tree_signature(blobs_dir), _tree_signature(xet_dir)
 
     return _probe
 
@@ -427,8 +392,8 @@ def download_with_stall_guard(
     process (``hf_fetch_worker``) so a wedged transfer CAN be aborted —
     Python threads cannot be killed, so an in-process call is un-abortable.
     Polls an on-disk progress signature (``probe_bytes_fn`` — by default
-    the repo's ``(bytes, newest blob mtime)`` plus a signature of the xet
-    cache; ANY change counts as activity, covering growth, etag-restart
+    ``(file count, bytes, newest mtime)`` of the repo's ``blobs/`` and of the
+    xet cache; ANY change counts as activity, covering growth, etag-restart
     shrinks, and same-size preallocated writes); a child with no on-disk
     activity for ``stall_timeout_s`` is killed and the attempt retried (up
     to ``max_attempts``, with a short backoff between attempts). A killed

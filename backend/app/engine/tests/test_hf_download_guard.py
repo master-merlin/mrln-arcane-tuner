@@ -173,6 +173,46 @@ class TestDefaultProbeSignature:
         probe = _make_default_probe("org/sig-repo")
         assert probe() == probe()
 
+    def test_open_writer_growth_changes_signature(self, tmp_path, monkeypatch):
+        """A partial another process holds open and appends to must read as growing.
+
+        On Windows a directory listing's cached stat does not refresh while the writer keeps
+        the file open, so a probe built on it saw a live download as frozen."""
+        hub_cache, _ = point_caches_at(tmp_path, monkeypatch)
+        from app.engine.utils.hf_download_guard import _make_default_probe
+
+        blobs = hub_cache / "models--org--sig-repo" / "blobs"
+        blobs.mkdir(parents=True)
+        partial = blobs / "dddd.0000abcd.incomplete"
+        writer = subprocess.Popen(
+            [sys.executable, "-c", (
+                "import sys\n"
+                f"f = open(r'{partial}', 'wb')\n"
+                "print('open', flush=True)\n"
+                "sys.stdin.readline()\n"
+                "f.write(b'x' * 1048576)\n"
+                "f.flush()\n"
+                "print('wrote', flush=True)\n"
+                "sys.stdin.readline()\n"
+            )],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        )
+        try:
+            assert writer.stdout.readline().strip() == "open"
+            probe = _make_default_probe("org/sig-repo")
+            before = probe()
+            writer.stdin.write("go\n")
+            writer.stdin.flush()
+            assert writer.stdout.readline().strip() == "wrote"
+            after = probe()
+        finally:
+            writer.stdin.close()
+            writer.wait(timeout=CHILD_WALL_DEADLINE_S)
+
+        assert before[0][:2] == (1, 0)
+        assert after[0][:2] == (1, 1048576)
+        assert after != before
+
 
 class TestDownloadWithStallGuard:
     def test_stalled_child_killed_and_retried_then_raises(self):
@@ -415,7 +455,7 @@ class TestDownloadWithStallGuard:
         still writing into the file — the default probe therefore includes
         the newest blob mtime in its signature, so those writes still reset
         the stall timer."""
-        from app.engine.utils.hf_download_guard import _dir_signature
+        from app.engine.utils.hf_download_guard import _tree_signature
 
         repo_dir = tmp_path / "models--org--prealloc"
         blobs = repo_dir / "blobs"
@@ -440,7 +480,7 @@ class TestDownloadWithStallGuard:
                 clock=clock,
                 spawn_fn=children,
                 probe_bytes_fn=scripted_probe(
-                    clock, steps, lambda: _dir_signature(str(repo_dir)), done, dt=0.1,
+                    clock, steps, lambda: _tree_signature(str(blobs)), done, dt=0.1,
                 ),
             )
         finally:

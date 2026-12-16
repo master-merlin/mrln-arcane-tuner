@@ -964,6 +964,33 @@ class TestSweepPartials:
         assert _sweep_partials(str(repo_dir)) == 1
         assert not partial.exists()
 
+    @pytest.mark.parametrize("failing", ["blobs", "locks"])
+    def test_sweep_skips_when_containment_lookup_fails(self, tmp_path, monkeypatch, failing):
+        """A containment check that cannot resolve the ``blobs/`` or ``.locks/`` dir (here, a
+        lookup denied) refuses the sweep: non-strict resolution would hand back the
+        unresolved path, which looks contained."""
+        from structlog.testing import capture_logs
+
+        from app.engine.utils import hf_download_guard
+
+        repo_dir, partial = repo_with_partial(tmp_path, "uuuu.12345678.incomplete", b"live")
+        locks = lock_for(tmp_path, "uuuu").parent
+        target = repo_dir / "blobs" if failing == "blobs" else locks
+        real_realpath = os.path.realpath
+
+        def realpath(path, *, strict=False):
+            if os.path.normcase(os.fspath(path)) == os.path.normcase(str(target)):
+                if strict:
+                    raise PermissionError(path)
+                return os.path.abspath(path)  # what a non-strict lookup returns on an error
+            return real_realpath(path, strict=strict)
+
+        monkeypatch.setattr(hf_download_guard.os.path, "realpath", realpath)
+        with capture_logs() as logs:
+            assert hf_download_guard._sweep_partials(str(repo_dir)) == 0
+        assert partial.read_bytes() == b"live"
+        assert len(events(logs, "hf_guarded_download_sweep_skipped")) == 1
+
     def test_sweep_removes_partial_whose_existing_lock_is_free(self, tmp_path):
         from app.engine.utils.hf_download_guard import _sweep_partials
 

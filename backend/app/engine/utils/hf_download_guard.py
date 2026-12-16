@@ -356,25 +356,40 @@ def _partials(repo_cache_dir: str) -> set[str]:
         return set()
 
 
-def _same_path(a: str, b: str) -> bool:
-    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(b)
-
-
 def _sweep_target_contained(repo_cache_dir: str) -> bool:
     """True when the repo's ``blobs/`` and ``.locks/`` dirs resolve to exactly
     where they belong under the hub cache: a symlinked or junctioned repo dir
-    would point the sweep at files outside the cache, so it is skipped (logged)."""
-    root = os.path.realpath(os.path.dirname(repo_cache_dir))
+    would point the sweep at files outside the cache, so it is skipped (logged).
+    Each dir is resolved strictly: only a dir confirmed absent passes unresolved
+    (no ``blobs/``: nothing to sweep; no ``.locks/``: no lock held); a lookup
+    that fails otherwise cannot establish containment and skips the sweep."""
+    parent = os.path.dirname(repo_cache_dir)
     folder = os.path.basename(repo_cache_dir)
-    blobs = os.path.join(repo_cache_dir, "blobs")
-    locks = os.path.join(os.path.dirname(repo_cache_dir), ".locks", folder)
-    ok = _same_path(blobs, os.path.join(root, folder, "blobs"))
-    if ok and os.path.lexists(locks):
-        ok = _same_path(locks, os.path.join(root, ".locks", folder))
-    if not ok:
-        logger.warning("hf_guarded_download_sweep_skipped", repo_dir=repo_cache_dir,
-                       reason="blobs or locks dir resolves outside the hub cache")
-    return ok
+    try:
+        root = os.path.realpath(parent, strict=True)
+        blobs = os.path.realpath(os.path.join(repo_cache_dir, "blobs"), strict=True)
+    except FileNotFoundError:
+        return False  # no blobs dir yet: nothing to sweep
+    except OSError as exc:
+        return _sweep_skipped(repo_cache_dir, "blobs dir lookup failed", exc)
+    try:
+        locks = os.path.realpath(os.path.join(parent, ".locks", folder), strict=True)
+    except FileNotFoundError:
+        locks = None
+    except OSError as exc:
+        return _sweep_skipped(repo_cache_dir, "locks dir lookup failed", exc)
+    norm = os.path.normcase
+    if norm(blobs) != norm(os.path.join(root, folder, "blobs")) or (
+        locks is not None and norm(locks) != norm(os.path.join(root, ".locks", folder))
+    ):
+        return _sweep_skipped(repo_cache_dir, "blobs or locks dir resolves outside the hub cache")
+    return True
+
+
+def _sweep_skipped(repo_cache_dir: str, reason: str, exc: Optional[BaseException] = None) -> bool:
+    logger.warning("hf_guarded_download_sweep_skipped", repo_dir=repo_cache_dir, reason=reason,
+                   error=repr(exc) if exc else None)
+    return False
 
 
 def _blob_lock_paths(repo_cache_dir: str, partial_name: str) -> list[str]:

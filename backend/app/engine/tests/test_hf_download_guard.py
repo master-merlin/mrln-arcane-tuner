@@ -246,6 +246,7 @@ def held_lock(lock_path):
         f"os.makedirs(os.path.dirname(r'{lock_path}'), exist_ok=True)\n"
         f"lock = filelock.FileLock(r'{lock_path}')\n"
         "lock.acquire()\n"
+        # safety-net print: stub child's handshake on stdout (fixture)
         "print('held', flush=True)\n"
         "sys.stdin.read()\n"
         "lock.release()\n"
@@ -310,10 +311,12 @@ class TestDefaultProbeSignature:
         with stdin_child(
             "import sys\n"
             f"f = open(r'{partial}', 'wb')\n"
+            # safety-net print: stub child's handshake on stdout (fixture)
             "print('open', flush=True)\n"
             "sys.stdin.readline()\n"
             "f.write(b'x' * 1048576)\n"
             "f.flush()\n"
+            # safety-net print: stub child's handshake on stdout (fixture)
             "print('wrote', flush=True)\n"
             "sys.stdin.readline()\n"
         ) as writer:
@@ -908,6 +911,7 @@ class TestDownloadWithStallGuard:
             _, blob = repo_with_partial(tmp_path, name, content, "sweep-repo")
         blobs = blob.parent
         seen = []
+        # safety-net print: stub child's stdout-path protocol (fixture)
         children = Children(lambda attempt: "print('/resolved/swept-path')\n")
 
         def spawn():
@@ -1064,6 +1068,7 @@ def worker_hub_cache(launch: dict) -> str:
         [sys.executable, "-c", (
             "from pathlib import Path\n"
             "from huggingface_hub import constants\n"
+            # safety-net print: child reports its cache path on stdout (fixture)
             "print(Path(constants.HF_HUB_CACHE).expanduser().resolve())\n"
         )],
         cwd=launch.get("cwd"), env=launch["env"],
@@ -1501,6 +1506,7 @@ class TestSweepPartials:
                 return lexical  # what a non-strict lookup returns after the denied link
             return real_realpath(path, strict=strict)
 
+        # safety-net print: stub child's stdout-path protocol (fixture)
         children = Children(lambda attempt: "print('/resolved/x')\n")
         with monkeypatch.context() as patched, capture_logs() as logs:
             patched.setattr(hf_download_guard.os.path, "realpath", realpath)

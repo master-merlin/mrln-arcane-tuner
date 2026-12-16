@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from pathlib import Path
 
@@ -612,11 +613,15 @@ def test_relaunch_stands_down_when_the_user_intervened(jm_job, tmp_path):
     """The sibling ``_schedule_auto_resume._fire`` re-checks before firing;
     match it — a job someone else took over is no longer ours to relaunch."""
     mgr, job, _ = jm_job
+    newer_tailer = MagicMock()             # the newer launch's: never retired here
+    mgr._tailers[job.id] = newer_tailer
     with patch.object(mgr, "restart_job") as restart:
         job.status = JobStatus.RUNNING     # e.g. a manual relaunch got there first
-        mgr._run_rebuild_restart(job.id, job.config)
+        mgr._run_rebuild_restart(job.id, dict(job.config))
     restart.assert_not_called()
-    assert job.status == JobStatus.RUNNING
+    assert job.status == JobStatus.RUNNING and job.finished_at is None
+    newer_tailer.stop.assert_not_called()
+    assert mgr._tailers[job.id] is newer_tailer
 
 
 class _HeldThread:
@@ -638,10 +643,16 @@ def test_relaunch_cancels_when_the_config_was_edited_after_validation(jm_job, tm
     """The checkpoint is validated on the tailer's thread and relaunched on a
     worker: the job sits STOPPED in between, where a config edit is allowed.
     An edit there that points ``resume_from_checkpoint`` at another run must
-    never launch: the relaunch is bound to the config it validated."""
-    mgr, job, _ = jm_job
+    never launch: the relaunch is bound to the config it validated.
+
+    Cancelled, the parked run ends STOPPED for good: its finish recorded,
+    persisted and broadcast, the tailer that read its exit retired, and the
+    queue moved on (the watchdog never looks at a STOPPED job)."""
+    mgr, job, broadcasts = jm_job
     run_dir, _ckpt = _run_with_checkpoint(mgr, tmp_path)
     sibling = _sibling_run_checkpoint(tmp_path)
+    tailer = MagicMock()
+    mgr._tailers[job.id] = tailer
     _HeldThread.held = []
     with patch.object(mgr, "_get_job_output_dir", return_value=run_dir), \
             patch("app.core.job_manager.threading.Thread", _HeldThread), \
@@ -653,10 +664,77 @@ def test_relaunch_cancels_when_the_config_was_edited_after_validation(jm_job, tm
         assert len(_HeldThread.held) == 1 and job.status == JobStatus.STOPPED
         edited = {**job.config, "resume_from_checkpoint": str(sibling)}
         mgr.update_job_config(job.id, edited)
+        broadcasts.clear()
+        mgr.schedule_advance_queue.reset_mock()
         _HeldThread.held[0].release()
     restart.assert_not_called()
     assert job.status == JobStatus.STOPPED
     assert job.config["resume_from_checkpoint"] == str(sibling)
+    assert job.finished_at is not None and job.pid is None
+    tailer.stop.assert_called_once()
+    assert job.id not in mgr._tailers
+    mgr._persist_status.assert_any_call(job.id, "stopped", finished_at=job.finished_at)
+    assert [topic for topic, _ in broadcasts] == ["job_update"]
+    mgr.schedule_advance_queue.assert_called_once()
+
+
+class _ResumingTailer:
+    """A tailer whose ``stop()`` (the relaunch's join) lets a manual resume in.
+
+    The resume runs on its own thread, as an API request would, and is joined
+    before ``stop()`` returns: the overlap is forced, never timed.
+    """
+
+    def __init__(self, mgr, job_id, checkpoint_dir):
+        self.mgr, self.job_id, self.checkpoint_dir = mgr, job_id, checkpoint_dir
+        self.errors: list[BaseException] = []
+
+    def stop(self):
+        def resume():
+            try:
+                self.mgr.resume_from_checkpoint(self.job_id, self.checkpoint_dir)
+            except Exception as exc:
+                self.errors.append(exc)
+
+        worker = threading.Thread(target=resume)
+        worker.start()
+        worker.join(5)
+
+
+def test_a_manual_resume_during_the_relaunch_never_launches_twice(jm_job, tmp_path):
+    """The relaunch holds the job's one launch from its check to its start: a
+    manual resume that arrives while it joins the tailer is refused, so one
+    trainer starts, from the validated checkpoint, and keeps its process."""
+    mgr, job, _ = jm_job
+    run_dir, ckpt = _run_with_checkpoint(mgr, tmp_path)
+    _run_with_checkpoint(mgr, tmp_path, name="checkpoint-000200")
+    launches: list[tuple[str, MagicMock]] = []
+
+    def fake_start(job_id, *_args, **_kwargs):
+        process = MagicMock(pid=4000 + len(launches))
+        launches.append((job.config["resume_from_checkpoint"], process))
+        job.status, job.pid = JobStatus.RUNNING, process.pid
+        mgr._processes[job_id] = process
+
+    tailer = _ResumingTailer(mgr, job.id, "checkpoint-000200")
+    mgr._tailers[job.id] = tailer
+    _HeldThread.held = []
+    with patch.object(mgr, "_get_job_output_dir", return_value=run_dir), \
+            patch.object(mgr, "_reconcile_active_jobs"), \
+            patch("app.engine.components.checkpoints.checkpoint_resumable",
+                  return_value=(True, "")), \
+            patch.object(mgr, "start_job", side_effect=fake_start):
+        with patch("app.core.job_manager.threading.Thread", _HeldThread):
+            mgr._restart_for_rebuild(job.id, _REBUILD)
+        _HeldThread.held[0].release()
+
+    assert len(launches) == 1
+    checkpoint, process = launches[0]
+    assert checkpoint == os.path.abspath(ckpt)
+    assert job.config["resume_from_checkpoint"] == os.path.abspath(ckpt)
+    assert mgr._processes[job.id] is process and job.pid == process.pid
+    assert job.status == JobStatus.RUNNING
+    assert len(tailer.errors) == 1 and isinstance(tailer.errors[0], ValueError)
 
 
 # ── the user's own targeted_layers survive a rebuild ─────────────────────
@@ -666,10 +744,17 @@ _USER_PATTERNS = [r"^blocks\.\d+\.to_q$"]
 
 
 def _rebuild_once(mgr, job, run_dir, data=None):
-    """Drive one narrowing rebuild through ``_restart_for_rebuild``."""
+    """Drive one narrowing rebuild through ``_restart_for_rebuild``.
+
+    Its relaunch worker runs to its end here: one left running would still
+    hold the job's launch when the test's next launch comes."""
+    _HeldThread.held = []
     with patch.object(mgr, "_get_job_output_dir", return_value=run_dir), \
+            patch("app.core.job_manager.threading.Thread", _HeldThread), \
             patch.object(mgr, "restart_job"):
         mgr._restart_for_rebuild(job.id, data or _REBUILD)
+        for worker in _HeldThread.held:
+            worker.release()
 
 
 def _fresh_restart(mgr, job, run_dir):

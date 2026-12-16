@@ -57,6 +57,10 @@ class JobConflictError(Exception):
     ``force=True``). Routes translate this to HTTP 409."""
 
 
+class LaunchClaimed(ValueError):
+    """Another thread is launching this job (see ``JobManager._claim_launch``)."""
+
+
 def _parse_persisted_log_lines(log_path: str, limit: int = 1000) -> list[str]:
     """Reconstruct a job's display log tail from its persisted ``job_log.jsonl``.
 
@@ -234,6 +238,8 @@ class JobManager:
         self._cleanup_holds: set[str] = set()
         self._launching: Counter[str] = Counter()
         self._admitted_jobs: Counter[str] = Counter()  # job ids being launched: no config edit
+        # job id → (thread ident, depth): the one thread launching that job.
+        self._launch_owners: dict[str, tuple[int, int]] = {}
         # FAILED jobs whose auto-resume met a cleanup hold: retried once as a hold ends.
         self._deferred_auto_resume: set[str] = set()
 
@@ -1635,7 +1641,7 @@ class JobManager:
         job = self.get_job(job_id)
         if not job:
             raise ValueError("Job not found")
-        with self._admit_run_folder(job):
+        with self._claim_launch(job), self._admit_run_folder(job):
             self._start_job_admitted(job, clear_stale_signal, preflight)
 
     def _start_job_admitted(
@@ -1986,13 +1992,18 @@ class JobManager:
         # on dies with it — see _pending_rebuilds: an entry that outlives its
         # own run relaunches whichever run of this job exits cleanly next.
         self._pending_rebuilds.pop(job_id, None)
+        self._record_stopped(job)
+
+    def _record_stopped(self, job: Job) -> None:
+        """End ``job`` STOPPED: its finish recorded, persisted and broadcast,
+        its tailer retired, and the queue advanced."""
         with self._lock:
             job.status = JobStatus.STOPPED
             job.finished_at = time.time()
             job.pid = None
             self._processes.pop(job.id, None)
-        self._persist_status(job_id, "stopped", finished_at=job.finished_at)
-        self._stop_tailer(job_id)
+        self._persist_status(job.id, "stopped", finished_at=job.finished_at)
+        self._stop_tailer(job.id)
         if self._loop:
             asyncio.run_coroutine_threadsafe(
                 event_manager.broadcast("job_update", job.model_dump()),
@@ -2298,6 +2309,30 @@ class JobManager:
                 self._admitted_jobs -= Counter([job.id])
 
     @contextmanager
+    def _claim_launch(self, job: Job) -> Iterator[None]:
+        """Hold the job's one launch for the body, or raise ``LaunchClaimed``.
+
+        Under the lock: a claim another thread holds refuses this one; the
+        owner's own nested calls (``resume_from_checkpoint`` → ``restart_job``
+        → ``start_job``) count again. So two launch paths of one job never
+        both pass their status checks and start two trainers.
+        """
+        me = threading.get_ident()
+        with self._lock:
+            owner, depth = self._launch_owners.get(job.id, (me, 0))
+            if owner != me:
+                raise LaunchClaimed("the job is already being launched")
+            self._launch_owners[job.id] = (me, depth + 1)
+        try:
+            yield
+        finally:
+            with self._lock:
+                if depth:
+                    self._launch_owners[job.id] = (me, depth)
+                else:
+                    del self._launch_owners[job.id]
+
+    @contextmanager
     def hold_run_folder(self, run: RunFolder, trainers: Trainers) -> Iterator[None]:
         """Keep every launch off ``run``'s folder for the body; refuse if it is in use.
 
@@ -2467,7 +2502,7 @@ class JobManager:
         job = self.get_job(job_id)
         if not job:
             raise ValueError("Job not found")
-        with self._admit_run_folder(job):
+        with self._claim_launch(job), self._admit_run_folder(job):
             self._restart_job_admitted(job, fresh)
 
     def _restart_job_admitted(self, job: Job, fresh: bool) -> None:
@@ -2594,7 +2629,7 @@ class JobManager:
         job = self.get_job(job_id)
         if not job:
             raise ValueError("Job not found")
-        with self._admit_run_folder(job):
+        with self._claim_launch(job), self._admit_run_folder(job):
             self._resume_admitted(job, checkpoint_dir)
 
     def _resume_admitted(self, job: Job, checkpoint_dir: str | None) -> None:
@@ -2797,22 +2832,33 @@ class JobManager:
         if not job:
             return
         try:
-            # Admitted first: from here a config edit is refused ("the job is
-            # starting"), so the config checked below is the one launched.
-            with self._admit_run_folder(job):
+            # Claimed and admitted first: from here another launch of the job
+            # is refused ("already being launched") and so is a config edit
+            # ("the job is starting"), so the job checked below is the one
+            # launched, and launched once.
+            with self._claim_launch(job), self._admit_run_folder(job):
                 # Someone acted between the handoff and this thread (stop,
                 # delete, manual relaunch, or a config edit, which may point
                 # the resume at another run's checkpoint) → stand down, like
                 # ``_schedule_auto_resume``'s ``_fire``.
                 with self._lock:
-                    owned = job.status == JobStatus.STOPPED and job.config is config
+                    parked = job.status == JobStatus.STOPPED and job.finished_at is None
+                    owned = parked and job.config is config
                 if not owned:
                     logger.info(
                         "rebuild_restart_cancelled", job_id=job_id, status=str(job.status),
                         config_changed=job.config is not config,
                     )
+                    if parked:
+                        # Still the run that exited for the rebuild, its config
+                        # edited: it ends here, as a stop does. Under the claim,
+                        # so no newer launch's tailer or state is touched.
+                        self._record_stopped(job)
                     return
                 self.restart_job(job_id, fresh=False)
+        except LaunchClaimed:
+            # A manual launch holds the job: it is that launch's now.
+            logger.info("rebuild_restart_cancelled", job_id=job_id, status=str(job.status))
         except Exception as e:
             logger.error("rebuild_restart_failed", job_id=job_id, error=str(e))
             self._fail_stranded_rebuild(job_id, f"Adaptive rebuild relaunch failed: {e}")

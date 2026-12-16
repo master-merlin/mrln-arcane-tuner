@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -217,7 +218,7 @@ def test_an_unreadable_job_folder_is_not_reported_absent(tmp_path, monkeypatch):
 
 def _real(path: str, parent: str):
     """The path ``real_child`` returns; its refusal must then name a reason."""
-    real,refusal = real_child(path, parent)
+    real, refusal = real_child(path, parent)
     assert (real is None) is (refusal is not None), (real, refusal)
     return real
 
@@ -297,7 +298,7 @@ def test_real_child_agrees_with_a_lexical_model_on_generated_paths(tmp_path):
     one; the expected value uses no path resolver at all."""
     import random
 
-    run =tmp_path / "d1" / "d2" / "d3" / "d4" / "run"
+    run = tmp_path / "d1" / "d2" / "d3" / "d4" / "run"
     run.mkdir(parents=True)
     rng = random.Random(263)
     names = ("checkpoint-000100", "..", ".", "run2", "a")
@@ -331,3 +332,58 @@ def test_real_child_names_the_resolution_error_of_either_side(tmp_path, monkeypa
     assert real is None
     assert type(exc).__name__ in refusal and str(exc) in refusal
     assert ("its folder" in refusal) is (failing == "parent")
+
+
+def _resolve_child_to(monkeypatch, child: Path, answer: Callable[[Path], Path]) -> None:
+    """``Path.resolve`` of ``child`` gives ``answer(its real path)``; every other path resolves."""
+    resolve = Path.resolve
+
+    def patched(self: Path, strict: bool = False) -> Path:
+        real = resolve(self, strict=strict)
+        return answer(real) if self == child else real
+
+    monkeypatch.setattr(Path, "resolve", patched)
+
+
+def _long(path: Path) -> Path:
+    return Path("\\\\?\\" + str(path))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the extended-length prefix is Windows'")
+def test_real_child_accepts_a_child_resolved_with_the_long_path_prefix(tmp_path, monkeypatch):
+    run = _run_and_sibling(tmp_path)
+    child = run / "checkpoint-000100"
+    expected = _long(child.resolve())
+    _resolve_child_to(monkeypatch, child, _long)
+    assert _real(str(child), str(run)) == expected
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the extended-length prefix is Windows'")
+def test_real_child_refuses_a_long_prefixed_path_outside_its_folder(tmp_path, monkeypatch):
+    run = _run_and_sibling(tmp_path)
+    child = run / "checkpoint-000100"
+    outside = _long((tmp_path / "run2" / "checkpoint-000100").resolve())
+    _resolve_child_to(monkeypatch, child, lambda _real_path: outside)
+    assert _real(str(child), str(run)) is None
+
+
+def test_real_child_refuses_a_child_that_resolves_to_another_name(tmp_path, monkeypatch):
+    """Swapped for a link after the link check: its real path names another folder."""
+    run = _run_and_sibling(tmp_path)
+    (run / "checkpoint-000200").mkdir()
+    child = run / "checkpoint-000100"
+    _resolve_child_to(monkeypatch, child, lambda real: real.with_name("checkpoint-000200"))
+    assert _real(str(child), str(run)) is None
+
+
+def test_real_child_refuses_a_child_that_became_a_link_after_the_check(tmp_path, monkeypatch):
+    run = _run_and_sibling(tmp_path)
+    calls: list[Path] = []
+
+    def link_on_the_second_look(path: Path) -> bool:
+        calls.append(path)
+        return len(calls) > 1
+
+    monkeypatch.setattr("app.core.run_storage.inventory.is_link", link_on_the_second_look)
+    assert _real(str(run / "checkpoint-000100"), str(run)) is None
+    assert len(calls) == 2

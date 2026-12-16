@@ -2667,7 +2667,9 @@ class JobManager:
         ``checkpoint_dir`` must match the anchored name regex and pass the
         containment guard (``real_child``: one real, non-link folder directly
         in the run dir's real path); the path the guard RETURNS is the only
-        one read and persisted after it; an empty keep list is rejected
+        one read and persisted after it. This guard is strict; the user-facing
+        :meth:`resume_from_checkpoint` still uses its own, looser check (a
+        known gap, tracked separately). An empty keep list is rejected
         because an empty ``targeted_layers`` means "train everything"
         downstream — the inverse of a narrowing rebuild. A rejected handoff
         FAILS the job with the reason surfaced: the trainer has already exited
@@ -2692,6 +2694,9 @@ class JobManager:
             # never text: on POSIX ``candidate`` keeps its ``..``, and a
             # sibling run named "<run>2" passes a prefix check. Everything
             # below reads and stores only the path the guard returned.
+            # A folder that is not there is not resumable, never an escape.
+            if not os.path.lexists(candidate):
+                raise ValueError(f"checkpoint {checkpoint_dir!r} is not resumable: it does not exist")
             checkpoint, refusal = real_child(candidate, run_dir)
             if checkpoint is None:
                 raise ValueError(f"checkpoint escapes the run dir: {refusal}")

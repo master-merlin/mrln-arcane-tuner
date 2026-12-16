@@ -52,7 +52,25 @@ def _imports_the_trainer_module(source: str) -> bool:
             if name in importers and any(
                     isinstance(t, ast.Constant) and t.value in _NAMES for t in targets):
                 return True
+            if name in _FILE_LOADERS and any(_names_the_trainer(n) for n in _call_strings(node)):
+                return True
     return False
+
+
+# Loaders by file or by runner: any string in their arguments that is the
+# trainer's file or its module name counts.
+_FILE_LOADERS = {"spec_from_file_location", "SourceFileLoader", "run_path", "run_module"}
+
+
+def _call_strings(call: ast.Call) -> list[str]:
+    """Every string constant in ``call``'s arguments, nested ones included."""
+    values = call.args + [k.value for k in call.keywords]
+    return [n.value for v in values for n in ast.walk(v)
+            if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+
+
+def _names_the_trainer(text: str) -> bool:
+    return text in _NAMES or text.replace("\\", "/").rsplit("/", 1)[-1] == "run_trainer.py"
 
 
 def _python_files(root: Path) -> tuple[list[str], list[str]]:
@@ -118,6 +136,28 @@ def test_the_matcher_flags_every_spelling_of_the_trainer_module():
         assert _imports_the_trainer_module(source), source
     for source in ('SCRIPT = "import run_trainer"', "import run_trainer_utils",
                    'load("run_trainer")'):
+        assert not _imports_the_trainer_module(source), source
+
+
+def test_the_matcher_flags_loading_the_trainer_module_by_file_or_runner():
+    for source in (
+        'importlib.util.spec_from_file_location("rt", BACKEND / "run_trainer.py")',
+        'spec_from_file_location("run_trainer", path)',
+        'importlib.util.spec_from_file_location(name="x", location="backend/run_trainer.py")',
+        'SourceFileLoader("rt", "run_trainer.py").load_module()',
+        'importlib.machinery.SourceFileLoader("backend.run_trainer", p)',
+        'runpy.run_path("backend\\\\run_trainer.py")',
+        'runpy.run_path(path_name=str(BACKEND / "run_trainer.py"))',
+        'runpy.run_module("run_trainer", run_name="__main__")',
+        'run_module("backend.run_trainer")',
+    ):
+        assert _imports_the_trainer_module(source), source
+    for source in (
+        'importlib.util.spec_from_file_location("torch_stack", BACKEND / "torch_stack.py")',
+        'runpy.run_path("my_run_trainer.py")',
+        'runpy.run_module("app.engine.utils.hf_fetch_worker", run_name="__main__")',
+        'open("run_trainer.py")',
+    ):
         assert not _imports_the_trainer_module(source), source
 
 

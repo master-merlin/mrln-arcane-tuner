@@ -438,6 +438,19 @@ def test_restart_for_rebuild_rejects_unresumable_checkpoint(jm_job, tmp_path):
     assert job.status == JobStatus.FAILED
 
 
+def test_restart_for_rebuild_reports_a_missing_checkpoint_as_not_resumable(jm_job, tmp_path):
+    """A checkpoint folder that is gone is not resumable, never an escape."""
+    mgr, job, _ = jm_job
+    run_dir, _ckpt = _run_with_checkpoint(mgr, tmp_path)
+    with patch.object(mgr, "_get_job_output_dir", return_value=run_dir), \
+            patch.object(mgr, "restart_job") as restart:
+        mgr._restart_for_rebuild(job.id, {**_REBUILD, "checkpoint_dir": "checkpoint-000900"})
+    restart.assert_not_called()
+    assert job.status == JobStatus.FAILED
+    assert "is not resumable" in (job.error or ""), job.error
+    assert _ESCAPES not in (job.error or "")
+
+
 def test_restart_for_rebuild_rejects_empty_keep_patterns(jm_job, tmp_path):
     """An empty ``targeted_layers`` means "train EVERYTHING" downstream — the
     exact inverse of a narrowing rebuild. Reject rather than relaunch wide."""

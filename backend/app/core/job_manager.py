@@ -2772,27 +2772,37 @@ class JobManager:
         # file is closed and the offset reset before the rotation.
         threading.Thread(
             target=self._run_rebuild_restart,
-            args=(job_id,),
+            args=(job_id, new_config),
             daemon=True,
             name=f"rebuild_restart_{job_id[:8]}",
         ).start()
 
-    def _run_rebuild_restart(self, job_id: str) -> None:
-        """Relaunch body for :meth:`_restart_for_rebuild`, off the tailer thread."""
+    def _run_rebuild_restart(self, job_id: str, config: dict[str, Any]) -> None:
+        """Relaunch body for :meth:`_restart_for_rebuild`, off the tailer thread.
+
+        ``config`` is the config :meth:`_restart_for_rebuild` validated and
+        installed: only that one is relaunched.
+        """
         job = self.get_job(job_id)
         if not job:
             return
-        # Someone acted between the handoff and this thread getting scheduled
-        # (stop/delete/manual relaunch) → stand down, exactly like
-        # ``_schedule_auto_resume``'s ``_fire``. ``_restart_for_rebuild`` parks
-        # the job STOPPED, so any other status means we no longer own it.
-        if job.status != JobStatus.STOPPED:
-            logger.info(
-                "rebuild_restart_cancelled", job_id=job_id, status=str(job.status),
-            )
-            return
         try:
-            self.restart_job(job_id, fresh=False)
+            # Admitted first: from here a config edit is refused ("the job is
+            # starting"), so the config checked below is the one launched.
+            with self._admit_run_folder(job):
+                # Someone acted between the handoff and this thread (stop,
+                # delete, manual relaunch, or a config edit, which may point
+                # the resume at another run's checkpoint) → stand down, like
+                # ``_schedule_auto_resume``'s ``_fire``.
+                with self._lock:
+                    owned = job.status == JobStatus.STOPPED and job.config is config
+                if not owned:
+                    logger.info(
+                        "rebuild_restart_cancelled", job_id=job_id, status=str(job.status),
+                        config_changed=job.config is not config,
+                    )
+                    return
+                self.restart_job(job_id, fresh=False)
         except Exception as e:
             logger.error("rebuild_restart_failed", job_id=job_id, error=str(e))
             self._fail_stranded_rebuild(job_id, f"Adaptive rebuild relaunch failed: {e}")

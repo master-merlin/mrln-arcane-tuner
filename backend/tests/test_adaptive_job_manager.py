@@ -587,9 +587,49 @@ def test_relaunch_stands_down_when_the_user_intervened(jm_job, tmp_path):
     mgr, job, _ = jm_job
     with patch.object(mgr, "restart_job") as restart:
         job.status = JobStatus.RUNNING     # e.g. a manual relaunch got there first
-        mgr._run_rebuild_restart(job.id)
+        mgr._run_rebuild_restart(job.id, job.config)
     restart.assert_not_called()
     assert job.status == JobStatus.RUNNING
+
+
+class _HeldThread:
+    """A ``threading.Thread`` stand-in that holds the worker until released."""
+
+    held: list["_HeldThread"] = []
+
+    def __init__(self, target, args=(), **_kwargs):
+        self.target, self.args = target, args
+
+    def start(self):
+        _HeldThread.held.append(self)
+
+    def release(self):
+        self.target(*self.args)
+
+
+def test_relaunch_cancels_when_the_config_was_edited_after_validation(jm_job, tmp_path):
+    """The checkpoint is validated on the tailer's thread and relaunched on a
+    worker: the job sits STOPPED in between, where a config edit is allowed.
+    An edit there that points ``resume_from_checkpoint`` at another run must
+    never launch: the relaunch is bound to the config it validated."""
+    mgr, job, _ = jm_job
+    run_dir, _ckpt = _run_with_checkpoint(mgr, tmp_path)
+    sibling = _sibling_run_checkpoint(tmp_path)
+    _HeldThread.held = []
+    with patch.object(mgr, "_get_job_output_dir", return_value=run_dir), \
+            patch("app.core.job_manager.threading.Thread", _HeldThread), \
+            patch("app.core.db.repositories.job_repo.JobHistoryRepository"), \
+            patch("app.core.events.emit_entity_change", MagicMock()), \
+            patch.object(mgr, "_surviving_trainer_reason", return_value=None), \
+            patch.object(mgr, "restart_job") as restart:
+        mgr._restart_for_rebuild(job.id, _REBUILD)
+        assert len(_HeldThread.held) == 1 and job.status == JobStatus.STOPPED
+        edited = {**job.config, "resume_from_checkpoint": str(sibling)}
+        mgr.update_job_config(job.id, edited)
+        _HeldThread.held[0].release()
+    restart.assert_not_called()
+    assert job.status == JobStatus.STOPPED
+    assert job.config["resume_from_checkpoint"] == str(sibling)
 
 
 # ── the user's own targeted_layers survive a rebuild ─────────────────────

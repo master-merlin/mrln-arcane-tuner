@@ -74,10 +74,11 @@ def _literal(node: ast.expr | None, kind: type) -> object | None:
 def _imported_names(call: ast.Call, package: str, dunder: bool) -> list[str]:
     """The absolute module names an ``import_module``/``__import__`` call names.
 
-    A relative name is resolved against a literal ``package``, else against the
-    file's own ``package`` (``__package__``, ``__import__``'s caller), so it is
-    never passed unseen. ``__import__`` (``dunder``) takes its depth from a
-    literal ``level`` and also names each literal ``fromlist`` entry's module.
+    A relative name is resolved against a literal ``package`` (for ``__import__``
+    a literal ``__package__`` entry of its globals), else against the file's own
+    ``package`` (``__package__``, ``__import__``'s caller), so it is never
+    passed unseen. ``__import__`` (``dunder``) takes its depth from a literal
+    ``level`` and also names each literal ``fromlist`` entry's module.
     """
     text = _literal(_call_arg(call, 0, "name"), str)
     if text is None:
@@ -85,6 +86,7 @@ def _imported_names(call: ast.Call, package: str, dunder: bool) -> list[str]:
     if dunder:
         level = _literal(_call_arg(call, 4, "level"), int)
         text = "." * (level or 0) + text
+        package = _globals_package(_call_arg(call, 1, "globals")) or package
     else:
         package = _literal(_call_arg(call, 1, "package"), str) or package
     if text.startswith("."):
@@ -97,6 +99,14 @@ def _imported_names(call: ast.Call, package: str, dunder: bool) -> list[str]:
     if isinstance(fromlist, (ast.List, ast.Tuple, ast.Set)):
         names += [f"{text}.{e}" for e in (_literal(n, str) for n in fromlist.elts) if e]
     return names
+
+
+def _globals_package(node: ast.expr | None) -> str | None:
+    """The literal ``__package__`` of a literal globals dict, if it names one."""
+    if not isinstance(node, ast.Dict):
+        return None
+    return next((_literal(v, str) for k, v in zip(node.keys, node.values)
+                 if k is not None and _literal(k, str) == "__package__"), None)
 
 
 # Loaders by file or by runner: any string in their arguments that is the
@@ -220,6 +230,23 @@ def test_the_matcher_resolves_an_implicit_package_by_the_files_place():
         assert not _imports_the_trainer_module(source, package), (source, package)
 
 
+def test_the_matcher_resolves_dunder_import_against_a_literal_package_in_its_globals():
+    """``__import__`` resolves a relative name against the ``__package__`` of
+    the globals it is given: a literal one there wins over the file's own."""
+    for source, package in (
+        ('__import__("run_trainer", {"__package__": "backend"}, level=1)', "backend.tests"),
+        ('__import__("run_trainer", globals={"__package__": "backend"}, level=1)', "backend.app"),
+        ('__import__("", {"__package__": "backend.tests"}, None, ["run_trainer"], 2)',
+         "backend.app.engine"),
+    ):
+        assert _imports_the_trainer_module(source, package), (source, package)
+    for source, package in (
+        ('__import__("run_trainer", {"__package__": "app.engine"}, level=1)', "backend"),
+        ('__import__("", {"__package__": "app"}, fromlist=["run_trainer"], level=1)', "backend"),
+    ):
+        assert not _imports_the_trainer_module(source, package), (source, package)
+
+
 def test_the_matcher_flags_loading_the_trainer_module_by_file_or_runner():
     for source in (
         'importlib.util.spec_from_file_location("rt", BACKEND / "run_trainer.py")',
@@ -257,6 +284,10 @@ def test_the_scan_finds_offenders_through_file_discovery(tmp_path, monkeypatch):
         "app/pkg/implicit.py": 'import importlib\nimportlib.import_module("...run_trainer", __package__)\n',
         "app/pkg/implicit_other.py": 'import importlib\nimportlib.import_module("..run_trainer", __package__)\n',
         "tests/implicit.py": 'import importlib\nimportlib.import_module("..run_trainer", __package__)\n',
+        "tests/dunder_globals.py": '__import__("run_trainer", {"__package__": "backend"}, level=1)\n',
+        # Top level: the file's own package would resolve it to the trainer.
+        "dunder_globals_other.py":
+            '__import__("run_trainer", {"__package__": "app.engine"}, level=1)\n',
         "app/pkg/broken.py": "def (\n",
         "app/pkg/literal.py": 'SCRIPT = "import run_trainer"\n',
         "app/locked/hidden.py": "import run_trainer\n",
@@ -282,7 +313,7 @@ def test_the_scan_finds_offenders_through_file_discovery(tmp_path, monkeypatch):
     assert _offenders(tmp_path, {"tests/support/trainer_module.py"}) == [
         "app/locked/", "app/pkg/broken.py", "app/pkg/dunder.py", "app/pkg/dyn.py",
         "app/pkg/implicit.py", "app/pkg/qual.py", "app/pkg/raw.py", "app/pkg/rel.py",
-        "scripts/tool.py", "tests/implicit.py", "top.py",
+        "scripts/tool.py", "tests/dunder_globals.py", "tests/implicit.py", "top.py",
     ]
 
 

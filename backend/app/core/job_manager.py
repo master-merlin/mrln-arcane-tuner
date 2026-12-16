@@ -35,7 +35,15 @@ from app.core.naming import model_part_from_definition_id
 from app.core.log_tailer import LogTailer, LOG_FILENAME
 from app.core.plugin_manager import plugin_manager
 from app.core.run_storage.guards import TRAINER_SCRIPT, Trainers, attempt_finish, live_trainer_reason
-from app.core.run_storage.inventory import JobRef, RunFolder, anchored, group_runs, parent_of, run_key
+from app.core.run_storage.inventory import (
+    JobRef,
+    RunFolder,
+    anchored,
+    group_runs,
+    parent_of,
+    real_child_of,
+    run_key,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -2657,8 +2665,9 @@ class JobManager:
 
         Every field here arrives in a LOG FILE, so none of it is trusted.
         ``checkpoint_dir`` is validated exactly like the user-facing resume
-        path (anchored name regex + containment inside the run dir) and the
-        RESOLVED path is what gets persisted; an empty keep list is rejected
+        path (anchored name regex + containment of its real path inside the
+        run dir's) and the anchored path it validated is what gets persisted
+        (absolute, never the link-resolved one); an empty keep list is rejected
         because an empty ``targeted_layers`` means "train everything"
         downstream — the inverse of a narrowing rebuild. A rejected handoff
         FAILS the job with the reason surfaced: the trainer has already exited
@@ -2679,9 +2688,11 @@ class JobManager:
         try:
             if not _RESUMABLE_DIR_RE.match(checkpoint_dir):
                 raise ValueError(f"invalid checkpoint dir {checkpoint_dir!r}")
-            # Containment by resolve + commonpath, never a startswith prefix
-            # test (a sibling run named "<run>2" passes a prefix check).
-            if os.path.commonpath([ckpt_path, run_dir]) != run_dir:
+            # Containment by the real paths (strict resolve of both sides),
+            # never text: on POSIX ``ckpt_path`` keeps its ``..``, and a
+            # sibling run named "<run>2" passes a prefix check. The stored
+            # path below stays ``ckpt_path`` as given, not the resolved one.
+            if not real_child_of(ckpt_path, run_dir):
                 raise ValueError("checkpoint escapes the run dir")
             if not os.path.isfile(os.path.join(ckpt_path, "training_state.json")):
                 raise ValueError(f"checkpoint {checkpoint_dir!r} is not resumable")

@@ -305,6 +305,71 @@ def test_restart_for_rebuild_rejects_sibling_dir_sharing_the_run_prefix(jm_job, 
     assert job.status == JobStatus.FAILED
 
 
+def _sibling_run_checkpoint(tmp_path):
+    sibling = tmp_path / "run2" / "checkpoint-000100"
+    sibling.mkdir(parents=True)
+    (sibling / "training_state.json").write_text("{}", encoding="utf-8")
+    return sibling
+
+
+def test_restart_for_rebuild_rejects_a_dotdot_sibling_where_the_os_keeps_dotdot(
+        jm_job, tmp_path, monkeypatch):
+    """On POSIX a recorded path keeps its ``..`` (``anchored`` never normalises
+    there), so a text comparison sees ``<run>/../run2/...`` as inside the run.
+    ``LEXICAL_PARENT = False`` gives this host the POSIX reading."""
+    monkeypatch.setattr("app.core.run_storage.inventory.LEXICAL_PARENT", False)
+    mgr, job, _ = jm_job
+    run_dir, _ckpt = _run_with_checkpoint(mgr, tmp_path)
+    _sibling_run_checkpoint(tmp_path)
+    escaping = os.path.join("..", "run2", "checkpoint-000100")
+    with patch.object(mgr, "_get_job_output_dir", return_value=run_dir), \
+            patch("app.core.job_manager._RESUMABLE_DIR_RE", re.compile(r"^.*$")), \
+            patch.object(mgr, "restart_job") as restart:
+        mgr._restart_for_rebuild(job.id, {**_REBUILD, "checkpoint_dir": escaping})
+    restart.assert_not_called()
+    assert job.status == JobStatus.FAILED
+
+
+@pytest.mark.parametrize("kind", ["symlink_dir", "junction"])
+def test_restart_for_rebuild_rejects_a_checkpoint_linked_into_another_run(
+        jm_job, tmp_path, kind):
+    """A checkpoint folder the trainer would have made by mkdir, but which is a
+    link into a sibling run: its real parent is not the run folder."""
+    from tests.support.links import make_link
+
+    mgr, job, _ = jm_job
+    run_dir, _ckpt = _run_with_checkpoint(mgr, tmp_path)
+    sibling = _sibling_run_checkpoint(tmp_path)
+    make_link(kind, tmp_path / "run" / "checkpoint-000200", sibling)
+    with patch.object(mgr, "_get_job_output_dir", return_value=run_dir), \
+            patch.object(mgr, "restart_job") as restart:
+        mgr._restart_for_rebuild(job.id, {**_REBUILD, "checkpoint_dir": "checkpoint-000200"})
+    restart.assert_not_called()
+    assert job.status == JobStatus.FAILED
+
+
+@pytest.mark.parametrize("kind", ["symlink_dir", "junction"])
+def test_restart_for_rebuild_accepts_a_run_under_a_linked_output_root(
+        jm_job, tmp_path, kind):
+    """Both sides resolve, so a run under a linked output root stays accepted,
+    and the stored path is the unresolved one the guard was given."""
+    from app.core.run_storage.inventory import anchored
+    from tests.support.links import make_link
+
+    mgr, job, _ = jm_job
+    ckpt = tmp_path / "real" / "run" / "checkpoint-000100"
+    ckpt.mkdir(parents=True)
+    (ckpt / "training_state.json").write_text("{}", encoding="utf-8")
+    make_link(kind, tmp_path / "out", tmp_path / "real")
+    run_dir = str(tmp_path / "out" / "run")
+    with patch.object(mgr, "_get_job_output_dir", return_value=run_dir), \
+            patch.object(mgr, "restart_job") as restart:
+        mgr._restart_for_rebuild(job.id, _REBUILD)
+        assert _wait_until(lambda: restart.call_count == 1)
+    expected = anchored(os.path.join(run_dir, "checkpoint-000100"))
+    assert job.config["resume_from_checkpoint"] == expected
+
+
 def test_restart_for_rebuild_rejects_unresumable_checkpoint(jm_job, tmp_path):
     mgr, job, _ = jm_job
     run = tmp_path / "run"

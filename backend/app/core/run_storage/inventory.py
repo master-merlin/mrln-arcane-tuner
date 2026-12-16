@@ -61,6 +61,20 @@ def parent_of(path: str) -> str:
     return os.path.dirname(path.rstrip(os.sep) or path)
 
 
+def real_child_of(path: str, parent: str) -> bool:
+    """Whether ``path``'s real folder sits directly in ``parent``'s real folder.
+
+    Both sides are resolved by the filesystem (strict), so ``..`` and links are
+    read as the OS reads them. A path that cannot be resolved is outside: any
+    failure gives ``False``, never a pass.
+    """
+    try:
+        real = Path(path).resolve(strict=True)
+        return real.parent == Path(parent).resolve(strict=True) and real != real.parent
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 @dataclass(frozen=True)
 class JobRef:
     id: str

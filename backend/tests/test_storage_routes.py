@@ -109,15 +109,29 @@ def _fixture_e(root: Path) -> Path:
     return run
 
 
-def _fixture_f(root: Path) -> Path:
-    """Two real saves; the newest one's training_state.json is garbage of the same size."""
+def _same_size(state: Path, text: str) -> None:
+    """Overwrite ``state`` with ``text``, padded to its old size (a size map still matches)."""
+    data = text.encode()
+    state.write_bytes(data + b" " * max(0, state.stat().st_size - len(data)))
+
+
+# The newest save's training_state.json as load_checkpoint can't use it.
+BAD_STATES = {
+    "garbage": lambda s: s.write_bytes(b"{" * s.stat().st_size),
+    "array": lambda s: _same_size(s, "[1, 2]"),
+    "step": lambda s: _same_size(s, json.dumps({"global_step": "x", "config": {"lora_name": "t"}})),
+    "config": lambda s: _same_size(s, json.dumps({"global_step": 200, "config": "x"})),
+}
+
+
+def _fixture_f(root: Path, bad: str = "garbage") -> Path:
+    """Two real saves; the newest one's training_state.json can't be loaded."""
     from tests.engine.test_checkpoint_truncated_resume import _save
 
     run = root / RUN
     run.mkdir(parents=True, exist_ok=True)
     _save(run, 100)
-    state = _save(run, 200) / "training_state.json"
-    state.write_bytes(b"{" * state.stat().st_size)
+    BAD_STATES[bad](_save(run, 200) / "training_state.json")
     for step in (100, 200):
         _weights(run, step)
     return run
@@ -397,7 +411,7 @@ def _resume_cases():
         "C": (lambda r: _fixture(r, FIX_C, records=C_RECORDS), every + ["keep_best_validation"]),
         "D": (_fixture_d, every + ["keep_final", "keep_best_validation"]),
         "E": (_fixture_e, every),
-        "F": (_fixture_f, every),
+        **{f"F_{bad}": (lambda r, bad=bad: _fixture_f(r, bad), every) for bad in BAD_STATES},
     }
     for fix, (build, presets) in cases.items():
         for preset in presets:
@@ -417,12 +431,16 @@ def test_resume_still_selects_a_checkpoint_after_each_preset(client, mgr, tmp_pa
     assert r.status_code == 200, r.text
     after = select_resumable_checkpoint(run)[0]
     assert after is not None and after == before
-    if fix in ("E", "F"):
+    if fix == "E":
         assert after == ("checkpoint-000100", 100)
-    if fix == "F":
+    if fix.startswith("F_"):
+        # The trainer's own selection is untouched (it still names the newest
+        # save); cleanup keeps that unloadable save as a problem and keeps the
+        # newest save the trainer could really load.
         from app.engine.components.checkpoints import CheckpointManager
 
-        assert CheckpointManager(str(run)).load_checkpoint(str(run / after[0])).global_step == 100
+        assert (run / "checkpoint-000200").is_dir()
+        assert CheckpointManager(str(run)).load_checkpoint(str(run / "checkpoint-000100")).global_step == 100
 
 
 def test_routes_run_on_the_storage_executor(client, mgr, monkeypatch):

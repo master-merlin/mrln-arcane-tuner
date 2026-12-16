@@ -193,21 +193,31 @@ class Recorded:
 def read_state(folder: Path) -> tuple[object, str | None]:
     """``(record, problem)`` of the folder's ``training_state.json``.
 
-    No record (missing, a link, not JSON) is ``(None, None)``; one that is
-    there but can't be read (locked, access denied) is a problem: such a
-    folder may be in use and is never deleted.
+    No record (missing, a link) is ``(None, None)``. One that is there but
+    can't be read (locked, access denied) is a problem: such a folder may be
+    in use and is never deleted. So is one ``load_checkpoint`` can't use (not
+    JSON, not an object, no step number, a config that is no object): such a
+    save is kept, and never counts as the newest resumable one, so the newest
+    save the trainer could really load is kept beside it.
     """
     path = Path(folder) / STATE_FILE
     try:
         if is_link(path):
             return None, None
-        return json.loads(path.read_text(encoding="utf-8")), None
+        state = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None, None
     except OSError as exc:
         return None, f"unreadable: {STATE_FILE} ({exc})"
-    except ValueError:
-        return None, None
+    except ValueError as exc:
+        return None, f"unreadable: {STATE_FILE} is not JSON ({type(exc).__name__})"
+    if not isinstance(state, dict):
+        return None, f"unreadable: {STATE_FILE} is not a JSON object"
+    if not is_step(state.get("global_step", 0)):
+        return None, f"unreadable: {STATE_FILE} has global_step {state.get('global_step')!r}"
+    if not isinstance(state.get("config") or {}, dict):
+        return None, f"unreadable: {STATE_FILE} has a config that is no object"
+    return state, None
 
 
 def read_recorded(run_dir: Path, items: Sequence[RunItem]) -> Recorded:

@@ -945,6 +945,25 @@ class TestSweepPartials:
         kept = events(logs, "hf_guarded_download_partial_kept")
         assert [entry["reason"] for entry in kept] == ["lock unreadable"]
 
+    @pytest.mark.parametrize("partial_name, etag", [
+        ("rev.2.12345678.incomplete", "rev.2"),
+        ("v.deadbeef.incomplete", "v.deadbeef"),
+    ], ids=["dotted-etag", "legacy-name-ending-in-8hex"])
+    def test_sweep_keeps_partial_whose_dotted_etag_lock_is_held(
+        self, tmp_path, partial_name, etag,
+    ):
+        """An etag may hold dots, and hub names its lock ``<etag>.lock``: the partial's blob is
+        read from the right, never cut at its first dot, and a name that may be either hub
+        form has every candidate lock judged. A held lock keeps the partial."""
+        from app.engine.utils.hf_download_guard import _sweep_partials
+
+        repo_dir, partial = repo_with_partial(tmp_path, partial_name, b"live")
+        with held_lock(lock_for(tmp_path, etag)):
+            assert _sweep_partials(str(repo_dir)) == 0
+            assert partial.read_bytes() == b"live"
+        assert _sweep_partials(str(repo_dir)) == 1
+        assert not partial.exists()
+
     def test_sweep_removes_partial_whose_existing_lock_is_free(self, tmp_path):
         from app.engine.utils.hf_download_guard import _sweep_partials
 

@@ -71,6 +71,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -102,6 +103,9 @@ KILLED_LOCK_WAIT_S = 2.0
 XET_LOG_ONLY_GRACE_S = 300.0
 # How often that sweep retries the locks still held during its one wait.
 _LOCK_RETRY_S = 0.05
+# A partial's name: ``<etag>[.<8hex>]<suffix>``, the token hub 1.x adds per attempt.
+_PARTIAL_SUFFIX = ".incomplete"
+_ATTEMPT_TOKEN = re.compile(r"\.[0-9a-f]{8}$")
 
 _ENV_STALL_TIMEOUT_S = "MRLN_HF_STALL_TIMEOUT_S"
 _ENV_MAX_ATTEMPTS = "MRLN_HF_DOWNLOAD_ATTEMPTS"
@@ -373,15 +377,22 @@ def _sweep_target_contained(repo_cache_dir: str) -> bool:
     return ok
 
 
-def _blob_lock_path(repo_cache_dir: str, partial_name: str) -> str:
-    """The lock hub holds for a blob's whole download:
-    ``<hub cache>/.locks/<repo folder>/<blob>.lock``, where ``<blob>`` is the
-    partial's name up to its first dot (``<blob>.<8hex>.incomplete`` and the
-    legacy ``<blob>.incomplete`` map to the same lock)."""
-    return os.path.join(
+def _blob_lock_paths(repo_cache_dir: str, partial_name: str) -> list[str]:
+    """Every lock hub may hold for a partial's blob for its whole download:
+    ``<hub cache>/.locks/<repo folder>/<etag>.lock``. Hub 1.x names a partial
+    ``<etag>.<8hex>.incomplete``, older hubs ``<etag>.incomplete``, and an etag
+    may itself hold dots, so the name is read from the right: the suffix, then
+    a trailing 8-hex token. A name with that token may be either form (a
+    legacy etag can end in one), so both locks are candidates."""
+    locks_dir = os.path.join(
         os.path.dirname(repo_cache_dir), ".locks", os.path.basename(repo_cache_dir),
-        partial_name.split(".", 1)[0] + ".lock",
     )
+    etag = partial_name[:-len(_PARTIAL_SUFFIX)]
+    candidates = [etag]
+    token = _ATTEMPT_TOKEN.search(etag)
+    if token and token.start() > 0:
+        candidates.insert(0, etag[:token.start()])
+    return [os.path.join(locks_dir, c + ".lock") for c in candidates]
 
 
 def _remove_partial(path: str) -> int:
@@ -396,37 +407,42 @@ def _remove_partial(path: str) -> int:
 
 
 def _sweep_one(repo_cache_dir: str, name: str) -> Optional[int]:
-    """Remove one partial if no process holds its blob lock, trying the lock
-    once: 1 if it went, 0 if it stays, None while its lock is held."""
+    """Remove one partial if no process holds any of its candidate blob locks,
+    trying each once: 1 if it went, 0 if it stays, None while a lock is held.
+    A lock file confirmed absent is free (the guard never creates one); every
+    present one is taken, and held, while the partial goes."""
     import filelock
 
     path = os.path.join(repo_cache_dir, "blobs", name)
-    lock_path = _blob_lock_path(repo_cache_dir, name)
+    taken = []
     try:
-        os.stat(lock_path)
-    except FileNotFoundError:
-        return _remove_partial(path)  # no lock file: no process holds it
-    except OSError as exc:
-        logger.warning("hf_guarded_download_partial_kept", path=path,
-                       reason="lock unreadable", error=str(exc))
-        return 0
-    lock = filelock.FileLock(lock_path, timeout=0)
-    try:
-        lock.acquire()
-    except filelock.Timeout:
-        return None
-    except (NotImplementedError, OSError) as exc:
-        logger.warning("hf_guarded_download_partial_kept", path=path,
-                       reason="lock cannot be judged", error=repr(exc))
-        return 0
-    try:
+        for lock_path in _blob_lock_paths(repo_cache_dir, name):
+            try:
+                os.stat(lock_path)
+            except FileNotFoundError:
+                continue  # no lock file: no process holds it
+            except OSError as exc:
+                logger.warning("hf_guarded_download_partial_kept", path=path,
+                               reason="lock unreadable", error=str(exc))
+                return 0
+            lock = filelock.FileLock(lock_path, timeout=0)
+            try:
+                lock.acquire()
+            except filelock.Timeout:
+                return None
+            except (NotImplementedError, OSError) as exc:
+                logger.warning("hf_guarded_download_partial_kept", path=path,
+                               reason="lock cannot be judged", error=repr(exc))
+                return 0
+            taken.append(lock)
         return _remove_partial(path)
     finally:
-        try:
-            lock.release()
-        except Exception as exc:
-            logger.warning("hf_guarded_download_lock_release_failed",
-                           path=lock_path, error=repr(exc))
+        for lock in reversed(taken):
+            try:
+                lock.release()
+            except Exception as exc:
+                logger.warning("hf_guarded_download_lock_release_failed",
+                               path=lock.lock_file, error=repr(exc))
 
 
 def _sweep_partials(

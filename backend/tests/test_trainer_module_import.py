@@ -12,7 +12,7 @@ import logging
 import os
 import sys
 from pathlib import Path
-from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -29,39 +29,56 @@ def _imports_the_trainer_module(source: str) -> bool:
         tree = ast.parse(source)
     except (SyntaxError, ValueError):
         return True
+    # Every name an import function goes by here, aliases included
+    # (``from importlib import import_module as load``).
+    importers = {"import_module", "__import__"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "importlib":
+            importers |= {a.asname or a.name for a in node.names if a.name == "import_module"}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import) and any(a.name in _NAMES for a in node.names):
             return True
         if isinstance(node, ast.ImportFrom):
             if node.module in _NAMES:
                 return True
-            if node.module == "backend" and any(a.name == "run_trainer" for a in node.names):
+            if node.module in ("backend", None) and any(a.name == "run_trainer" for a in node.names):
                 return True
-        if isinstance(node, ast.Call) and node.args:
+        if isinstance(node, ast.Call):
             func = node.func
             name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
-            first = node.args[0]
-            if (name in ("import_module", "__import__")
-                    and isinstance(first, ast.Constant) and first.value in _NAMES):
+            targets = node.args[:1] + [k.value for k in node.keywords if k.arg == "name"]
+            if name in importers and any(
+                    isinstance(t, ast.Constant) and t.value in _NAMES for t in targets):
                 return True
     return False
 
 
-def _python_files(root: Path) -> list[str]:
+def _python_files(root: Path) -> tuple[list[str], list[str]]:
     """Every ``.py`` under ``root`` (no venv, caches or dot folders), as sorted
-    posix paths relative to ``root``."""
+    posix paths relative to ``root``, and every folder the walk could not read
+    (never skipped in silence)."""
     found: list[str] = []
-    for folder, dirs, names in os.walk(root):
+    unreadable: list[str] = []
+
+    def note(error: OSError) -> None:
+        where = Path(error.filename) if error.filename else root
+        unreadable.append(where.relative_to(root).as_posix() + "/")
+
+    for folder, dirs, names in os.walk(root, onerror=note):
         dirs[:] = [d for d in dirs if d not in _SKIPPED_DIRS and not d.startswith(".")]
         found.extend(Path(folder, n).relative_to(root).as_posix()
                      for n in names if n.endswith(".py"))
-    return sorted(found)
+    return sorted(found), sorted(unreadable)
 
 
-def _offenders(root: Path, allowed: set[str] | frozenset[str]) -> list[str]:
-    """The discovered files that import the trainer module raw; unreadable counts too."""
-    found: list[str] = []
-    for rel in _python_files(root):
+def _offenders(
+        root: Path, allowed: set[str] | frozenset[str],
+        discovered: tuple[list[str], list[str]] | None = None) -> list[str]:
+    """The discovered files that import the trainer module raw; an unreadable
+    file or folder counts too."""
+    files, unreadable = discovered or _python_files(root)
+    found: list[str] = list(unreadable)
+    for rel in files:
         if rel in allowed:
             continue
         try:
@@ -80,49 +97,77 @@ def test_the_matcher_flags_every_spelling_of_the_trainer_module():
         "from run_trainer import main",
         'importlib.import_module("run_trainer")',
         "import backend.run_trainer",
+        "import backend.run_trainer as rt",
         "from backend import run_trainer",
+        "from backend import run_trainer as trainer",
+        "from . import run_trainer",
         "from backend.run_trainer import x",
         'importlib.import_module("backend.run_trainer")',
+        'importlib.import_module(name="run_trainer")',
         '__import__("backend.run_trainer")',
+        '__import__(name="run_trainer")',
+        'from importlib import import_module as load\nload("backend.run_trainer")',
     ):
         assert _imports_the_trainer_module(source), source
-    for source in ('SCRIPT = "import run_trainer"', "import run_trainer_utils"):
+    for source in ('SCRIPT = "import run_trainer"', "import run_trainer_utils",
+                   'load("run_trainer")'):
         assert not _imports_the_trainer_module(source), source
 
 
-def test_the_scan_finds_offenders_through_file_discovery(tmp_path):
-    """Positive control through the same discovery the real scan uses."""
+def test_the_scan_finds_offenders_through_file_discovery(tmp_path, monkeypatch):
+    """Positive control through the same discovery the real scan uses: a raw
+    import, a broken file and an unreadable folder are each reported."""
     files = {
         "pkg/raw.py": "import run_trainer\n",
-        "pkg/qual.py": "from backend import run_trainer\n",
-        "pkg/dyn.py": 'import importlib\nimportlib.import_module("backend.run_trainer")\n',
+        "pkg/qual.py": "from backend import run_trainer as trainer\n",
+        "pkg/dyn.py": 'import importlib\nimportlib.import_module(name="backend.run_trainer")\n',
         "pkg/broken.py": "def (\n",
         "pkg/literal.py": 'SCRIPT = "import run_trainer"\n',
+        "locked/hidden.py": "import run_trainer\n",
         "tests/support/trainer_module.py": "import run_trainer\n",
         "venv/lib/x.py": "import run_trainer\n",
     }
     for rel, source in files.items():
         (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / rel).write_text(source, encoding="utf-8")
+    locked = tmp_path / "locked"
+    scandir = os.scandir
+
+    def refusing_scandir(path="."):
+        if Path(path) == locked:
+            raise PermissionError(13, "denied", str(path))
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", refusing_scandir)
     assert _offenders(tmp_path, {"tests/support/trainer_module.py"}) == [
-        "pkg/broken.py", "pkg/dyn.py", "pkg/qual.py", "pkg/raw.py",
+        "locked/", "pkg/broken.py", "pkg/dyn.py", "pkg/qual.py", "pkg/raw.py",
     ]
 
 
 def test_no_python_file_imports_the_trainer_module_raw():
     discovered = _python_files(BACKEND)
-    assert len(discovered) > 100
-    assert {"run_trainer.py", "tests/test_trainer_module_import.py"} <= set(discovered)
-    offenders = _offenders(BACKEND, ALLOWED)
+    files, unreadable = discovered
+    assert len(files) > 100
+    assert {"run_trainer.py", "tests/test_trainer_module_import.py"} <= set(files)
+    assert unreadable == []
+    offenders = _offenders(BACKEND, ALLOWED, discovered)
     assert offenders == [], f"load run_trainer through tests.support.trainer_module: {offenders}"
 
 
-def test_loading_the_trainer_module_keeps_root_handlers_and_environment(monkeypatch):
+@pytest.fixture
+def fresh_trainer_module(monkeypatch):
+    """No ``run_trainer`` in the module cache for the test; afterwards the cache
+    holds what it held before, an absent entry deleted again."""
+    # setitem records the entry's state before the test (absent included) and
+    # is undone last; delitem then clears it for the test.
+    monkeypatch.setitem(sys.modules, "run_trainer", sys.modules.get("run_trainer"))
+    monkeypatch.delitem(sys.modules, "run_trainer")
+
+
+def test_loading_the_trainer_module_keeps_root_handlers_and_environment(fresh_trainer_module):
+    from tests.support.structlog_capture import logging_restored_ctx
     from tests.support.trainer_module import load_run_trainer
 
-    from tests.support.structlog_capture import logging_restored_ctx
-
-    monkeypatch.delitem(sys.modules, "run_trainer", raising=False)
     root = logging.getLogger()
     marker = logging.NullHandler()
     # A failing load still leaves this worker's logging as it found it.
@@ -140,26 +185,24 @@ def test_loading_the_trainer_module_keeps_root_handlers_and_environment(monkeypa
             root.removeHandler(marker)
 
 
-@pytest.mark.parametrize("failure", [SystemExit(2), ImportError("boom")])
-def test_loading_restores_the_environment_when_the_import_fails(monkeypatch, failure):
-    """The trainer sets variables before its dependency imports and may exit."""
+@pytest.mark.parametrize("failure", [ImportError("boom"), RuntimeError("boom")])
+def test_loading_restores_the_environment_when_the_import_fails(
+        monkeypatch, fresh_trainer_module, failure):
+    """The real trainer import runs: it sets its variables first, then fails in
+    its dependency block and exits. The environment is restored all the same."""
     import app.core.logger
-    from tests.support import trainer_module
+    from tests.support.trainer_module import load_run_trainer
 
     original_setup = app.core.logger.setup_logging
-
-    def half_import(_name):
-        os.environ["TRAINER_MODULE_PROBE"] = "1"
-        raise failure
-
+    probe = "HF_HUB_DISABLE_SYMLINKS"  # set by the trainer before its imports
     # Recorded as absent, so even a leak under a broken loader is undone at teardown.
-    monkeypatch.setenv("TRAINER_MODULE_PROBE", "0")
-    monkeypatch.delenv("TRAINER_MODULE_PROBE")
-    monkeypatch.delitem(sys.modules, "run_trainer", raising=False)
-    monkeypatch.setattr(trainer_module, "importlib", SimpleNamespace(import_module=half_import))
+    monkeypatch.setenv(probe, "0")
+    monkeypatch.delenv(probe)
+    monkeypatch.setattr(app.core.logger, "get_logger", MagicMock(side_effect=failure))
     env = dict(os.environ)
-    with pytest.raises(type(failure)):
-        trainer_module.load_run_trainer()
-    assert "TRAINER_MODULE_PROBE" not in os.environ
+    with pytest.raises(SystemExit):
+        load_run_trainer()
+    assert probe not in os.environ
     assert dict(os.environ) == env
     assert app.core.logger.setup_logging is original_setup
+    assert "run_trainer" not in sys.modules

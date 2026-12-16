@@ -61,25 +61,30 @@ def parent_of(path: str) -> str:
     return os.path.dirname(path.rstrip(os.sep) or path)
 
 
-def real_child(path: str, parent: str) -> Path | None:
-    """``path``'s real path when it is one real folder directly in ``parent``, else ``None``.
+def real_child(path: str, parent: str) -> tuple[Path | None, str | None]:
+    """``path``'s real path when it is one real folder directly in ``parent``, or a refusal.
 
     Both sides are resolved strictly by the filesystem, so ``..`` is read as
     the OS reads it. ``path`` itself must not be a link or junction (even one
     pointing back into ``parent``), and its name must be a plain segment;
     ``parent`` may be reached through a link. A path that cannot be resolved
-    is refused, never passed. The returned path is the one to use, on read
-    and on store: never the unresolved input.
+    is refused, never passed, and the refusal names the error. The returned
+    path is the one to use, on read and on store: never the unresolved input.
     """
     try:
         target = Path(path)
         if target.name in ("", ".", "..") or is_link(target):
-            return None
+            return None, "it is a link or not a plain folder name"
         real = target.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as exc:
+        return None, f"it cannot be resolved ({type(exc).__name__}: {exc})"
+    try:
         real_parent = Path(parent).resolve(strict=True)
-    except (OSError, RuntimeError, ValueError):
-        return None
-    return real if real.parent == real_parent else None
+    except (OSError, RuntimeError, ValueError) as exc:
+        return None, f"its folder cannot be resolved ({type(exc).__name__}: {exc})"
+    if real.parent != real_parent:
+        return None, "its real path is not directly in its folder's"
+    return real, None
 
 
 @dataclass(frozen=True)

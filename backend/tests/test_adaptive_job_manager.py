@@ -376,17 +376,27 @@ def test_restart_for_rebuild_rejects_a_checkpoint_linked_inside_its_own_run(
 @pytest.mark.parametrize("exc", [
     OSError(13, "denied"), RuntimeError("link loop"), ValueError("embedded null"),
 ])
+@pytest.mark.parametrize("failing", ["checkpoint", "run"])
 def test_restart_for_rebuild_fails_the_job_when_the_checkpoint_cannot_be_resolved(
-        jm_job, tmp_path, exc):
-    """A failed resolve is outside, never inside: the job FAILS through the
-    rejection path."""
+        jm_job, tmp_path, exc, failing):
+    """A failed resolve of either side is outside, never inside: the job FAILS
+    through the rejection path, and the error names what failed."""
     mgr, job, _ = jm_job
-    run_dir, _ckpt = _run_with_checkpoint(mgr, tmp_path)
+    run_dir, ckpt = _run_with_checkpoint(mgr, tmp_path)
+    broken = Path(ckpt if failing == "checkpoint" else run_dir)
+    resolve = Path.resolve
+
+    def failing_resolve(self, strict=False):
+        if self == broken:
+            raise exc
+        return resolve(self, strict=strict)
+
     with patch.object(mgr, "_get_job_output_dir", return_value=run_dir), \
             patch.object(mgr, "restart_job") as restart:
-        with patch.object(Path, "resolve", side_effect=exc):
+        with patch.object(Path, "resolve", failing_resolve):
             mgr._restart_for_rebuild(job.id, _REBUILD)
     _assert_escape_rejected(job, restart)
+    assert f"{type(exc).__name__}: {exc}" in job.error
 
 
 @pytest.mark.parametrize("kind", ["symlink_dir", "junction"])
@@ -402,11 +412,22 @@ def test_restart_for_rebuild_accepts_a_run_under_a_linked_output_root(
     (ckpt / "training_state.json").write_text("{}", encoding="utf-8")
     make_link(kind, tmp_path / "out", tmp_path / "real")
     run_dir = str(tmp_path / "out" / "run")
+    isfile = os.path.isfile
+    checked: list[str] = []
+
+    def recording_isfile(path):
+        checked.append(os.fspath(path))
+        return isfile(path)
+
     with patch.object(mgr, "_get_job_output_dir", return_value=run_dir), \
             patch.object(mgr, "restart_job") as restart:
-        mgr._restart_for_rebuild(job.id, _REBUILD)
+        with patch("app.core.job_manager.os.path.isfile", recording_isfile):
+            mgr._restart_for_rebuild(job.id, _REBUILD)
         assert _wait_until(lambda: restart.call_count == 1)
     real = str(ckpt.resolve())
+    # The state file is read through the guard's returned path, never the input.
+    state_reads = [p for p in checked if p.endswith("training_state.json")]
+    assert state_reads == [os.path.join(real, "training_state.json")]
     assert job.config["resume_from_checkpoint"] == real
     assert mgr._persist_config.call_args[0][1]["resume_from_checkpoint"] == real
     assert mgr._persist_status.call_args.kwargs["resumed_from"] == real

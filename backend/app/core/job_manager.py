@@ -2692,9 +2692,9 @@ class JobManager:
             # never text: on POSIX ``candidate`` keeps its ``..``, and a
             # sibling run named "<run>2" passes a prefix check. Everything
             # below reads and stores only the path the guard returned.
-            checkpoint = real_child(candidate, run_dir)
+            checkpoint, refusal = real_child(candidate, run_dir)
             if checkpoint is None:
-                raise ValueError("checkpoint escapes the run dir")
+                raise ValueError(f"checkpoint escapes the run dir: {refusal}")
             ckpt_path = str(checkpoint)
             if not os.path.isfile(os.path.join(ckpt_path, "training_state.json")):
                 raise ValueError(f"checkpoint {checkpoint_dir!r} is not resumable")

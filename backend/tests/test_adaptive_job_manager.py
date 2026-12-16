@@ -799,6 +799,108 @@ def test_the_relaunch_outlasts_a_manual_resume_that_fails(jm_job, tmp_path):
     restart.assert_called_once_with(job.id, fresh=False)
 
 
+class _GatedCondition(threading.Condition):
+    """Notes each wait; a woken waiter is held, the lock let go, until ``gate``."""
+
+    def __init__(self, lock, waiting: threading.Event, gate: threading.Event):
+        super().__init__(lock)
+        self.waiting, self.gate = waiting, gate
+
+    def wait(self, timeout=None):
+        self.waiting.set()
+        woke = super().wait(timeout)
+        self.release()
+        try:
+            assert self.gate.wait(5)
+        finally:
+            self.acquire()
+        return woke
+
+
+def test_a_failed_manual_resume_wakes_the_relaunch_and_the_queue_yet_one_trainer_runs(
+    jm_job, tmp_path,
+):
+    """A manual resume holds the parked job's launch; the relaunch waits for
+    it and a queue pass defers to it. The resume fails: both wake. The queue
+    pass takes the next job first and is still validating it when the
+    relaunch takes its own job: the relaunch must see that launch as the GPU
+    taken and queue its run behind it, never start a second trainer."""
+    from app.engine.components.checkpoints import CheckpointUnreadable
+
+    mgr, job, _ = jm_job
+    run_dir, _ckpt = _run_with_checkpoint(mgr, tmp_path)
+    _run_with_checkpoint(mgr, tmp_path, name="checkpoint-000200")
+    queued = mgr.create_job("flux/dev", _make_config(lora_name="queued"))
+    checking, go, waiting, gate = (threading.Event() for _ in range(4))
+    validating, validated = threading.Event(), threading.Event()
+    errors: list[BaseException] = []
+    spawned: list[str] = []
+
+    def slow_unreadable(_path):
+        checking.set()
+        assert go.wait(5)
+        return False, "torn"
+
+    def manual_resume():
+        try:
+            mgr.resume_from_checkpoint(job.id, "checkpoint-000200")
+        except Exception as exc:
+            errors.append(exc)
+
+    def validate(_definition_id):
+        if threading.current_thread().name == "deferred-queue-pass":
+            validating.set()
+            assert validated.wait(5)
+
+    def start_training(config):
+        spawned.append(config["lora_name"])
+        return MagicMock(spec=[])   # no pid: no tailer, no watchdog threads
+
+    _HeldThread.held = []
+    with patch.object(mgr, "_get_job_output_dir", return_value=run_dir), \
+            patch("app.engine.components.checkpoints.checkpoint_resumable",
+                  side_effect=slow_unreadable), \
+            patch("app.core.job_manager.plugin_manager") as pm, \
+            patch.object(mgr, "_auto_queue_enabled", return_value=True), \
+            patch.object(mgr, "_require_available_definition", side_effect=validate), \
+            patch.object(mgr, "_apply_capability_allowlist", return_value=False), \
+            patch.object(mgr, "_preflight_download"):
+        pm.get_plugin.return_value.start_training.side_effect = start_training
+        with patch("app.core.job_manager.threading.Thread", _HeldThread):
+            mgr._restart_for_rebuild(job.id, _REBUILD)
+        mgr._launch_released = _GatedCondition(mgr._lock, waiting, gate)
+        manual = threading.Thread(target=manual_resume)
+        relaunch = threading.Thread(target=_HeldThread.held[0].release)
+        deferred = threading.Thread(target=mgr.advance_queue, name="deferred-queue-pass")
+        try:
+            manual.start()
+            assert checking.wait(5)
+            relaunch.start()
+            assert waiting.wait(5)
+            mgr.advance_queue()                 # defers to the manual resume
+            assert spawned == [] and not mgr.schedule_advance_queue.called
+            go.set()
+            manual.join(5)
+            mgr.schedule_advance_queue.assert_called_once()
+            deferred.start()                    # the pass the resume's end asked for
+            assert validating.wait(5)
+            gate.set()                          # the relaunch takes its job now
+            relaunch.join(5)
+            validated.set()
+            deferred.join(5)
+        finally:
+            for event in (go, gate, validated):
+                event.set()
+            for worker in (manual, relaunch, deferred):
+                if worker.ident:
+                    worker.join(5)
+
+    assert len(errors) == 1 and isinstance(errors[0], CheckpointUnreadable)
+    assert spawned == ["queued"]
+    assert queued.status == JobStatus.RUNNING
+    assert job.status == JobStatus.PENDING     # the relaunched run, queued behind it
+
+
 # ── the user's own targeted_layers survive a rebuild ─────────────────────
 
 

@@ -1326,6 +1326,91 @@ class TestStartJobLaunchFailureMarksFailed:
         mock_pm.get_plugin.return_value.start_training.assert_not_called()
 
 
+class TestPostSpawnLaunchFailure:
+    """A launch that fails after its trainer spawned (the log tailer or the
+    pid watchdog refusing to start) still owns that trainer: it kills the
+    tree, and the GPU is free only once the tree is confirmed gone. A queue
+    pass deferred by the launch runs at its end and sees exactly that."""
+
+    def _launch(self, tmp_path, failing, tree_gone):
+        import psutil
+
+        mgr = JobManager()
+        manual = mgr.create_job(
+            "standard", _make_config(output_dir=str(tmp_path), lora_name="manual"))
+        mgr.create_job("standard", _make_config(output_dir=str(tmp_path), lora_name="queued"))
+        spawned: dict[str, MagicMock] = {}
+        killed: list[int] = []
+
+        def start_training(config):
+            proc = MagicMock(pid=7000 + len(spawned))
+            proc.poll.return_value = None
+            spawned[config["lora_name"]] = proc
+            return proc
+
+        def terminate(pid, timeout=8.0):
+            killed.append(pid)
+            if tree_gone:
+                spawned["manual"].poll.return_value = 1
+            return [pid]
+
+        class Tailer:
+            def __init__(self, job_id, *_args):
+                self.job_id = job_id
+
+            def start(self):
+                if failing == "tailer" and self.job_id == manual.id:
+                    raise OSError("the log tailer could not start")
+
+            def stop(self):
+                pass
+
+        def watchdog(job_id, _pid):
+            if failing == "watchdog" and job_id == manual.id:
+                raise RuntimeError("the watchdog could not start")
+
+        def preflight(job):
+            if job.id == manual.id:
+                mgr.advance_queue()   # deferred: the manual launch holds the GPU
+
+        plugin = MagicMock()
+        plugin.start_training.side_effect = start_training
+        with patch("app.core.job_manager.plugin_manager") as pm, \
+                patch("app.core.job_manager.LogTailer", Tailer), \
+                patch.object(mgr, "_start_pid_watchdog", side_effect=watchdog), \
+                patch.object(JobManager, "_terminate_process_tree", side_effect=terminate), \
+                patch.object(psutil, "pid_exists", side_effect=lambda _pid: not tree_gone), \
+                patch.object(mgr, "_auto_queue_enabled", return_value=True), \
+                patch.object(mgr, "schedule_advance_queue", side_effect=mgr.advance_queue), \
+                patch.object(mgr, "_preflight_download", side_effect=preflight), \
+                patch.object(mgr, "_require_available_definition"), \
+                patch.object(mgr, "_apply_capability_allowlist", return_value=False), \
+                patch.object(mgr, "_persist_status"), \
+                patch("app.engine.components.signal_manager.TrainingSignalManager"):
+            pm.get_plugin.return_value = plugin
+            with pytest.raises((OSError, RuntimeError)):
+                mgr.start_job(manual.id)
+        return mgr, manual, spawned, killed
+
+    @pytest.mark.parametrize("failing", ["tailer", "watchdog"])
+    def test_a_trainer_confirmed_gone_frees_the_gpu_for_the_deferred_pass(
+        self, failing, tmp_path,
+    ):
+        mgr, manual, spawned, killed = self._launch(tmp_path, failing, tree_gone=True)
+        assert killed == [spawned["manual"].pid]
+        assert manual.status == JobStatus.FAILED and manual.pid is None
+        assert manual.id not in mgr._processes and manual.id not in mgr._tailers
+        assert list(spawned) == ["manual", "queued"]
+
+    @pytest.mark.parametrize("failing", ["tailer", "watchdog"])
+    def test_a_trainer_not_confirmed_gone_keeps_the_gpu(self, failing, tmp_path):
+        mgr, manual, spawned, killed = self._launch(tmp_path, failing, tree_gone=False)
+        assert killed == [spawned["manual"].pid]
+        assert manual.status == JobStatus.FAILED
+        assert mgr._processes[manual.id] is spawned["manual"]
+        assert list(spawned) == ["manual"]
+
+
 class TestStartJobPreflightDownload:
     """start_job pre-fetches the base model in-process before launching.
 
@@ -1711,7 +1796,7 @@ class TestAutoQueue:
         launching a job in the window before status flips to RUNNING."""
         mgr = JobManager()
         self._pending(mgr, "a", 0, 1.0)
-        mgr._starting = True
+        mgr._launch_owners["picked-by-another-pass"] = (-1, 1)
         with patch.object(mgr, "_auto_queue_enabled", return_value=True), \
                 patch.object(mgr, "start_job") as ms:
             mgr.advance_queue()
@@ -1789,8 +1874,31 @@ class TestAutoQueue:
                 patch.object(mgr, "start_job", side_effect=fake_start):
             mgr.advance_queue()
         assert calls == [first.id]
-        assert not mgr._starting
+        assert not mgr._launch_owners
         rerun.assert_called_once()   # the claim was gone already: run again
+
+    @pytest.mark.parametrize("holder", ["running", "paused", "live_trainer", "launching"])
+    def test_a_manual_start_beside_a_job_holding_the_gpu_is_refused(self, holder):
+        """One check decides every launch: a job holds the GPU while it is
+        RUNNING or PAUSED, keeps a trainer not confirmed gone, or is being
+        launched. A manual start beside it is refused before anything runs."""
+        mgr = JobManager()
+        other = mgr.create_job("flux/dev", _make_config(lora_name="other"))
+        if holder == "running":
+            other.status = JobStatus.RUNNING
+        elif holder == "paused":
+            other.status = JobStatus.PAUSED
+        elif holder == "live_trainer":
+            other.status = JobStatus.FAILED
+            mgr._processes[other.id] = MagicMock(pid=77, **{"poll.return_value": None})
+        else:
+            mgr._launch_owners[other.id] = (-1, 1)
+        job = self._pending(mgr, "manual", 0, 2.0)
+        with patch.object(mgr, "_start_job_admitted") as admitted:
+            with pytest.raises(ValueError, match="GPU"):
+                mgr.start_job(job.id)
+        admitted.assert_not_called()
+        assert job.status == JobStatus.PENDING and not mgr._launch_owners.get(job.id)
 
     def test_exit_completed_schedules_advance(self):
         mgr = JobManager()
@@ -2224,7 +2332,7 @@ class TestStaleActiveReconciliation:
         mgr = JobManager()
         assert mgr._is_trainer_process(4321, "job-xyz") is False
 
-    @patch("psutil.Process", side_effect=Exception("NoSuchProcess"))
+    @patch("psutil.Process", side_effect=__import__("psutil").NoSuchProcess(4321))
     def test_is_trainer_process_false_when_pid_dead(self, _MockProc):
         mgr = JobManager()
         assert mgr._is_trainer_process(4321, "job-xyz") is False
@@ -2297,6 +2405,53 @@ class TestStaleActiveReconciliation:
                 patch.object(mgr, "start_job") as ms:
             mgr.advance_queue()
         assert phantom.status == JobStatus.FAILED
+        ms.assert_called_once_with(pending.id)
+
+    @pytest.mark.parametrize(("refusal", "handle_alive"), [
+        ("denied", True), ("denied", False), ("gone", True),
+    ])
+    def test_a_trainer_not_confirmed_dead_keeps_the_gpu(self, refusal, handle_alive):
+        """The deferred pass after a manual launch reconciles first. A trainer
+        psutil may not inspect, or whose Popen handle still runs, is not a
+        dead one: the job stays RUNNING with its handle, and nothing starts
+        beside it."""
+        import psutil
+
+        mgr = JobManager()
+        live = mgr.create_job("flux/dev", _make_config(lora_name="live"))
+        live.status, live.pid = JobStatus.RUNNING, 5555
+        handle = MagicMock(pid=5555)
+        handle.poll.return_value = None if handle_alive else 1
+        mgr._processes[live.id] = handle
+        mgr.create_job("flux/dev", _make_config(lora_name="next"))
+        error = psutil.AccessDenied(5555) if refusal == "denied" else psutil.NoSuchProcess(5555)
+        with patch.object(mgr, "_auto_queue_enabled", return_value=True), \
+                patch("psutil.Process", side_effect=error), \
+                patch.object(mgr, "_persist_status"), patch.object(mgr, "_stop_tailer"), \
+                patch.object(mgr, "start_job") as ms:
+            mgr.advance_queue()
+        assert live.status == JobStatus.RUNNING and live.pid == 5555
+        assert mgr._processes[live.id] is handle
+        ms.assert_not_called()
+
+    def test_a_trainer_confirmed_dead_frees_the_gpu(self):
+        """The control: the pid gone and the handle exited, the job is
+        reconciled and the queue moves on."""
+        import psutil
+
+        mgr = JobManager()
+        dead = mgr.create_job("flux/dev", _make_config(lora_name="dead"))
+        dead.status, dead.pid = JobStatus.RUNNING, 5555
+        handle = MagicMock(pid=5555)
+        handle.poll.return_value = 1
+        mgr._processes[dead.id] = handle
+        pending = mgr.create_job("flux/dev", _make_config(lora_name="next"))
+        with patch.object(mgr, "_auto_queue_enabled", return_value=True), \
+                patch("psutil.Process", side_effect=psutil.NoSuchProcess(5555)), \
+                patch.object(mgr, "_persist_status"), patch.object(mgr, "_stop_tailer"), \
+                patch.object(mgr, "start_job") as ms:
+            mgr.advance_queue()
+        assert dead.status == JobStatus.FAILED and dead.id not in mgr._processes
         ms.assert_called_once_with(pending.id)
 
     def test_advance_queue_keeps_live_running_job_blocking(self):

@@ -8,12 +8,8 @@ device in the placement tests is a sentinel the parts' ``.to`` records instead o
 from __future__ import annotations
 
 import asyncio
-import importlib
-import os
-import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 import structlog
@@ -333,15 +329,9 @@ def test_encoder_device_rule():
 def run_trainer_module(monkeypatch):
     """``run_trainer`` imported in-process without its process-wide setup (logging, HF auth),
     and its way-out helpers (which rebind this process's log streams) made inert."""
-    saved_env = dict(os.environ)
-    with (
-        patch("app.core.logger.setup_logging"),
-        patch("app.core.hf_auth.apply_hf_auth"),
-        patch("app.engine.utils.model_override_manager.ModelOverrideManager.get_all"),
-    ):
-        module = sys.modules.get("run_trainer") or importlib.import_module("run_trainer")
-    os.environ.clear()
-    os.environ.update(saved_env)
+    from tests.support.trainer_module import load_run_trainer
+
+    module = load_run_trainer()
     monkeypatch.setattr(module, "_begin_way_out", lambda: None)
     monkeypatch.setattr(module, "_note", lambda _text: None)
     return module

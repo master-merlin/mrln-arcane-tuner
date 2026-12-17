@@ -35,7 +35,15 @@ from app.core.naming import model_part_from_definition_id
 from app.core.log_tailer import LogTailer, LOG_FILENAME
 from app.core.plugin_manager import plugin_manager
 from app.core.run_storage.guards import TRAINER_SCRIPT, Trainers, attempt_finish, live_trainer_reason
-from app.core.run_storage.inventory import JobRef, RunFolder, anchored, group_runs, parent_of, run_key
+from app.core.run_storage.inventory import (
+    JobRef,
+    RunFolder,
+    anchored,
+    group_runs,
+    parent_of,
+    real_child,
+    run_key,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -2656,9 +2664,12 @@ class JobManager:
         params is what actually reclaims the optimizer-state VRAM.
 
         Every field here arrives in a LOG FILE, so none of it is trusted.
-        ``checkpoint_dir`` is validated exactly like the user-facing resume
-        path (anchored name regex + containment inside the run dir) and the
-        RESOLVED path is what gets persisted; an empty keep list is rejected
+        ``checkpoint_dir`` must match the anchored name regex and pass the
+        containment guard (``real_child``: one real, non-link folder directly
+        in the run dir's real path); the path the guard RETURNS is the only
+        one read and persisted after it. This guard is strict; the user-facing
+        :meth:`resume_from_checkpoint` still uses its own, looser check (a
+        known gap, tracked separately). An empty keep list is rejected
         because an empty ``targeted_layers`` means "train everything"
         downstream — the inverse of a narrowing rebuild. A rejected handoff
         FAILS the job with the reason surfaced: the trainer has already exited
@@ -2675,14 +2686,31 @@ class JobManager:
             if isinstance(raw_patterns, list) else []
 
         run_dir = anchored(self._get_job_output_dir(job))
-        ckpt_path = anchored(os.path.join(run_dir, checkpoint_dir))
+        candidate = anchored(os.path.join(run_dir, checkpoint_dir))
         try:
             if not _RESUMABLE_DIR_RE.match(checkpoint_dir):
                 raise ValueError(f"invalid checkpoint dir {checkpoint_dir!r}")
-            # Containment by resolve + commonpath, never a startswith prefix
-            # test (a sibling run named "<run>2" passes a prefix check).
-            if os.path.commonpath([ckpt_path, run_dir]) != run_dir:
-                raise ValueError("checkpoint escapes the run dir")
+            # Containment by the real paths (strict resolve of both sides),
+            # never text: on POSIX ``candidate`` keeps its ``..``, and a
+            # sibling run named "<run>2" passes a prefix check. Everything
+            # below reads and stores only the path the guard returned.
+            # A folder that is not there is not resumable, never an escape;
+            # any other failure to read it is refused by containment, named.
+            try:
+                os.lstat(candidate)
+            except FileNotFoundError:
+                raise ValueError(
+                    f"checkpoint {checkpoint_dir!r} is not resumable: it does not exist"
+                ) from None
+            except (OSError, ValueError) as exc:
+                raise ValueError(
+                    "checkpoint escapes the run dir: it cannot be resolved "
+                    f"({type(exc).__name__}: {exc})"
+                ) from None
+            checkpoint, refusal = real_child(candidate, run_dir)
+            if checkpoint is None:
+                raise ValueError(f"checkpoint escapes the run dir: {refusal}")
+            ckpt_path = str(checkpoint)
             if not os.path.isfile(os.path.join(ckpt_path, "training_state.json")):
                 raise ValueError(f"checkpoint {checkpoint_dir!r} is not resumable")
             if not keep_patterns:
@@ -2754,27 +2782,38 @@ class JobManager:
         # file is closed and the offset reset before the rotation.
         threading.Thread(
             target=self._run_rebuild_restart,
-            args=(job_id,),
+            args=(job_id, new_config),
             daemon=True,
             name=f"rebuild_restart_{job_id[:8]}",
         ).start()
 
-    def _run_rebuild_restart(self, job_id: str) -> None:
-        """Relaunch body for :meth:`_restart_for_rebuild`, off the tailer thread."""
+    def _run_rebuild_restart(self, job_id: str, config: dict[str, Any]) -> None:
+        """Relaunch body for :meth:`_restart_for_rebuild`, off the tailer thread.
+
+        ``config`` is the config :meth:`_restart_for_rebuild` validated and
+        installed: only that one is relaunched.
+        """
         job = self.get_job(job_id)
         if not job:
             return
-        # Someone acted between the handoff and this thread getting scheduled
-        # (stop/delete/manual relaunch) → stand down, exactly like
-        # ``_schedule_auto_resume``'s ``_fire``. ``_restart_for_rebuild`` parks
-        # the job STOPPED, so any other status means we no longer own it.
-        if job.status != JobStatus.STOPPED:
-            logger.info(
-                "rebuild_restart_cancelled", job_id=job_id, status=str(job.status),
-            )
-            return
         try:
-            self.restart_job(job_id, fresh=False)
+            # Admitted first: from here a config edit is refused ("the job is
+            # starting"), so the config checked below is the one launched.
+            with self._admit_run_folder(job):
+                # Someone acted between the handoff and this thread (stop,
+                # delete, manual relaunch, or a config edit, which may point
+                # the resume at another run's checkpoint) → stand down, like
+                # ``_schedule_auto_resume``'s ``_fire``.
+                with self._lock:
+                    owned = job.status == JobStatus.STOPPED and job.config is config
+                if not owned:
+                    logger.info(
+                        "rebuild_restart_cancelled", job_id=job_id, status=str(job.status),
+                        config_changed=job.config is not config,
+                    )
+                    self._end_parked_rebuild(job)
+                    return
+                self.restart_job(job_id, fresh=False)
         except Exception as e:
             logger.error("rebuild_restart_failed", job_id=job_id, error=str(e))
             self._fail_stranded_rebuild(job_id, f"Adaptive rebuild relaunch failed: {e}")
@@ -2784,6 +2823,28 @@ class JobManager:
                 self.schedule_advance_queue()
             except Exception:
                 pass
+
+    def _end_parked_rebuild(self, job: Job) -> None:
+        """End a cancelled relaunch's run as a stop, as :meth:`stop_job` does.
+
+        Only a run still parked where :meth:`_restart_for_rebuild` left it
+        (STOPPED, never finished) is ended; a stop, a delete or a newer launch
+        already owns the record and is left alone.
+        """
+        with self._lock:
+            if job.status != JobStatus.STOPPED or job.finished_at is not None:
+                return
+            job.finished_at = time.time()
+            job.pid = None
+            self._processes.pop(job.id, None)
+        self._persist_status(job.id, "stopped", finished_at=job.finished_at)
+        self._stop_tailer(job.id)
+        if self._loop:
+            asyncio.run_coroutine_threadsafe(
+                event_manager.broadcast("job_update", job.model_dump()),
+                self._loop,
+            )
+        self.schedule_advance_queue()
 
     def _fail_stranded_rebuild(self, job_id: str, error: str) -> None:
         """Mark a job FAILED when its rebuild relaunch never got off the ground.

@@ -14,17 +14,20 @@ mock event loop and the DB/queue side effects patched out.
 """
 
 import asyncio
+import copy
 import json
 import logging
 import os
 import re
 import time
+from pathlib import Path
 
 import pytest
 from unittest.mock import MagicMock, patch
 
 from app.core.job import JobStatus
 from app.core.job_manager import JobManager
+from tests.support.failing_resolve import resolve_failing_at
 
 
 def _make_config(**overrides) -> dict:
@@ -305,6 +308,130 @@ def test_restart_for_rebuild_rejects_sibling_dir_sharing_the_run_prefix(jm_job, 
     assert job.status == JobStatus.FAILED
 
 
+_ESCAPES = "checkpoint escapes the run dir"
+
+
+def _sibling_run_checkpoint(tmp_path):
+    sibling = tmp_path / "run2" / "checkpoint-000100"
+    sibling.mkdir(parents=True)
+    (sibling / "training_state.json").write_text("{}", encoding="utf-8")
+    return sibling
+
+
+def _assert_escape_rejected(job, restart):
+    """Rejected by containment: a regex rejection says ``invalid checkpoint dir``."""
+    restart.assert_not_called()
+    assert job.status == JobStatus.FAILED
+    assert _ESCAPES in (job.error or ""), job.error
+
+
+def test_restart_for_rebuild_rejects_a_dotdot_sibling_where_the_os_keeps_dotdot(
+        jm_job, tmp_path, monkeypatch):
+    """On POSIX a recorded path keeps its ``..`` (``anchored`` never normalises
+    there), so a text comparison sees ``<run>/../run2/...`` as inside the run.
+    ``LEXICAL_PARENT = False`` gives this host the POSIX reading."""
+    monkeypatch.setattr("app.core.run_storage.inventory.LEXICAL_PARENT", False)
+    mgr, job, _ = jm_job
+    run_dir, _ckpt = _run_with_checkpoint(mgr, tmp_path)
+    _sibling_run_checkpoint(tmp_path)
+    escaping = os.path.join("..", "run2", "checkpoint-000100")
+    with patch.object(mgr, "_get_job_output_dir", return_value=run_dir), \
+            patch("app.core.job_manager._RESUMABLE_DIR_RE", re.compile(r"^.*$")), \
+            patch.object(mgr, "restart_job") as restart:
+        mgr._restart_for_rebuild(job.id, {**_REBUILD, "checkpoint_dir": escaping})
+    _assert_escape_rejected(job, restart)
+
+
+@pytest.mark.parametrize("kind", ["symlink_dir", "junction"])
+def test_restart_for_rebuild_rejects_a_checkpoint_linked_into_another_run(
+        jm_job, tmp_path, kind):
+    """A checkpoint folder the trainer would have made by mkdir, but which is a
+    link into a sibling run."""
+    from tests.support.links import make_link
+
+    mgr, job, _ = jm_job
+    run_dir, _ckpt = _run_with_checkpoint(mgr, tmp_path)
+    sibling = _sibling_run_checkpoint(tmp_path)
+    make_link(kind, tmp_path / "run" / "checkpoint-000200", sibling)
+    with patch.object(mgr, "_get_job_output_dir", return_value=run_dir), \
+            patch.object(mgr, "restart_job") as restart:
+        mgr._restart_for_rebuild(job.id, {**_REBUILD, "checkpoint_dir": "checkpoint-000200"})
+    _assert_escape_rejected(job, restart)
+
+
+@pytest.mark.parametrize("kind", ["symlink_dir", "junction"])
+def test_restart_for_rebuild_rejects_a_checkpoint_linked_inside_its_own_run(
+        jm_job, tmp_path, kind):
+    """The trainer makes its checkpoint folder by mkdir: a link is never its
+    own work, even one whose target sits in the same run."""
+    from tests.support.links import make_link
+
+    mgr, job, _ = jm_job
+    run_dir, ckpt = _run_with_checkpoint(mgr, tmp_path)
+    make_link(kind, tmp_path / "run" / "checkpoint-000200", Path(ckpt))
+    with patch.object(mgr, "_get_job_output_dir", return_value=run_dir), \
+            patch.object(mgr, "restart_job") as restart:
+        mgr._restart_for_rebuild(job.id, {**_REBUILD, "checkpoint_dir": "checkpoint-000200"})
+    _assert_escape_rejected(job, restart)
+
+
+@pytest.mark.parametrize("exc", [
+    OSError(13, "denied"), RuntimeError("link loop"), ValueError("embedded null"),
+])
+@pytest.mark.parametrize("failing", ["checkpoint", "run"])
+def test_restart_for_rebuild_fails_the_job_when_the_checkpoint_cannot_be_resolved(
+        jm_job, tmp_path, exc, failing):
+    """A failed resolve of either side is outside, never inside: the job FAILS
+    through the rejection path, and the error names what failed."""
+    mgr, job, _ = jm_job
+    run_dir, ckpt = _run_with_checkpoint(mgr, tmp_path)
+    broken = Path(ckpt if failing == "checkpoint" else run_dir)
+    with patch.object(mgr, "_get_job_output_dir", return_value=run_dir), \
+            patch.object(mgr, "restart_job") as restart:
+        with patch.object(Path, "resolve", resolve_failing_at(broken, exc)):
+            mgr._restart_for_rebuild(job.id, _REBUILD)
+    _assert_escape_rejected(job, restart)
+    assert f"{type(exc).__name__}: {exc}" in job.error
+
+
+@pytest.mark.parametrize("kind", ["symlink_dir", "junction"])
+def test_restart_for_rebuild_accepts_a_run_under_a_linked_output_root(
+        jm_job, tmp_path, kind):
+    """Both sides resolve, so a run under a linked output root stays accepted,
+    and every store holds the path the guard returned: the real one."""
+    from tests.support.links import make_link
+
+    mgr, job, _ = jm_job
+    ckpt = tmp_path / "real" / "run" / "checkpoint-000100"
+    ckpt.mkdir(parents=True)
+    (ckpt / "training_state.json").write_text("{}", encoding="utf-8")
+    make_link(kind, tmp_path / "out", tmp_path / "real")
+    run_dir = str(tmp_path / "out" / "run")
+    isfile = os.path.isfile
+    checked: list[str] = []
+
+    def recording_isfile(path):
+        checked.append(os.fspath(path))
+        return isfile(path)
+
+    # A copy at write time: the mock keeps the live dict, which a later
+    # in-memory correction would hide.
+    persisted: list[dict] = []
+    mgr._persist_config.side_effect = lambda _jid, cfg: persisted.append(copy.deepcopy(cfg))
+    with patch.object(mgr, "_get_job_output_dir", return_value=run_dir), \
+            patch.object(mgr, "restart_job") as restart:
+        with patch("app.core.job_manager.os.path.isfile", recording_isfile):
+            mgr._restart_for_rebuild(job.id, _REBUILD)
+        assert _wait_until(lambda: restart.call_count == 1)
+    real = str(ckpt.resolve())
+    # The state file is read through the guard's returned path, never the input.
+    state_reads = [p for p in checked if p.endswith("training_state.json")]
+    assert state_reads == [os.path.join(real, "training_state.json")]
+    assert job.config["resume_from_checkpoint"] == real
+    assert [cfg["resume_from_checkpoint"] for cfg in persisted] == [real]
+    assert mgr._persist_status.call_args.kwargs["resumed_from"] == real
+
+
 def test_restart_for_rebuild_rejects_unresumable_checkpoint(jm_job, tmp_path):
     mgr, job, _ = jm_job
     run = tmp_path / "run"
@@ -314,6 +441,41 @@ def test_restart_for_rebuild_rejects_unresumable_checkpoint(jm_job, tmp_path):
         mgr._restart_for_rebuild(job.id, _REBUILD)
     restart.assert_not_called()
     assert job.status == JobStatus.FAILED
+
+
+def test_restart_for_rebuild_reports_a_missing_checkpoint_as_not_resumable(jm_job, tmp_path):
+    """A checkpoint folder that is gone is not resumable, never an escape."""
+    mgr, job, _ = jm_job
+    run_dir, _ckpt = _run_with_checkpoint(mgr, tmp_path)
+    with patch.object(mgr, "_get_job_output_dir", return_value=run_dir), \
+            patch.object(mgr, "restart_job") as restart:
+        mgr._restart_for_rebuild(job.id, {**_REBUILD, "checkpoint_dir": "checkpoint-000900"})
+    restart.assert_not_called()
+    assert job.status == JobStatus.FAILED
+    assert "is not resumable" in (job.error or ""), job.error
+    assert _ESCAPES not in (job.error or "")
+
+
+def test_restart_for_rebuild_reports_an_unreadable_checkpoint_as_unresolvable(
+        jm_job, tmp_path):
+    """Only a checkpoint that is not there is "missing": an access failure on
+    the first read goes to the containment refusal, with its reason."""
+    mgr, job, _ = jm_job
+    run_dir, ckpt = _run_with_checkpoint(mgr, tmp_path)
+    lstat = os.lstat
+
+    def denied_lstat(path, *args, **kwargs):
+        if os.path.normcase(os.fspath(path)) == os.path.normcase(ckpt):
+            raise PermissionError(13, "denied")
+        return lstat(path, *args, **kwargs)
+
+    with patch.object(mgr, "_get_job_output_dir", return_value=run_dir), \
+            patch.object(mgr, "restart_job") as restart:
+        with patch("app.core.job_manager.os.lstat", denied_lstat):
+            mgr._restart_for_rebuild(job.id, _REBUILD)
+    _assert_escape_rejected(job, restart)
+    assert "PermissionError: [Errno 13] denied" in job.error
+    assert "does not exist" not in job.error
 
 
 def test_restart_for_rebuild_rejects_empty_keep_patterns(jm_job, tmp_path):
@@ -452,9 +614,59 @@ def test_relaunch_stands_down_when_the_user_intervened(jm_job, tmp_path):
     mgr, job, _ = jm_job
     with patch.object(mgr, "restart_job") as restart:
         job.status = JobStatus.RUNNING     # e.g. a manual relaunch got there first
-        mgr._run_rebuild_restart(job.id)
+        mgr._run_rebuild_restart(job.id, job.config)
     restart.assert_not_called()
     assert job.status == JobStatus.RUNNING
+
+
+class _HeldThread:
+    """A ``threading.Thread`` stand-in that holds the worker until released."""
+
+    held: list["_HeldThread"] = []
+
+    def __init__(self, target, args=(), **_kwargs):
+        self.target, self.args = target, args
+
+    def start(self):
+        _HeldThread.held.append(self)
+
+    def release(self):
+        self.target(*self.args)
+
+
+def test_relaunch_cancels_when_the_config_was_edited_after_validation(jm_job, tmp_path):
+    """The checkpoint is validated on the tailer's thread and relaunched on a
+    worker: the job sits STOPPED in between, where a config edit is allowed.
+    An edit there that points ``resume_from_checkpoint`` at another run must
+    never launch: the relaunch is bound to the config it validated."""
+    mgr, job, _ = jm_job
+    run_dir, _ckpt = _run_with_checkpoint(mgr, tmp_path)
+    sibling = _sibling_run_checkpoint(tmp_path)
+    _HeldThread.held = []
+    with patch.object(mgr, "_get_job_output_dir", return_value=run_dir), \
+            patch("app.core.job_manager.threading.Thread", _HeldThread), \
+            patch("app.core.db.repositories.job_repo.JobHistoryRepository"), \
+            patch("app.core.events.emit_entity_change", MagicMock()), \
+            patch.object(mgr, "_surviving_trainer_reason", return_value=None), \
+            patch.object(mgr, "_stop_tailer") as stop_tailer, \
+            patch.object(mgr, "schedule_advance_queue") as advance, \
+            patch.object(mgr, "restart_job") as restart:
+        mgr._restart_for_rebuild(job.id, _REBUILD)
+        assert len(_HeldThread.held) == 1 and job.status == JobStatus.STOPPED
+        assert job.finished_at is None
+        edited = {**job.config, "resume_from_checkpoint": str(sibling)}
+        mgr.update_job_config(job.id, edited)
+        stop_tailer.reset_mock()
+        advance.reset_mock()
+        _HeldThread.held[0].release()
+    restart.assert_not_called()
+    assert job.config["resume_from_checkpoint"] == str(sibling)
+    # The cancelled relaunch ends the parked run as a stop: never a run left
+    # half-open, with its tailer alive and the queue waiting on it.
+    assert job.status == JobStatus.STOPPED
+    assert job.finished_at is not None
+    stop_tailer.assert_called_once_with(job.id)
+    advance.assert_called_once()
 
 
 # ── the user's own targeted_layers survive a rebuild ─────────────────────

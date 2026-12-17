@@ -61,6 +61,51 @@ def parent_of(path: str) -> str:
     return os.path.dirname(path.rstrip(os.sep) or path)
 
 
+def real_child(path: str, parent: str) -> tuple[Path | None, str | None]:
+    """``path``'s real path when it is one real folder directly in ``parent``, or a refusal.
+
+    Both sides are resolved strictly by the filesystem, so ``..`` is read as
+    the OS reads it. ``path`` itself must not be a link or junction (even one
+    pointing back into ``parent``), and its name must be a plain segment;
+    ``parent`` may be reached through a link. A path that cannot be resolved
+    is refused, never passed, and the refusal names the error. The returned
+    path is the one to use, on read and on store: never the unresolved input.
+    The resolved path is checked again (same name, still no link), so a
+    folder swapped for a link between the check and the resolve is refused.
+    """
+    try:
+        target = Path(path)
+        if target.name in ("", ".", "..") or is_link(target):
+            return None, "it is a link or not a plain folder name"
+        real = target.resolve(strict=True)
+        if _comparable(real.name) != _comparable(target.name) or is_link(real):
+            return None, "it changed into a link or another folder while it was read"
+    except (OSError, RuntimeError, ValueError) as exc:
+        return None, f"it cannot be resolved ({type(exc).__name__}: {exc})"
+    try:
+        real_parent = Path(parent).resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as exc:
+        return None, f"its folder cannot be resolved ({type(exc).__name__}: {exc})"
+    if _comparable(str(real.parent)) != _comparable(str(real_parent)):
+        return None, "its real path is not directly in its folder's"
+    return real, None
+
+
+def _comparable(path: str) -> str:
+    """``path`` as Windows compares it: no extended-length prefix, case folded.
+
+    A long path can resolve with the ``\\\\?\\`` prefix while a shorter one
+    (its parent) does not; both name the same folder.
+    """
+    if os.name != "nt":
+        return path
+    if path.startswith("\\\\?\\UNC\\"):
+        path = "\\\\" + path[len("\\\\?\\UNC\\"):]
+    elif path.startswith("\\\\?\\"):
+        path = path[len("\\\\?\\"):]
+    return os.path.normcase(path)
+
+
 @dataclass(frozen=True)
 class JobRef:
     id: str

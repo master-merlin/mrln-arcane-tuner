@@ -57,14 +57,6 @@ class JobConflictError(Exception):
     ``force=True``). Routes translate this to HTTP 409."""
 
 
-class GpuOccupied(ValueError):
-    """Another job holds the GPU (see ``JobManager._gpu_occupant``)."""
-
-
-class LaunchClaimed(GpuOccupied):
-    """Another thread is launching this job (see ``JobManager._claim_launch``)."""
-
-
 def _parse_persisted_log_lines(log_path: str, limit: int = 1000) -> list[str]:
     """Reconstruct a job's display log tail from its persisted ``job_log.jsonl``.
 
@@ -232,6 +224,9 @@ class JobManager:
         self._recovery_jobs: list[dict] = []
         # Active log tailers keyed by job_id
         self._tailers: dict[str, LogTailer] = {}
+        # Guard: a queue-advance launch is in flight (status hasn't flipped to
+        # RUNNING yet). Prevents two terminal events from each starting a job.
+        self._starting: bool = False
         # Storage cleanup: run-folder keys a cleanup holds (no launch may start
         # on them), and keys a launch is being admitted on (no cleanup may
         # hold them). Both change only under self._lock, so a launch and a
@@ -239,13 +234,6 @@ class JobManager:
         self._cleanup_holds: set[str] = set()
         self._launching: Counter[str] = Counter()
         self._admitted_jobs: Counter[str] = Counter()  # job ids being launched: no config edit
-        # job id → (thread ident, depth): the one thread launching that job
-        # (the queue's pick included). A launch held is the GPU taken.
-        self._launch_owners: dict[str, tuple[int, int]] = {}
-        # Notified as a job's launch ends, for a launch that waits its turn.
-        self._launch_released = threading.Condition(self._lock)
-        # The queue passed over a held launch: its release runs the queue again.
-        self._queue_deferred: bool = False
         # FAILED jobs whose auto-resume met a cleanup hold: retried once as a hold ends.
         self._deferred_auto_resume: set[str] = set()
 
@@ -828,10 +816,8 @@ class JobManager:
             return False
 
     @staticmethod
-    def _is_trainer_process(pid: int | None, job_id: str) -> bool | None:
-        """True iff *pid* is a live process that is THIS job's trainer subprocess;
-        None when that can't be told (psutil refused or failed to inspect it).
-        False only when confirmed: no pid, the process gone, or another one.
+    def _is_trainer_process(pid: int | None, job_id: str) -> bool:
+        """True iff *pid* is a live process that is THIS job's trainer subprocess.
 
         Stronger than a bare ``pid_exists``: the trainer is launched as
         ``run_trainer.py --config '{… "job_id": <id> …}'`` (see
@@ -845,66 +831,10 @@ class JobManager:
             return False
         try:
             import psutil
-        except Exception:
-            return None
-        try:
             cmdline = " ".join(psutil.Process(int(pid)).cmdline())
-        except psutil.NoSuchProcess:
-            return False
         except Exception:
-            return None   # AccessDenied and the like: alive or not, unknown
+            return False
         return TRAINER_SCRIPT in cmdline and job_id in cmdline
-
-    @staticmethod
-    def _handle_running(process: Any) -> bool:
-        """Whether a kept trainer handle may still run: ``poll()`` says so or fails."""
-        if process is None:
-            return False
-        try:
-            return process.poll() is None
-        except Exception:
-            return True
-
-    def _gpu_occupant(self, job_id: str | None) -> str | None:
-        """The job other than ``job_id`` that holds the GPU, else None.
-
-        The one occupancy rule, read under ``self._lock`` by every launch:
-        a job holds the GPU while its launch is held (``_launch_owners``, the
-        queue's pick included), while it is RUNNING or PAUSED, and while it
-        keeps a trainer handle whose end is not confirmed.
-        """
-        for other in self._launch_owners:
-            if other != job_id:
-                return other
-        for job in self._jobs.values():
-            if job.id != job_id and job.status in (JobStatus.RUNNING, JobStatus.PAUSED):
-                return job.id
-        for other, process in self._processes.items():
-            if other != job_id and self._handle_running(process):
-                return other
-        return None
-
-    def _reap_failed_spawn(self, job_id: str, process: Any) -> bool:
-        """Kill the trainer tree a failed launch spawned; True once it is confirmed gone.
-
-        Confirmed means the launcher's handle has exited and no pid of the
-        tree is left. A kill or an inspection that fails is never taken as
-        the tree gone.
-        """
-        pid = getattr(process, "pid", None)
-        if pid is None:
-            return True   # nothing was spawned that could hold the GPU
-        try:
-            import psutil
-
-            targeted = self._terminate_process_tree(pid)
-            gone = process.poll() is not None and not any(psutil.pid_exists(p) for p in targeted)
-        except Exception as e:
-            logger.error("failed_launch_reap_error", job_id=job_id, pid=pid, error=str(e))
-            return False
-        if not gone:
-            logger.error("failed_launch_trainer_not_confirmed_gone", job_id=job_id, pid=pid)
-        return gone
 
     @staticmethod
     def _terminate_process_tree(pid: int | None, timeout: float = 8.0) -> list[int]:
@@ -1701,20 +1631,11 @@ class JobManager:
         cleanup's hold on the run folder is honoured: the folder is checked
         and the launch admitted in one critical section, before any status
         change, and the admission lasts until the launch has finished.
-
-        It is also where the GPU is checked: with this job's launch held,
-        another job holding the GPU (``_gpu_occupant``) refuses the start
-        with ``GpuOccupied``. Each launch holds its claim before it checks,
-        so of two launches racing, the later check sees the earlier claim.
         """
         job = self.get_job(job_id)
         if not job:
             raise ValueError("Job not found")
-        with self._claim_launch(job), self._admit_run_folder(job):
-            with self._lock:
-                occupant = self._gpu_occupant(job_id)
-            if occupant is not None:
-                raise GpuOccupied(f"Another job is using the GPU ({occupant})")
+        with self._admit_run_folder(job):
             self._start_job_admitted(job, clear_stale_signal, preflight)
 
     def _start_job_admitted(
@@ -1751,7 +1672,6 @@ class JobManager:
         if not plugin:
             raise ValueError(f"Plugin {job.plugin_id} not found")
 
-        process = None
         try:
             if preflight:
                 # Reflect the prerequisite base-model download in the job's LIVE
@@ -1875,18 +1795,9 @@ class JobManager:
             # queue until a backend restart.
             job.status = JobStatus.FAILED
             job.error = str(e)
-            # A failure after the spawn (the tailer or the watchdog refusing
-            # to start) leaves a trainer this launch owns: it is killed, and
-            # its handle kept, the GPU held, until the tree is confirmed gone.
-            if process is not None:
-                self._stop_tailer(job_id)
-            if process is not None and not self._reap_failed_spawn(job_id, process):
-                with self._lock:
-                    self._processes[job_id] = process
-            else:
-                with self._lock:
-                    job.pid = None
-                    self._processes.pop(job_id, None)
+            # LANE-157: a failure after the spawn kept the Popen handle; a
+            # FAILED job never reaches another release point, so drop it here.
+            self._processes.pop(job_id, None)
             self._persist_status(job_id, "failed", error=job.error)
             raise
 
@@ -1911,17 +1822,18 @@ class JobManager:
     def _claim_next_pending(self, skip: Collection[str] = ()) -> str | None:
         """Atomically pick the next pending job to launch, or None.
 
-        Returns None (taking no action) when any job holds the GPU
-        (``_gpu_occupant``: a launch in flight, a RUNNING/PAUSED job, a
-        trainer not confirmed gone) or there are no pending jobs. On success
-        the pick's launch is claimed for this thread in the same critical
-        section, so every other launch sees the GPU taken from here; the
-        caller releases it with ``_release_launch``.
+        Returns None (taking no action) when a launch is already in flight, a
+        job is already RUNNING/PAUSED (single-GPU rule — PAUSED still holds
+        VRAM), or there are no pending jobs. On success, sets the in-flight
+        guard so a concurrent caller can't also launch.
         """
         with self._lock:
-            if self._gpu_occupant(None) is not None:
-                # A launch in flight's end runs the queue again.
-                self._queue_deferred = self._queue_deferred or bool(self._launch_owners)
+            if self._starting:
+                return None
+            if any(
+                j.status in (JobStatus.RUNNING, JobStatus.PAUSED)
+                for j in self._jobs.values()
+            ):
                 return None
             # A job whose run folder a storage cleanup holds is passed over:
             # start_job would refuse it, and the queue must not spin on it.
@@ -1939,7 +1851,7 @@ class JobManager:
             )
             if not pending:
                 return None
-            self._launch_owners[pending[0].id] = (threading.get_ident(), 1)
+            self._starting = True
             return pending[0].id
 
     def _reconcile_active_jobs(self) -> list[str]:
@@ -1955,23 +1867,19 @@ class JobManager:
 
         Only PID-bearing phantoms are reconciled. A RUNNING job with no PID may
         be mid-launch (``start_job`` sets status before PID), so we leave it
-        alone to avoid racing that window. Only a death confirmed counts: a
-        kept handle still running, or a trainer psutil can't inspect, keeps
-        the job (and the GPU). Returns the reconciled job ids.
+        alone to avoid racing that window. Returns the reconciled job ids.
         """
         with self._lock:
             active = [
-                (j, self._processes.get(j.id)) for j in self._jobs.values()
+                j for j in self._jobs.values()
                 if j.status in (JobStatus.RUNNING, JobStatus.PAUSED)
             ]
         reconciled: list[str] = []
-        for job, handle in active:
+        for job in active:
             if job.pid is None:
                 continue  # possibly mid-launch — trust the status
-            if self._handle_running(handle):
-                continue  # its launcher still runs
-            if self._is_trainer_process(job.pid, job.id) is not False:
-                continue  # our live trainer, or one we can't tell is dead
+            if self._is_trainer_process(job.pid, job.id):
+                continue  # genuinely our live trainer
             stale_pid = job.pid
             with self._lock:
                 job.status = JobStatus.FAILED
@@ -2027,28 +1935,17 @@ class JobManager:
             if next_id is None:
                 return
             tried.add(next_id)
-            occupied = False
             try:
                 logger.info("auto_queue_advancing", job_id=next_id)
                 self.start_job(next_id)
                 return  # one job is now launching/running — done
-            except GpuOccupied:
-                # Another job took the GPU after the pick: never a reason to
-                # start the next job. The queue runs again once it is free.
-                occupied = True
             except Exception as e:
-                # Release the pick and try the next pending job on the loop's
+                # Drop the guard and try the next pending job on the loop's
                 # next pass.
                 logger.error("auto_queue_start_failed", job_id=next_id, error=str(e))
             finally:
                 with self._lock:
-                    if occupied:
-                        self._queue_deferred = True
-                    due = self._release_launch(next_id)
-                if due:
-                    self.schedule_advance_queue()
-            if occupied:
-                return
+                    self._starting = False
 
     def schedule_advance_queue(self) -> None:
         """Run ``advance_queue`` on a short-lived daemon thread.
@@ -2089,18 +1986,13 @@ class JobManager:
         # on dies with it — see _pending_rebuilds: an entry that outlives its
         # own run relaunches whichever run of this job exits cleanly next.
         self._pending_rebuilds.pop(job_id, None)
-        self._record_stopped(job)
-
-    def _record_stopped(self, job: Job) -> None:
-        """End ``job`` STOPPED: its finish recorded, persisted and broadcast,
-        its tailer retired, and the queue advanced."""
         with self._lock:
             job.status = JobStatus.STOPPED
             job.finished_at = time.time()
             job.pid = None
             self._processes.pop(job.id, None)
-        self._persist_status(job.id, "stopped", finished_at=job.finished_at)
-        self._stop_tailer(job.id)
+        self._persist_status(job_id, "stopped", finished_at=job.finished_at)
+        self._stop_tailer(job_id)
         if self._loop:
             asyncio.run_coroutine_threadsafe(
                 event_manager.broadcast("job_update", job.model_dump()),
@@ -2406,50 +2298,6 @@ class JobManager:
                 self._admitted_jobs -= Counter([job.id])
 
     @contextmanager
-    def _claim_launch(self, job: Job, wait: bool = False) -> Iterator[None]:
-        """Hold the job's one launch for the body, or raise ``LaunchClaimed``.
-
-        Under the lock: a claim another thread holds refuses this one, or with
-        ``wait`` is waited out (every holder releases in its ``finally``); the
-        owner's own nested calls (``resume_from_checkpoint`` → ``restart_job``
-        → ``start_job``) count again. So two launch paths of one job never
-        both pass their status checks and start two trainers. The last
-        release runs a queue pass a held launch deferred.
-        """
-        me = threading.get_ident()
-        with self._lock:
-            while (owner := self._launch_owners.get(job.id, (me, 0)))[0] != me:
-                if not wait:
-                    raise LaunchClaimed("the job is already being launched")
-                self._launch_released.wait()
-            self._launch_owners[job.id] = (me, owner[1] + 1)
-        try:
-            yield
-        finally:
-            with self._lock:
-                due = self._release_launch(job.id)
-            if due:
-                self.schedule_advance_queue()
-
-    def _release_launch(self, job_id: str) -> bool:
-        """Drop one level of this thread's hold on ``job_id``'s launch.
-
-        Caller holds ``self._lock``. The last level wakes the launches
-        waiting their turn. True when this was the last launch held and a
-        queue pass was deferred to it: the caller schedules that pass.
-        """
-        me, depth = self._launch_owners[job_id]
-        if depth > 1:
-            self._launch_owners[job_id] = (me, depth - 1)
-        else:
-            del self._launch_owners[job_id]
-            self._launch_released.notify_all()
-        due = self._queue_deferred and not self._launch_owners
-        if due:
-            self._queue_deferred = False
-        return due
-
-    @contextmanager
     def hold_run_folder(self, run: RunFolder, trainers: Trainers) -> Iterator[None]:
         """Keep every launch off ``run``'s folder for the body; refuse if it is in use.
 
@@ -2619,7 +2467,7 @@ class JobManager:
         job = self.get_job(job_id)
         if not job:
             raise ValueError("Job not found")
-        with self._claim_launch(job), self._admit_run_folder(job):
+        with self._admit_run_folder(job):
             self._restart_job_admitted(job, fresh)
 
     def _restart_job_admitted(self, job: Job, fresh: bool) -> None:
@@ -2698,9 +2546,12 @@ class JobManager:
                 default=-1,
             )
             job.priority = max_priority + 1
-            # The GPU runs one job at a time: another job holding it leaves
-            # this restart queued (start_job checks again, the same rule).
-            gpu_busy = self._gpu_occupant(job_id) is not None
+            # The GPU runs one job at a time. If another job is already
+            # training (or paused, holding VRAM), leave this restart queued.
+            gpu_busy = any(
+                j.status in (JobStatus.RUNNING, JobStatus.PAUSED)
+                for j in self._jobs.values()
+            )
         # Persist the new pending status AND the recomputed priority so a
         # restart-queued run keeps its place behind existing pending jobs even
         # across a backend restart.
@@ -2708,21 +2559,19 @@ class JobManager:
             job_id, "pending", error=None, priority=job.priority, started_at=None, finished_at=None,
         )
 
-        if not gpu_busy:
-            try:
-                self.start_job(job_id)
-                return
-            except GpuOccupied:
-                pass   # taken since the check above: queued all the same
-        # Stay queued; auto-queue (or a manual Start) launches it when the GPU
-        # frees up. Broadcast so the UI moves it from Archive into the pending
-        # queue rather than (wrongly) starting it concurrently.
-        logger.info("restart_queued_behind_active_job", job_id=job_id)
-        if self._loop:
-            asyncio.run_coroutine_threadsafe(
-                event_manager.broadcast("job_update", job.model_dump()),
-                self._loop,
-            )
+        if gpu_busy:
+            # Stay queued; auto-queue (or a manual Start) launches it when the
+            # GPU frees up. Broadcast so the UI moves it from Archive into the
+            # pending queue rather than (wrongly) starting it concurrently.
+            logger.info("restart_queued_behind_active_job", job_id=job_id)
+            if self._loop:
+                asyncio.run_coroutine_threadsafe(
+                    event_manager.broadcast("job_update", job.model_dump()),
+                    self._loop,
+                )
+            return
+
+        self.start_job(job_id)
 
     def resume_from_checkpoint(
         self, job_id: str, checkpoint_dir: str | None = None
@@ -2745,7 +2594,7 @@ class JobManager:
         job = self.get_job(job_id)
         if not job:
             raise ValueError("Job not found")
-        with self._claim_launch(job), self._admit_run_folder(job):
+        with self._admit_run_folder(job):
             self._resume_admitted(job, checkpoint_dir)
 
     def _resume_admitted(self, job: Job, checkpoint_dir: str | None) -> None:
@@ -2948,30 +2797,21 @@ class JobManager:
         if not job:
             return
         try:
-            # Claimed and admitted first: from here another launch of the job
-            # is refused ("already being launched") and so is a config edit
-            # ("the job is starting"), so the job checked below is the one
-            # launched, and launched once. A launch that holds the job already
-            # (a manual resume) is waited out, never taken as the end of this
-            # run: it may yet fail and leave the run parked.
-            with self._claim_launch(job, wait=True), self._admit_run_folder(job):
+            # Admitted first: from here a config edit is refused ("the job is
+            # starting"), so the config checked below is the one launched.
+            with self._admit_run_folder(job):
                 # Someone acted between the handoff and this thread (stop,
-                # delete, a manual relaunch that started, or a config edit,
-                # which may point the resume at another run's checkpoint) →
-                # stand down, like ``_schedule_auto_resume``'s ``_fire``.
+                # delete, manual relaunch, or a config edit, which may point
+                # the resume at another run's checkpoint) → stand down, like
+                # ``_schedule_auto_resume``'s ``_fire``.
                 with self._lock:
-                    parked = job.status == JobStatus.STOPPED and job.finished_at is None
-                    owned = parked and job.config is config
+                    owned = job.status == JobStatus.STOPPED and job.config is config
                 if not owned:
                     logger.info(
                         "rebuild_restart_cancelled", job_id=job_id, status=str(job.status),
                         config_changed=job.config is not config,
                     )
-                    if parked:
-                        # Still the run that exited for the rebuild, its config
-                        # edited: it ends here, as a stop does. Under the claim,
-                        # so no newer launch's tailer or state is touched.
-                        self._record_stopped(job)
+                    self._end_parked_rebuild(job)
                     return
                 self.restart_job(job_id, fresh=False)
         except Exception as e:
@@ -2983,6 +2823,28 @@ class JobManager:
                 self.schedule_advance_queue()
             except Exception:
                 pass
+
+    def _end_parked_rebuild(self, job: Job) -> None:
+        """End a cancelled relaunch's run as a stop, as :meth:`stop_job` does.
+
+        Only a run still parked where :meth:`_restart_for_rebuild` left it
+        (STOPPED, never finished) is ended; a stop, a delete or a newer launch
+        already owns the record and is left alone.
+        """
+        with self._lock:
+            if job.status != JobStatus.STOPPED or job.finished_at is not None:
+                return
+            job.finished_at = time.time()
+            job.pid = None
+            self._processes.pop(job.id, None)
+        self._persist_status(job.id, "stopped", finished_at=job.finished_at)
+        self._stop_tailer(job.id)
+        if self._loop:
+            asyncio.run_coroutine_threadsafe(
+                event_manager.broadcast("job_update", job.model_dump()),
+                self._loop,
+            )
+        self.schedule_advance_queue()
 
     def _fail_stranded_rebuild(self, job_id: str, error: str) -> None:
         """Mark a job FAILED when its rebuild relaunch never got off the ground.

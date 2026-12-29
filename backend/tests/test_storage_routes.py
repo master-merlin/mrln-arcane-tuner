@@ -1190,3 +1190,30 @@ def test_storage_detail_never_offers_the_selection_mode(client, mgr, tmp_path):
     _fixture(tmp_path, FIX_C, records=C_RECORDS)
     ids = [p["id"] for p in client.get(f"/api/storage/runs/{_rid(job)}").json()["presets"]]
     assert len(ids) == 6 and PICK not in ids
+
+
+def test_storage_selection_apply_refuses_other_names_than_previewed(client, mgr, tmp_path):
+    root = tmp_path / "outputs"
+    job = _job(mgr, root)
+    run = _fixture(root, [100, 300])
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    make_link(LINK_DIR, run / "checkpoint-000200", outside)
+    plan = _preview(client, _rid(job), PICK, names=["checkpoint-000200", "checkpoint-000300"])
+    assert [d["name"] for d in plan["delete"]] == ["checkpoint-000300"]
+    # The held item is planned for no delete, yet it was part of the request.
+    r = _apply(client, _rid(job), PICK, plan, names=["checkpoint-000300"])
+    assert r.status_code == 409, r.text
+    assert (run / "checkpoint-000300").is_dir()
+
+
+def test_storage_preview_marks_the_newest_state_and_another_jobs_target(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    other = _job(mgr, tmp_path, lora="run2")
+    other.config["resume_from_checkpoint"] = str(run / "checkpoint-000200")
+    names = ["checkpoint-000100", "checkpoint-000200", "checkpoint-000500"]
+    plan = _preview(client, _rid(job), PICK, names=names)
+    assert {d["name"]: d["resume"] for d in plan["delete"]} == {
+        "checkpoint-000100": False, "checkpoint-000200": True, "checkpoint-000500": True,
+    }

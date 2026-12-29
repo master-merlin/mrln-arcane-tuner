@@ -220,14 +220,15 @@ def _lstat(path: Path | None, fields: tuple[str, str]) -> tuple[int, int] | None
 
 def _token(
     key: str, ident, preset: str, every_n: int | None, run_dir: Path | None, plan: CleanupPlan,  # noqa: ANN001
-    resume: Collection[str],
+    resume: Collection[str], names: Collection[str] | None,
 ) -> tuple[str, dict[str, tuple[int, int] | None]]:
     """The plan's token, and each delete item's ``(st_ino, st_mtime_ns)`` it hashed.
 
     ``resume`` names the items a job would resume from; the token covers the
-    mark, so one that appears after the preview's warning voids it.
+    mark, so one that appears after the preview's warning voids it. It covers
+    the selection's ``names`` too: an apply asks for exactly what was previewed.
     """
-    parts: list[Any] = [key, ident, preset, every_n]
+    parts: list[Any] = [key, ident, preset, every_n, sorted(set(names or ()))]
     stamps: dict[str, tuple[int, int] | None] = {}
     for item in sorted(plan.delete, key=lambda i: i.name):
         stamps[item.name] = _lstat(run_dir / item.name, STAMP) if run_dir is not None else None
@@ -368,7 +369,7 @@ def cleanup_run(
         inv = _inventory(run, path, refs)
         plan = _plan(inv, preset, every_n, names)
         blocked = refusal or _blocked(manager, run, refs, trainers)
-        token = _token(key, ident, preset, every_n, path, plan, inv.protected)[0]
+        token = _token(key, ident, preset, every_n, path, plan, inv.protected, names)[0]
         return _response(plan, True, blocked, token, inv.protected)
     if path is None:
         raise PlanChanged(refusal or "refused: the run folder cannot be resolved")
@@ -385,7 +386,7 @@ def cleanup_run(
             raise JobConflictError(reason)
         inv = _inventory(run, path, refs)
         plan = _plan(inv, preset, every_n, names)
-        token, stamps = _token(key, ident, preset, every_n, path, plan, inv.protected)
+        token, stamps = _token(key, ident, preset, every_n, path, plan, inv.protected, names)
         doomed = {i.name for i in plan.delete}
         if plan_token != token or confirm_delete is None or set(confirm_delete) != doomed:
             raise PlanChanged("the run folder changed since the preview; preview again")

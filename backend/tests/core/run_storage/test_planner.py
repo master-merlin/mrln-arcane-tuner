@@ -319,11 +319,13 @@ def test_storage_plan_selection_keeps_the_weights_of_a_held_step():
 
 
 def test_storage_plan_selection_ignores_protection_like_delete_all():
-    protected = {"checkpoint-000500": "resume"}
-    plan = plan_cleanup(B, "delete_selected", names={"checkpoint-000500"}, protected=protected)
-    assert (_names(plan.delete), plan.bytes_freed) == ({"checkpoint-000500"}, 1000)
+    # An older state keep_last deletes unless it is protected.
+    protected = {"checkpoint-000100": "resume"}
+    plan = plan_cleanup(B, "delete_selected", names={"checkpoint-000100"}, protected=protected)
+    assert (_names(plan.delete), plan.bytes_freed) == ({"checkpoint-000100"}, 1000)
+    assert "checkpoint-000100" in _names(plan_cleanup(B, "keep_last").delete)
     control = plan_cleanup(B, "keep_last", protected=protected)
-    assert "checkpoint-000500" not in _names(control.delete)
+    assert "checkpoint-000100" not in _names(control.delete)
 
 
 def test_storage_plan_selection_needs_names():

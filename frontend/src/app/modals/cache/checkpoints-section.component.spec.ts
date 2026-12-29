@@ -354,6 +354,15 @@ describe('CheckpointsSectionComponent — skipped runs', () => {
         expect(storage.applyBatch.mock.calls[0][0].map((s: { runId: string }) => s.runId)).toEqual(['J1', 'J3']);
     });
 
+    it('Clear all skips a run blocked only by its loaded detail', () => {
+        storage.getRun.mockImplementation((id: string) => of(detail(id, { blocked: 'job J3 is running' })));
+        const fixture = setup({ expandedRuns: ['J3'] });
+        expect(text(card(fixture, 'J3_dev'))).toContain('job J3 is running');
+        press(fixture, find(fixture, 'clear-all'));
+        expect(storage.cleanupRun.mock.calls.map(c => c[0])).toEqual(['J1']);
+        expect(confirmed()!.message).toContain('J3_dev in /out/J3_dev: job J3 is running');
+    });
+
     it('a dry run that answers blocked is skipped, not applied', () => {
         storage.cleanupRun.mockImplementation((id: string, body: CleanupRequest) =>
             of(plan(id, body, id === 'J3' ? { blocked: 'job J3 is running' } : {})));

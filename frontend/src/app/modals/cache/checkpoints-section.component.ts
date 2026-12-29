@@ -14,7 +14,7 @@ import { formatBytes } from '../../shared/format-bytes';
 import { plural } from '../../shared/plural';
 import { ModalEmptyComponent } from '../../ui/modal-empty/modal-empty.component';
 import {
-    confirmText, itemKey, keptText, reconcile, rowsOf, runIdOf, type PlannedRun, type SkippedRun, type StepRow,
+    blockedReason, confirmText, itemKey, keptText, reconcile, rowsOf, runIdOf, type PlannedRun, type SkippedRun, type StepRow,
 } from './checkpoint-cleanup';
 import { CheckpointRunCardComponent } from './checkpoint-run-card.component';
 import { StorageBreakdownComponent, TONES, type BreakdownSegment } from './storage-breakdown.component';
@@ -163,7 +163,7 @@ export class CheckpointsSectionComponent implements OnInit {
     /** The list on screen may be out of date. */
     protected refreshing = computed(() => this.listing() && this.runs() !== null);
     protected busy = computed(() => !!this.storage.batch()?.running);
-    protected clearable = computed(() => (this.runs() ?? []).filter(r => r.exists && hasItems(r) && !r.blocked));
+    protected clearable = computed(() => (this.runs() ?? []).filter(r => r.exists && hasItems(r) && !this.blocked(r)));
     protected segments = computed<BreakdownSegment[]>(() => (this.runs() ?? []).flatMap((r, i) =>
         !r.exists || r.bytes === 0 ? [] : [{
             key: r.run_id, name: r.run_name, hint: r.run_dir, tone: this.tone(i), bytes: r.bytes ?? 0,
@@ -358,12 +358,17 @@ export class CheckpointsSectionComponent implements OnInit {
         this.ask([{ run, body: { preset: 'delete_all', dry_run: true } }]);
     }
 
+    /** What the run's card shows. */
+    private blocked(run: StorageRun): string | null {
+        return blockedReason(run, this.details().get(run.run_id));
+    }
+
     protected clearAll(): void {
         this.ask(
             this.clearable().map(run => ({ run, body: { preset: 'delete_all', dry_run: true } })),
             // No size: its folder could not be listed, so its zero counts prove nothing.
-            (this.runs() ?? []).filter(r => r.exists && r.blocked && (hasItems(r) || r.bytes === null))
-                .map(r => ({ ...runRef(r), reason: r.blocked! })),
+            (this.runs() ?? []).filter(r => r.exists && (hasItems(r) || r.bytes === null))
+                .flatMap(r => { const reason = this.blocked(r); return reason ? [{ ...runRef(r), reason }] : []; }),
         );
     }
 

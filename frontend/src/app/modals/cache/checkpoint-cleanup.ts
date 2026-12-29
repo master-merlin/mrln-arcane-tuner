@@ -80,6 +80,11 @@ export function rowsOf(items: StorageItem[]): StepRow[] {
     return groupItems(items).flatMap(g => g.rows);
 }
 
+/** Why nothing of the run can be deleted now, by the list or its loaded detail, or null. */
+export function blockedReason(run: StorageRun, detail: StorageRunDetail | null | undefined): string | null {
+    return run.blocked ?? detail?.blocked ?? null;
+}
+
 /** A selected item's key; a run id holds no slash. */
 export function itemKey(runId: string, name: string): string {
     return `${runId}/${name}`;

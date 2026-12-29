@@ -4,7 +4,7 @@ import { IcoComponent } from '../../icons/ico.component';
 import type { StoragePresetId, StorageRun, StorageRunDetail } from '../../services/storage.service';
 import { formatBytes } from '../../shared/format-bytes';
 import { plural } from '../../shared/plural';
-import { groupItems, itemKey, keptForAReason, type PlannedRun, type StepRow } from './checkpoint-cleanup';
+import { blockedReason, groupItems, itemKey, keptForAReason, type PlannedRun, type StepRow } from './checkpoint-cleanup';
 import { toneColor } from './storage-breakdown.component';
 import { STORAGE_STYLES } from './storage-styles';
 
@@ -236,7 +236,7 @@ export class CheckpointRunCardComponent {
 
     protected everyN = signal(EVERY_N_MIN);
 
-    protected blocked = computed(() => this.run().blocked ?? this.detail()?.blocked ?? null);
+    protected blocked = computed(() => blockedReason(this.run(), this.detail()));
     protected off = computed(() => this.busy() || !!this.blocked());
     protected hasItems = computed(() => this.run().state_count + this.run().weights_count > 0);
     protected bodyId = computed(() => `cp-run-${this.run().run_id}`);

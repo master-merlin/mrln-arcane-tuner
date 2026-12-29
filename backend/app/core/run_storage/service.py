@@ -19,7 +19,13 @@ from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
-from app.core.run_storage.cleanup import aside, remove_file_verified, remove_files_together, remove_tree_verified
+from app.core.run_storage.cleanup import (
+    aside,
+    moved_back,
+    remove_file_verified,
+    remove_files_together,
+    remove_tree_verified,
+)
 from app.core.run_storage.guards import Trainers, scan_trainers
 from app.core.run_storage.inventory import (
     InventoryError,
@@ -225,23 +231,23 @@ def run_detail(run_id: str, *, manager) -> dict[str, Any]:  # noqa: ANN001
 
 
 IDENTITY = ("st_dev", "st_ino")  # which folder it is
-STAMP = ("st_ino", "st_mtime_ns")  # which item, unchanged since
+STAMP = ("st_ino", "st_size", "st_mtime_ns")  # which item, unchanged since
 
 
-def _lstat(path: Path | None, fields: tuple[str, str]) -> tuple[int, int] | None:
+def _lstat(path: Path | None, fields: tuple[str, ...]) -> tuple[int, ...] | None:
     """The ``fields`` of the path's own lstat; None when it can't be read."""
     try:
         st = os.lstat(path) if path is not None else None
     except OSError:
         return None
-    return (getattr(st, fields[0]), getattr(st, fields[1])) if st else None
+    return tuple(getattr(st, f) for f in fields) if st else None
 
 
 def _token(
     key: str, ident, preset: str, every_n: int | None, run_dir: Path | None, plan: CleanupPlan,  # noqa: ANN001
     resume: Collection[str], names: Collection[str] | None,
-) -> tuple[str, dict[str, tuple[int, int] | None]]:
-    """The plan's token, and each delete item's ``(st_ino, st_mtime_ns)`` it hashed.
+) -> tuple[str, dict[str, tuple[int, ...] | None]]:
+    """The plan's token, and each delete item's ``STAMP`` it hashed.
 
     A state folder's own stamp says nothing of a file rewritten inside it, so
     the digest of its files is covered too.
@@ -250,7 +256,7 @@ def _token(
     the selection's ``names`` too: an apply asks for exactly what was previewed.
     """
     parts: list[Any] = [key, ident, preset, every_n, sorted(set(names or ()))]
-    stamps: dict[str, tuple[int, int] | None] = {}
+    stamps: dict[str, tuple[int, ...] | None] = {}
     for item in sorted(plan.delete, key=lambda i: i.name):
         stamps[item.name] = _lstat(run_dir / item.name, STAMP) if run_dir is not None else None
         parts.append((item.name, item.kind, item.bytes, stamps[item.name], item.digest, item.name in resume))
@@ -317,18 +323,22 @@ def _lock_problem(folder: Path) -> str | None:
     return None
 
 
-def _remove_save(target: Path) -> tuple[bool, str | None]:
+def _remove_save(target: Path, item: RunItem, stamp) -> tuple[bool, str | None]:  # noqa: ANN001
     """Remove a save folder whole, or leave it whole.
 
     A file another process holds open can still be read, yet on Windows it
     can't be deleted: the folder is first renamed to a staging name, which
-    the OS refuses while any file in it is in use, and only then removed.
+    the OS refuses while any file in it is in use, and only then removed, when
+    it is still the one previewed: the check for locks before can take long.
     """
     staged = aside(target)
     try:
         os.rename(target, staged)
     except OSError as exc:
         return False, f"skipped: a file in it is in use ({exc})"
+    if _lstat(staged, STAMP) != stamp or tree_bytes(staged).digest != item.digest:
+        left = moved_back(target, staged)
+        return False, "skipped: the item changed since the preview" + (f"; {left}" if left else "")
     removed, error = remove_tree_verified(staged)
     if removed:
         return True, None
@@ -338,8 +348,7 @@ def _remove_save(target: Path) -> tuple[bool, str | None]:
 def _changed(run_dir: Path, item: RunItem, weights: Weights, stamp) -> str | None:  # noqa: ANN001
     """Why a planned item is not, at this moment, the one previewed, or can't go; None when it can.
 
-    Same file system object (``st_ino``, ``st_mtime_ns``) as at the token
-    check, not a link, still an item of its kind, and for a folder: the same
+    Same file system object (``STAMP``) as at the token check, not a link, still an item of its kind, and for a folder: the same
     files, all readable, holding no link and no manifest name that leaves it.
     """
     target = run_dir / item.name
@@ -374,7 +383,7 @@ def _delete_item(run_dir: Path, item: RunItem, weights: Weights, stamp) -> tuple
     if why := _changed(run_dir, item, weights, stamp):
         return False, why
     target = run_dir / item.name
-    return _remove_save(target) if item.kind == "state" else remove_file_verified(target)
+    return _remove_save(target, item, stamp) if item.kind == "state" else remove_file_verified(target)
 
 
 def _groups(doomed: Collection[RunItem]) -> list[list[RunItem]]:
@@ -393,7 +402,9 @@ def _delete_group(run_dir: Path, items: list[RunItem], weights: Weights, stamps)
     for item in items:
         if why := _changed(run_dir, item, weights, stamps.get(item.name)):
             return [(False, why if i is item else f"skipped: {item.name} of its step stays ({why})") for i in items]
-    return remove_files_together([run_dir / i.name for i in items])
+    return remove_files_together(
+        [run_dir / i.name for i in items], [stamps.get(i.name) for i in items], lambda path: _lstat(path, STAMP),
+    )
 
 
 def cleanup_run(

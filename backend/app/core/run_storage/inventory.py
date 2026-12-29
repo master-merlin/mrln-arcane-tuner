@@ -143,7 +143,7 @@ class TreeSize:
     bytes: int
     linked: bool
     error: str | None
-    digest: str | None = None  # of every file's path, size and mtime; None with an error
+    digest: str | None = None  # of every file's path, identity, size and times; None with an error
 
 
 @dataclass(frozen=True)
@@ -332,13 +332,13 @@ def is_link(path: Path) -> bool:
 def tree_bytes(path: Path) -> TreeSize:
     """The bytes of the files under ``path``, whether it holds a link, the
     first entry that could not be read, and a digest that changes with any
-    file's path, size or change time; links are never followed.
+    file's path, identity, size or change time; links are never followed.
 
     Sizes and times come from ``os.lstat``: on Windows a directory listing can
     still give the old ones for a file rewritten in place.
     """
     total, linked = 0, False
-    seen: list[tuple[str, int, int] | tuple[str, str | None]] = []
+    seen: list[tuple] = []
     try:
         entries = sorted(os.scandir(path), key=lambda e: e.name)
     except OSError as exc:
@@ -356,7 +356,10 @@ def tree_bytes(path: Path) -> TreeSize:
             elif entry.is_file(follow_symlinks=False):
                 st = os.lstat(entry.path)
                 total += st.st_size
-                seen.append((entry.name, st.st_size, st.st_mtime_ns))
+                # A file put in its place can carry the old time; only on
+                # Windows is ``st_ctime`` the creation, not the last change.
+                changed = None if os.name == "nt" else st.st_ctime_ns
+                seen.append((entry.name, st.st_ino, st.st_size, st.st_mtime_ns, changed))
         except OSError as exc:
             return TreeSize(0, linked, str(exc))
     return TreeSize(total, linked, None, hashlib.sha256(json.dumps(seen).encode()).hexdigest())

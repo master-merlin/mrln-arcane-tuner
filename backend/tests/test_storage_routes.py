@@ -1381,7 +1381,7 @@ def test_storage_pair_left_half_removed_is_reported_and_listed(client, mgr, tmp_
     res = {x["name"]: x for x in body["results"]}
     assert (res[HIGH]["deleted"], res[LOW]["deleted"], body["bytes_freed"]) == (True, False, 100)
     left = next(p.name for p in run.iterdir() if LOW in p.name)
-    assert left in res[LOW]["error"]
+    assert left in res[LOW]["error"] and (run / left).is_file()
     monkeypatch.setattr(cleanup, "remove_file_verified", real)
     items = client.get(f"/api/storage/runs/{_rid(job)}").json()["items"]
     assert [(i["kind"], i["step"], i["bytes"]) for i in items if i["name"] == left] == [("weights", 100, 60)]
@@ -1423,6 +1423,119 @@ def test_storage_pair_rollback_never_overwrites_a_newer_file(client, mgr, tmp_pa
     left = next(p for p in run.iterdir() if p.name.startswith(f".{HIGH}"))
     assert left.name in res[HIGH]["error"] and left.read_bytes() == b"h" * 100
     assert (run / LOW).read_bytes() == b"l" * 60
+
+
+def test_storage_pair_file_replaced_while_it_is_moved_stays(client, mgr, tmp_path, monkeypatch):
+    """Another program replaces the second file during the first move: a file
+    nobody previewed is never deleted, and both files keep their names."""
+    job = _job(mgr, tmp_path)
+    run = _pair_run(tmp_path)
+    apply = _pair_delete(client, _rid(job), PICK)
+    real, done = os.rename, []
+
+    def rename(src, dst, **kwargs):
+        if not done and Path(src).name == HIGH:
+            done.append(True)
+            (tmp_path / "new.bin").write_bytes(b"n" * 60)
+            os.replace(tmp_path / "new.bin", run / LOW)
+        return real(src, dst, **kwargs)
+
+    monkeypatch.setattr(os, "rename", rename)
+    body = apply()
+    assert [x["deleted"] for x in body["results"]] == [False, False], body
+    assert "changed since the preview" in {x["name"]: x for x in body["results"]}[LOW]["error"]
+    assert body["bytes_freed"] == 0
+    assert (run / HIGH).read_bytes() == b"h" * 100 and (run / LOW).read_bytes() == b"n" * 60
+
+
+def test_storage_state_edited_during_its_lock_check_stays(client, mgr, tmp_path, monkeypatch):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    state = run / "checkpoint-000100"
+    plan = _preview(client, _rid(job), PICK, names=[state.name])
+    real = service._lock_problem
+
+    def edited(folder):
+        out = real(folder)
+        _edit_in_place(state / "pad.bin")
+        return out
+
+    monkeypatch.setattr(service, "_lock_problem", edited)
+    body = _apply(client, _rid(job), PICK, plan, names=[state.name]).json()
+    assert body["results"][0]["deleted"] is False and "changed since the preview" in body["results"][0]["error"]
+    assert (state / "pad.bin").read_bytes() == b"y" * 998
+    assert not [p.name for p in run.iterdir() if p.name.startswith(".")]
+
+
+def test_storage_apply_refuses_a_replaced_file_that_kept_its_time(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    state = run / "checkpoint-000100"
+    deep = state / "adapter" / "deep.bin"
+    deep.parent.mkdir()
+    deep.write_bytes(b"x" * 50)
+    plan = _preview(client, _rid(job), PICK, names=[state.name])
+    old, outer = deep.stat(), state.stat().st_mtime_ns
+    other = tmp_path / "other.bin"
+    other.write_bytes(b"z" * 50)
+    os.utime(other, ns=(old.st_atime_ns, old.st_mtime_ns))
+    os.replace(other, deep)
+    assert (deep.stat().st_mtime_ns, state.stat().st_mtime_ns) == (old.st_mtime_ns, outer)
+    assert _apply(client, _rid(job), PICK, plan, names=[state.name]).status_code == 409
+    assert deep.read_bytes() == b"z" * 50
+
+
+def test_storage_pair_rollback_loses_no_file_created_at_the_last_moment(tmp_path, monkeypatch):
+    """The old name is taken after any look at it: the newer file stays, the
+    moved one keeps its other name and the error says it."""
+    target, other = tmp_path / HIGH, tmp_path / LOW
+    target.write_bytes(b"h")
+    other.write_bytes(b"l")
+    real_lexists = os.path.lexists
+
+    def lexists(path):
+        out = real_lexists(path)
+        if Path(path) == target and not out:
+            target.write_bytes(b"new")
+        return out
+
+    def refused(staged):
+        lexists(target)
+        return False, "in use"
+
+    monkeypatch.setattr(os.path, "lexists", lexists)
+    monkeypatch.setattr(cleanup, "remove_file_verified", refused)
+    stamps = [service._lstat(p, service.STAMP) for p in (target, other)]
+    res = cleanup.remove_files_together([target, other], stamps, lambda p: service._lstat(p, service.STAMP))
+    assert target.read_bytes() == b"new" and other.read_bytes() == b"l"
+    left = next(p for p in tmp_path.iterdir() if p.name.startswith("."))
+    assert left.read_bytes() == b"h"
+    assert left.name in res[0][1] and "now named" not in res[1][1]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows never renames over a file")
+def test_storage_moving_back_never_replaces_a_file_on_posix(tmp_path):
+    target, staged = tmp_path / HIGH, tmp_path / ASIDE.format(HIGH)
+    target.write_bytes(b"new")
+    staged.write_bytes(b"old")
+    with pytest.raises(FileExistsError):
+        cleanup.rename_new(staged, target)
+    assert (target.read_bytes(), staged.read_bytes()) == (b"new", b"old")
+
+
+def test_storage_pair_removal_that_cant_be_verified_names_no_place(client, mgr, tmp_path, monkeypatch):
+    """The first file is gone but the look afterwards failed: moving it back
+    shows that it is gone, so the pair goes whole and no place is named."""
+    job = _job(mgr, tmp_path)
+    run = _pair_run(tmp_path)
+    apply = _pair_delete(client, _rid(job), PICK)
+    monkeypatch.setattr(cleanup, "_lstat", lambda path: (_ for _ in ()).throw(PermissionError(13, "denied")))
+    body = apply()
+    assert "removing-" not in json.dumps(body["results"]), body
+    monkeypatch.undo()
+    assert not [p.name for p in run.iterdir() if "run1_000100" in p.name]
+    res = {x["name"]: x for x in body["results"]}
+    assert res[HIGH]["deleted"] is True
 
 
 def test_storage_selection_apply_checks_the_block(client, mgr, tmp_path):

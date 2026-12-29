@@ -43,8 +43,8 @@ BACKEND_TAKE = [
 ]
 
 # LANE-148: re-pinned 22.2.0 -> 22.2.1 and @lucide/angular 1.48.0 -> 1.50.0 (Dependabot PR #46 taken, frontend gate green).
-NG = "22.2.4"  # LANE-172: Dependabot #70 taken
-NG_TOOLING = "22.2.5"  # #70 moves @angular/build and @angular/cli further
+NG = "22.3.4"  # the 22.3 line: its @angular/build resolves a patched vite (Dependabot alert 258)
+NG_TOOLING = "22.3.2"  # @angular/build and @angular/cli have their own patch number
 FRONTEND_MANIFEST = {
     "@angular/common": NG,
     "@angular/compiler": NG,
@@ -65,7 +65,7 @@ FRONTEND_MANIFEST = {
 
 # Lock targets: the manifest packages (range prefix stripped) plus the lock-only ones.
 FRONTEND_LOCK = {k: v.lstrip("^~") for k, v in FRONTEND_MANIFEST.items()}
-FRONTEND_LOCK.update({"postcss": "8.5.32", "undici": "8.12.2", "zod": "4.6.6", "fast-uri": "3.1.9"})  # LANE-172: #70 postcss, #66 zod, #65 fast-uri
+FRONTEND_LOCK.update({"postcss": "8.5.32", "undici": "8.12.2", "zod": "4.6.7", "fast-uri": "3.1.9"})  # Dependabot #70 postcss, #65 fast-uri; @angular/cli 22.3.2 pins zod
 # ip-address is not a lock target: Dependabot #39 at head 3abbb6aca75e drops its only dependent (express-rate-limit,
 # via the Angular 22.2.0 tree), so the package leaves the lock and alert 150 is closed by absence.
 # The floor test below still fails if it ever returns below 10.7.2.
@@ -150,6 +150,7 @@ SECURITY_FLOORS = (
     ("undici", "8.10.2", True),
     ("ip-address", "10.7.2", False),
     ("source-map-js", "1.2.2", False),  # alert 153, GHSA-68fv-2mgg-jv7q (LANE-148)
+    ("vite", "8.3.7", False),  # Dependabot alert 258, GHSA-p4f5-76q4-ffq7
 )
 
 
@@ -277,6 +278,54 @@ def test_security_floor_rejects_source_map_js_1_2_1():
     assert bad and "source-map-js" in bad[0], bad
     lock["packages"]["node_modules/source-map-js"] = {"version": "1.2.2"}
     assert not _security_floor_problems(lock)
+
+
+def test_security_floor_rejects_vite_8_3_6():
+    # Dependabot alert 258 is fixed only from 8.3.7, and every copy in the lock counts.
+    lock = _fake_lock(None)
+    assert not _security_floor_problems(lock)
+    lock["packages"]["node_modules/vite"] = {"version": "8.3.6"}
+    bad = _security_floor_problems(lock)
+    assert bad and "vite 8.3.6" in bad[0], bad
+    for fixed in ("8.3.7", "8.3.8"):
+        lock["packages"]["node_modules/vite"] = {"version": fixed}
+        assert not _security_floor_problems(lock)
+    lock["packages"]["node_modules/x/node_modules/vite"] = {"version": "8.3.5"}
+    bad = _security_floor_problems(lock)
+    assert bad and "vite 8.3.5" in bad[0], bad
+
+
+def _resolved(packages: dict, start: str, name: str) -> str | None:
+    """The version Node gives the package at `start` when it asks for `name`: its own node_modules first, then each parent's."""
+    while True:
+        hit = packages.get(f"{start}/node_modules/{name}" if start else f"node_modules/{name}")
+        if hit or not start:
+            return hit["version"] if hit else None
+        start = start.rpartition("/node_modules/")[0]
+
+
+def _chokidar_mismatches(packages: dict) -> list[str]:
+    bad = []
+    for path, meta in packages.items():
+        want = meta.get("dependencies", {}).get("chokidar") or meta.get("peerDependencies", {}).get("chokidar")
+        got = _resolved(packages, path, "chokidar") if want else None
+        if got and _ver(got)[0] != _ver(want.lstrip("^~"))[0]:
+            bad.append(f"{path} wants chokidar {want}, gets {got}")
+    return bad
+
+
+def test_frontend_lock_gives_each_tool_its_chokidar_major():
+    # A forced resolve once left the Angular tools on the file watcher of sass, one major behind; npm only warns.
+    fake = {
+        "node_modules/chokidar": {"version": "5.0.0"},
+        "node_modules/a": {"peerDependencies": {"chokidar": "^6.0.0"}},
+        "node_modules/b": {"dependencies": {"chokidar": "^6.0.0"}},
+        "node_modules/b/node_modules/chokidar": {"version": "6.0.1"},
+    }
+    assert _chokidar_mismatches(fake) == ["node_modules/a wants chokidar ^6.0.0, gets 5.0.0"]
+    packages = json.loads(_read("frontend/package-lock.json"))["packages"]
+    assert any("chokidar" in m.get("peerDependencies", {}) for m in packages.values())
+    assert _chokidar_mismatches(packages) == []
 
 
 def test_trufflehog_action_is_v3_97_9():
@@ -520,7 +569,7 @@ L163_BACKEND_HOLD = {
     "typing_extensions": ("4.15.0", "sam3 0.1.4 declares typing_extensions<4.16.0"),
 }
 
-L163_NG = "22.2.4"  # LANE-172 moves the exact values; the floors below stay
+L163_NG = "22.3.4"  # Dependabot alert 258 moves the exact values; the floors below stay
 L163_FRONTEND_MANIFEST = {
     **{
         k: L163_NG
@@ -534,8 +583,8 @@ L163_FRONTEND_MANIFEST = {
             "@angular/compiler-cli",
         )
     },
-    "@angular/build": "22.2.5",
-    "@angular/cli": "22.2.5",
+    "@angular/build": "22.3.2",
+    "@angular/cli": "22.3.2",
     "@codemirror/language": "^6.13.1",
     "@codemirror/view": "^6.43.15",
     "@lucide/angular": "1.65.0",

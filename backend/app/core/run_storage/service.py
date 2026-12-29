@@ -294,12 +294,19 @@ def _response(
     }
 
 
+def _refuse_read_only(path: str | Path, mode: int) -> None:
+    """Windows moves a read-only file or folder but refuses to delete it."""
+    if os.name == "nt" and not mode & stat.S_IWRITE:
+        raise PermissionError(f"{os.path.basename(path)} is read-only")
+
+
 def _open_each_file(folder: Path) -> None:
     """Open every regular file under ``folder``; a link is never followed or opened."""
     for entry in os.scandir(folder):
         mode = os.lstat(entry.path).st_mode
         if stat.S_ISLNK(mode) or entry.is_junction():
             continue
+        _refuse_read_only(entry.path, mode)
         if stat.S_ISDIR(mode):
             _open_each_file(Path(entry.path))
         elif stat.S_ISREG(mode):
@@ -310,22 +317,21 @@ def _open_each_file(folder: Path) -> None:
 def _lock_problem(path: Path) -> str | None:
     """Why the item can't be deleted although it can be moved, or None.
 
-    Windows moves a read-only file but refuses to delete it. A folder comes
-    here only once it is shown to hold no link. The preview reads
-    only the saves down to the newest intact one, so an older one is read
-    here, right before its removal: its payloads
+    A folder comes here only once it is shown to hold no link. The preview
+    reads only the saves down to the newest intact one, so an older one is
+    read here, right before its removal: its payloads
     (``_checkpoint_content_intact``) and every file opened, so that a lock
     stops the removal before any file of the folder is gone.
     """
     from app.engine.components import checkpoints
 
     try:
-        if not path.is_dir():
-            return "it is read-only" if os.name == "nt" and not os.lstat(path).st_mode & stat.S_IWRITE else None
-        checkpoints._checkpoint_content_intact(str(path))
-        _open_each_file(path)
+        _refuse_read_only(path, os.lstat(path).st_mode)
+        if path.is_dir():
+            checkpoints._checkpoint_content_intact(str(path))
+            _open_each_file(path)
     except OSError as exc:
-        return f"a file in it is locked ({exc})"
+        return f"it can't be deleted ({exc})"
     return None
 
 

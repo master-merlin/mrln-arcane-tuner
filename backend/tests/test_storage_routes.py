@@ -1447,6 +1447,27 @@ def test_storage_leftover_can_be_deleted_without_its_replacement(client, mgr, tm
     assert {d["name"] for d in plan["delete"]} == set(names)
 
 
+@pytest.mark.skipif(os.name != "nt", reason="only Windows refuses to delete a read-only file")
+@pytest.mark.parametrize("what", ["pad.bin", "adapter/deep.bin", "adapter", "."])
+def test_storage_state_with_read_only_nested_file_stays_whole(client, mgr, tmp_path, what):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    state = run / "checkpoint-000100"
+    held = state / what
+    (state / "adapter").mkdir()
+    (state / "adapter" / "deep.bin").write_bytes(b"x" * 50)
+    os.chmod(held, 0o400)
+    before = _listing(state)
+    plan = _preview(client, _rid(job), PICK, names=[state.name])
+    body = _apply(client, _rid(job), PICK, plan, names=[state.name]).json()
+    whole = _listing(state) if state.is_dir() else None
+    for p in run.rglob("*"):
+        os.chmod(p, 0o600)
+    assert body["results"][0]["deleted"] is False
+    assert held.name in body["results"][0]["error"] and "read-only" in body["results"][0]["error"]
+    assert whole == before and body["bytes_freed"] == 0
+
+
 FINAL_HIGH, FINAL_LOW = "run1_final_high_noise.safetensors", "run1_final_low_noise.safetensors"
 KEEPING = ("keep_last", "keep_weights_last_state", "keep_final", "keep_every_nth", "keep_best_validation")
 

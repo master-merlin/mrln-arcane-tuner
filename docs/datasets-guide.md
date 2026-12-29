@@ -634,7 +634,8 @@ or a resume state under a name that starts with a dot and ends in
 you delete it. Give it its old name back in your file manager only when every
 file of that save is still there: both files of a two-expert pair, or the
 whole resume state folder. Otherwise delete it, and what is left of its pair:
-one half under its old name would count as a complete save. When the server's
+half a pair never decides what a preset keeps, and half of a final pair stays
+until you delete it by hand or with **Delete all**. When the server's
 answer to a delete is lost, that run is listed as **Not known**: its delete may
 still be running or be done, so look at its card again a little later. Links inside a run
 folder are never followed, sized or deleted.

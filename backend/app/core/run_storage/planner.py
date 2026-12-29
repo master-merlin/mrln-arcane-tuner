@@ -12,6 +12,7 @@ never rename one once shipped.
 """
 from __future__ import annotations
 
+import re
 from bisect import bisect_right
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -33,6 +34,10 @@ SELECTED = "delete_selected"
 
 # Why a selected weights file stays when another of its step was not selected.
 UNPAIRED = "its pair is not selected"
+
+# What a two-expert saver adds to a weights file's name, one file per expert.
+EXPERTS = ("_high_noise", "_low_noise")
+_EXPERT_RE = re.compile(rf"^(.+)_(?:final|\d{{6,}})({'|'.join(EXPERTS)})\.safetensors$")
 
 EVERY_N_MIN = 2
 EVERY_N_MAX = 1000
@@ -98,12 +103,32 @@ def _leftover_problem(items: Sequence[RunItem]) -> str | None:
             "of that save is still there") if left else None
 
 
+def _half_pairs(items: Sequence[RunItem]) -> set[str]:
+    """The weights that miss their pair: one expert alone, where another save
+    of the same LoRA name has both. A run of one expert only has no pairs."""
+    saves: dict[tuple, dict[str, str]] = {}
+    for i in items:
+        if not i.link and (m := _EXPERT_RE.match(i.name)):
+            saves.setdefault((m[1], i.step, i.is_final), {})[m[2]] = i.name
+    paired = {key[0] for key, files in saves.items() if len(files) == len(EXPERTS)}
+    return {n for key, files in saves.items() if key[0] in paired and len(files) == 1 for n in files.values()}
+
+
+def _saves(items: Sequence[RunItem]) -> list[RunItem]:
+    """The items a preset may choose by: no link, no half pair, nor the state
+    of a step whose only weights are one."""
+    half = _half_pairs(items)
+    whole = {(i.step, i.is_final) for i in items if i.kind == "weights" and not i.link and i.name not in half}
+    halved = {(i.step, i.is_final) for i in items if i.name in half} - whole
+    return [i for i in items if not i.link and i.name not in half and (i.step, i.is_final) not in halved]
+
+
 def _has_final(items: Sequence[RunItem]) -> bool:
-    return any(i.is_final and not i.link for i in items)
+    return any(i.is_final for i in _saves(items))
 
 
 def _numbered_steps(items: Sequence[RunItem]) -> list[int]:
-    return sorted({i.step for i in items if i.step is not None and not i.link})
+    return sorted({i.step for i in _saves(items) if i.step is not None})
 
 
 def _best_step(items: Sequence[RunItem], scores: Mapping[int, Score]) -> int | None:
@@ -117,7 +142,7 @@ def preset_availability(
     """Each preset id mapped to None (available) or the reason it is not."""
     out: dict[str, str | None] = {p: None for p in PRESETS}
     if not _has_final(items):
-        out["keep_final"] = "this run has no final save"
+        out["keep_final"] = "this run has no complete final save"
     if _best_step(items, scores) is None:
         out["keep_best_validation"] = "no checkpoint has a validation score at or before its step"
     if problem := _leftover_problem(items):
@@ -125,19 +150,10 @@ def preset_availability(
     return out
 
 
-def _last_marker(items: Sequence[RunItem]) -> tuple[str, int | None]:
-    """The newest save: ("final", None) when one exists, else ("step", max step)."""
-    if _has_final(items):
-        return ("final", None)
-    steps = _numbered_steps(items)
-    return ("step", steps[-1] if steps else None)
-
-
-def _is_last(item: RunItem, marker: tuple[str, int | None]) -> bool:
-    kind, step = marker
-    if kind == "final":
-        return item.is_final
-    return item.step is not None and item.step == step
+def _last_step(items: Sequence[RunItem]) -> int | None:
+    """The step of the newest save; None when that is the final one (or there is none)."""
+    steps = [] if _has_final(items) else _numbered_steps(items)
+    return steps[-1] if steps else None
 
 
 def _every_nth_steps(items: Sequence[RunItem], every_n: int | None) -> set[int]:
@@ -164,14 +180,14 @@ def _preset_keeps(
     if problem := _leftover_problem(items):
         raise PresetUnavailable(problem)
     if preset == "keep_last":
-        marker = _last_marker(items)
-        return lambda i: _is_last(i, marker)
+        last = _last_step(items)
+        return lambda i: i.is_final or i.step == last
     if preset == "keep_weights_last_state":
-        marker = _last_marker(items)
-        return lambda i: i.kind == "weights" or _is_last(i, marker)
+        last = _last_step(items)
+        return lambda i: i.kind == "weights" or i.is_final or i.step == last
     if preset == "keep_final":
         if not _has_final(items):
-            raise PresetUnavailable("this run has no final save")
+            raise PresetUnavailable("this run has no complete final save")
         return lambda i: i.is_final
     if preset == "keep_every_nth":
         kept = _every_nth_steps(items, every_n)

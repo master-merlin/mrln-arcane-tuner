@@ -24,7 +24,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from app.core.naming import model_part_from_definition_id
 from app.core.run_storage.cleanup import original_name
-from app.core.run_storage.planner import RunItem
+from app.core.run_storage.planner import EXPERTS, RunItem
 from app.engine.components import run_history
 from app.engine.components.run_history import is_step
 from app.engine.core.validation_compare import METRICS_FILE
@@ -198,7 +198,8 @@ def group_runs(
     return runs
 
 
-_LORA_FILE_RE = re.compile(r"^(.+)_(?:final|\d{6,})(?:_high_noise|_low_noise)?\.safetensors$")
+_EXPERT = f"(?:{'|'.join(EXPERTS)})?"
+_LORA_FILE_RE = re.compile(rf"^(.+)_(?:final|\d{{6,}}){_EXPERT}\.safetensors$")
 
 
 def run_prefixes(run: RunFolder, recorded: Collection[str] = ()) -> set[str]:
@@ -411,7 +412,7 @@ def weights_pattern(prefixes: Collection[str]) -> Weights:
     if not prefixes:
         return None
     alts = "|".join(re.escape(p) for p in sorted(prefixes, key=len, reverse=True))
-    return re.compile(rf"^(?:{alts})_(final|\d{{6,}})(?:_high_noise|_low_noise)?\.safetensors$")
+    return re.compile(rf"^(?:{alts})_(final|\d{{6,}}){_EXPERT}\.safetensors$")
 
 
 def classify(name: str, is_dir: bool, weights: Weights) -> tuple[str, int | None, bool] | None:

@@ -290,3 +290,44 @@ def test_delete_and_keep_partition_the_items(preset, fixture, items, scores):
 def test_an_unknown_preset_is_refused():
     with pytest.raises(ValueError):
         plan_cleanup(A, "keep_everything")
+
+
+def test_storage_plan_selection_deletes_exactly_the_named_items():
+    names = {"checkpoint-000100", "run1_000300.safetensors"}
+    plan = plan_cleanup(B, "delete_selected", names=names)
+    assert _names(plan.delete) == names
+    assert plan.bytes_freed == 1100
+    assert [why for _, why in plan.keep] == ["preset"] * 8
+
+
+def test_storage_plan_selection_keeps_a_held_item():
+    linked = _replaced(B, "checkpoint-000200", link=True)
+    plan = plan_cleanup(linked, "delete_selected", names={"checkpoint-000200", "checkpoint-000300"})
+    assert _names(plan.delete) == {"checkpoint-000300"}
+    assert {i.name: why for i, why in plan.keep}["checkpoint-000200"] == "link"
+    broken = _replaced(B, "run1_000200.safetensors", problem="unreadable: x")
+    plan = plan_cleanup(broken, "delete_selected", names={"run1_000200.safetensors"})
+    assert plan.delete == ()
+    assert {i.name: why for i, why in plan.keep}["run1_000200.safetensors"] == "unreadable: x"
+
+
+def test_storage_plan_selection_keeps_the_weights_of_a_held_step():
+    linked = _replaced(W, "run1_000100_low_noise.safetensors", link=True)
+    plan = plan_cleanup(linked, "delete_selected", names={"run1_000100_high_noise.safetensors"})
+    assert plan.delete == ()
+    assert {i.name: why for i, why in plan.keep}["run1_000100_high_noise.safetensors"] == "link"
+
+
+def test_storage_plan_selection_ignores_protection_like_delete_all():
+    protected = {"checkpoint-000500": "resume"}
+    plan = plan_cleanup(B, "delete_selected", names={"checkpoint-000500"}, protected=protected)
+    assert (_names(plan.delete), plan.bytes_freed) == ({"checkpoint-000500"}, 1000)
+    control = plan_cleanup(B, "keep_last", protected=protected)
+    assert "checkpoint-000500" not in _names(control.delete)
+
+
+def test_storage_plan_selection_needs_names():
+    with pytest.raises(ValueError, match="names"):
+        plan_cleanup(B, "delete_selected")
+    assert "delete_selected" not in PRESETS
+    assert len(PRESETS) == 6

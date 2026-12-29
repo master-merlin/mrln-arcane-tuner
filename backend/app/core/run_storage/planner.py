@@ -13,7 +13,7 @@ never rename one once shipped.
 from __future__ import annotations
 
 from bisect import bisect_right
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -25,6 +25,9 @@ PRESETS = (
     "keep_every_nth",
     "keep_best_validation",
 )
+
+# A request mode beside the presets, never one of them: the caller names the items.
+SELECTED = "delete_selected"
 
 EVERY_N_MIN = 2
 EVERY_N_MAX = 1000
@@ -163,6 +166,14 @@ def _preset_keeps(
     raise ValueError(f"unknown preset: {preset}")
 
 
+def _selection_keeps(names: Collection[str] | None):
+    """A predicate: is this item outside the selection?"""
+    if not names:
+        raise ValueError(f"names is required for {SELECTED}")
+    chosen = frozenset(names)
+    return lambda i: i.name not in chosen
+
+
 def _held(item: RunItem) -> str | None:
     return "link" if item.link else item.problem
 
@@ -190,6 +201,7 @@ def plan_cleanup(
     every_n: int | None = None,
     protected: Mapping[str, str] | None = None,
     scores: Mapping[int, Score] | None = None,
+    names: Collection[str] | None = None,
 ) -> CleanupPlan:
     """Split ``items`` into what ``preset`` deletes and what stays, with why.
 
@@ -197,16 +209,19 @@ def plan_cleanup(
     (reason the problem); either keeps every weights file of its step. A
     ``protected`` name keeps its given reason under every preset except
     ``delete_all``. ``final`` (folder and file) goes only under ``delete_all``.
+
+    ``SELECTED`` deletes the items in ``names`` and, like ``delete_all``,
+    takes a protected or final one too: the user named it.
     """
-    protected = protected or {}
-    keeps = _preset_keeps(items, preset, every_n, scores or {})
+    protected = {} if preset in ("delete_all", SELECTED) else protected or {}
+    keeps = _selection_keeps(names) if preset == SELECTED else _preset_keeps(items, preset, every_n, scores or {})
     groups = _group_holds(items)
     delete: list[RunItem] = []
     keep: list[tuple[RunItem, str]] = []
     for item in items:
         if reason := _hold(item, groups):
             keep.append((item, reason))
-        elif preset != "delete_all" and item.name in protected:
+        elif item.name in protected:
             keep.append((item, protected[item.name]))
         elif keeps(item):
             keep.append((item, "preset"))

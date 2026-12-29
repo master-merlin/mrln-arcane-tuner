@@ -43,8 +43,8 @@ BACKEND_TAKE = [
 ]
 
 # LANE-148: re-pinned 22.2.0 -> 22.2.1 and @lucide/angular 1.48.0 -> 1.50.0 (Dependabot PR #46 taken, frontend gate green).
-NG = "22.2.4"  # LANE-172: Dependabot #70 taken
-NG_TOOLING = "22.2.5"  # #70 moves @angular/build and @angular/cli further
+NG = "22.3.4"  # the 22.3 line: its @angular/build resolves a patched vite (Dependabot alert 258)
+NG_TOOLING = "22.3.2"  # @angular/build and @angular/cli have their own patch number
 FRONTEND_MANIFEST = {
     "@angular/common": NG,
     "@angular/compiler": NG,
@@ -65,7 +65,7 @@ FRONTEND_MANIFEST = {
 
 # Lock targets: the manifest packages (range prefix stripped) plus the lock-only ones.
 FRONTEND_LOCK = {k: v.lstrip("^~") for k, v in FRONTEND_MANIFEST.items()}
-FRONTEND_LOCK.update({"postcss": "8.5.32", "undici": "8.12.2", "zod": "4.6.6", "fast-uri": "3.1.9"})  # LANE-172: #70 postcss, #66 zod, #65 fast-uri
+FRONTEND_LOCK.update({"postcss": "8.5.32", "undici": "8.12.2", "zod": "4.6.7", "fast-uri": "3.1.9"})  # Dependabot #70 postcss, #65 fast-uri; @angular/cli 22.3.2 pins zod
 # ip-address is not a lock target: Dependabot #39 at head 3abbb6aca75e drops its only dependent (express-rate-limit,
 # via the Angular 22.2.0 tree), so the package leaves the lock and alert 150 is closed by absence.
 # The floor test below still fails if it ever returns below 10.7.2.
@@ -150,6 +150,9 @@ SECURITY_FLOORS = (
     ("undici", "8.10.2", True),
     ("ip-address", "10.7.2", False),
     ("source-map-js", "1.2.2", False),  # alert 153, GHSA-68fv-2mgg-jv7q (LANE-148)
+    ("vite", "8.3.7", False),  # Dependabot alert 258, GHSA-p4f5-76q4-ffq7
+    ("domutils", "4.1.0", False),  # GHSA-42h4-gpjh-8xhf and five more fixed in the same release
+    ("css-what", "8.1.0", False),  # GHSA-4x64-245j-54h4, GHSA-2xp8-p559-r942, GHSA-9j36-46c5-8qff
 )
 
 
@@ -277,6 +280,34 @@ def test_security_floor_rejects_source_map_js_1_2_1():
     assert bad and "source-map-js" in bad[0], bad
     lock["packages"]["node_modules/source-map-js"] = {"version": "1.2.2"}
     assert not _security_floor_problems(lock)
+
+
+def test_security_floor_rejects_vite_8_3_6():
+    # Dependabot alert 258 is fixed only from 8.3.7, and every copy in the lock counts.
+    lock = _fake_lock(None)
+    assert not _security_floor_problems(lock)
+    lock["packages"]["node_modules/vite"] = {"version": "8.3.6"}
+    bad = _security_floor_problems(lock)
+    assert bad and "vite 8.3.6" in bad[0], bad
+    for fixed in ("8.3.7", "8.3.8"):
+        lock["packages"]["node_modules/vite"] = {"version": fixed}
+        assert not _security_floor_problems(lock)
+    lock["packages"]["node_modules/x/node_modules/vite"] = {"version": "8.3.5"}
+    bad = _security_floor_problems(lock)
+    assert bad and "vite 8.3.5" in bad[0], bad
+
+
+def test_security_floor_rejects_domutils_4_0_2_and_css_what_8_0_0():
+    for name, vulnerable, fixed in (
+        ("domutils", "4.0.2", "4.1.0"),
+        ("css-what", "8.0.0", "8.1.0"),
+    ):
+        lock = _fake_lock(None)
+        lock["packages"][f"node_modules/{name}"] = {"version": vulnerable}
+        bad = _security_floor_problems(lock)
+        assert bad and f"{name} {vulnerable}" in bad[0], bad
+        lock["packages"][f"node_modules/{name}"] = {"version": fixed}
+        assert not _security_floor_problems(lock)
 
 
 def test_trufflehog_action_is_v3_97_9():
@@ -520,7 +551,7 @@ L163_BACKEND_HOLD = {
     "typing_extensions": ("4.15.0", "sam3 0.1.4 declares typing_extensions<4.16.0"),
 }
 
-L163_NG = "22.2.4"  # LANE-172 moves the exact values; the floors below stay
+L163_NG = "22.3.4"  # Dependabot alert 258 moves the exact values; the floors below stay
 L163_FRONTEND_MANIFEST = {
     **{
         k: L163_NG
@@ -534,8 +565,8 @@ L163_FRONTEND_MANIFEST = {
             "@angular/compiler-cli",
         )
     },
-    "@angular/build": "22.2.5",
-    "@angular/cli": "22.2.5",
+    "@angular/build": "22.3.2",
+    "@angular/cli": "22.3.2",
     "@codemirror/language": "^6.13.1",
     "@codemirror/view": "^6.43.15",
     "@lucide/angular": "1.65.0",

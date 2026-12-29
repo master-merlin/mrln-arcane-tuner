@@ -7,13 +7,18 @@ Failing to look is never read as "gone".
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Mapping
+import os
+from collections.abc import Callable, Collection, Iterator, Mapping
 from dataclasses import dataclass, field
+from typing import Any
 
 TRAINER_SCRIPT = "run_trainer"
 # Seconds a process start may lie outside its job's lifetime and still be its
 # trainer: both clocks are the wall clock, read at slightly different moments.
 CLOCK_SLACK = 2.0
+# Whether an ended process can stay in the table. Not on Windows, where asking
+# for the status of every process takes many seconds.
+ZOMBIES_EXIST = os.name != "nt"
 
 Lifetime = tuple[float | None, float | None]  # (job created, job finished); None: unknown, not over
 
@@ -25,25 +30,59 @@ class Trainers:
     ``cmdlines``: ``(pid, command line)`` of each readable process that runs
     the trainer script. ``unreadable``: pids whose command line can't be read
     and that are not shown gone or zombie. ``error``: the listing failed.
-    ``started``: the start time of each unreadable pid whose start could be read.
+    ``started``: the start time of an unreadable pid, None when it can't be
+    read; read when it is asked for, so only for a pid a job record names.
     """
 
     cmdlines: tuple[tuple[int, str], ...]
     unreadable: frozenset[int]
     error: str | None
-    started: Mapping[int, float] = field(default_factory=dict)
+    started: Mapping[int, float | None] = field(default_factory=dict)
+
+
+class _Starts(Mapping[int, float | None]):
+    """Each process's start time by pid, read once, at the first look.
+
+    On Windows a start that is denied takes a slow fallback: read for every
+    unreadable process it costs seconds.
+    """
+
+    def __init__(self, procs: Mapping[int, Any]) -> None:
+        self._procs = procs
+        self._read: dict[int, float | None] = {}
+
+    def __getitem__(self, pid: int) -> float | None:
+        if pid not in self._read:
+            self._read[pid] = _start_of(self._procs[pid])
+        return self._read[pid]
+
+    def __iter__(self) -> Iterator[int]:
+        return iter(self._procs)
+
+    def __len__(self) -> int:
+        return len(self._procs)
+
+
+def _start_of(proc: Any) -> float | None:
+    import psutil
+
+    try:
+        start = proc.info["create_time"] if "create_time" in proc.info else proc.create_time()
+    except (psutil.Error, OSError):
+        return None
+    return float(start) if isinstance(start, (int, float)) else None
 
 
 def scan_trainers(process_iter: Callable | None = None) -> Trainers:
-    """List the processes once; psutil is imported here, never at startup."""
+    """List the processes once, asking each only what decides something;
+    psutil is imported here, never at startup."""
     import psutil
 
     listing = process_iter or psutil.process_iter
     cmdlines: list[tuple[int, str]] = []
-    unreadable: set[int] = set()
-    started: dict[int, float] = {}
+    unreadable: dict[int, Any] = {}
     try:
-        for proc in listing(["pid", "cmdline", "status", "create_time"]):
+        for proc in listing(["pid", "cmdline", *(["status"] if ZOMBIES_EXIST else [])]):
             pid = proc.info.get("pid")
             cmdline = proc.info.get("cmdline")
             if cmdline:
@@ -51,12 +90,10 @@ def scan_trainers(process_iter: Callable | None = None) -> Trainers:
                 if TRAINER_SCRIPT in text:
                     cmdlines.append((pid, text))
             elif proc.info.get("status") != psutil.STATUS_ZOMBIE:
-                unreadable.add(pid)
-                if isinstance(proc.info.get("create_time"), (int, float)):
-                    started[pid] = float(proc.info["create_time"])
+                unreadable[pid] = proc
     except (psutil.Error, OSError) as exc:
         return Trainers((), frozenset(), f"the process list cannot be read ({exc})")
-    return Trainers(tuple(cmdlines), frozenset(unreadable), None, started)
+    return Trainers(tuple(cmdlines), frozenset(unreadable), None, _Starts(unreadable))
 
 
 def trainers_of(pids: Collection[int]) -> Trainers:

@@ -4,6 +4,7 @@ import { DatasetService } from '../../services/dataset';
 import { StorageService } from '../../services/storage.service';
 import { ToastService } from '../../services/toast';
 import { OverlayStore } from '../../state/overlay.store';
+import { StorageBreakdownComponent, TONES, toneColor, type BreakdownSegment } from './storage-breakdown.component';
 
 interface CacheTypeRow {
     /** Raw cache-type dir name sent to the purge API (`latents`, `te1`, …). */
@@ -23,8 +24,6 @@ interface CacheModelRow {
     tone: string;
     versions: CacheVersionRow[];
 }
-
-const TONES = ['brand', 'success', 'violet', 'teal', 'warning'];
 
 /**
  * Latent cache section of the storage modal — usage breakdown + **per model /
@@ -47,7 +46,7 @@ const TONES = ['brand', 'success', 'violet', 'teal', 'warning'];
 @Component({
     selector: 'app-latent-cache-section',
     standalone: true,
-    imports: [IcoComponent],
+    imports: [IcoComponent, StorageBreakdownComponent],
     changeDetection: ChangeDetectionStrategy.OnPush,
     template: `
         <div class="modal-body">
@@ -77,32 +76,8 @@ const TONES = ['brand', 'success', 'violet', 'teal', 'warning'];
                 </div>
             } @else {
                 <!-- Breakdown by model -->
-                <div class="card">
-                    <div class="card-head">
-                        <div class="card-title">
-                            <app-ico name="Database" [size]="11"/> Cache breakdown
-                        </div>
-                        <span class="mono ca-sub">{{ formatMB(totalBytes()) }} MB</span>
-                    </div>
-                    <div class="card-body">
-                        <div class="ca-stack">
-                            @for (m of models(); track m.name) {
-                                <div class="ca-stack-seg"
-                                     [style.flex]="m.bytes || 1"
-                                     [style.background]="toneColor(m.tone)"
-                                     [attr.title]="m.name + ' · ' + formatMB(m.bytes) + ' MB'"></div>
-                            }
-                        </div>
-                        <div class="ca-legend">
-                            @for (m of models(); track m.name) {
-                                <span class="ca-legend-row mono">
-                                    <span class="ca-legend-dot" [style.background]="toneColor(m.tone)"></span>
-                                    {{ m.name }} {{ formatMB(m.bytes) }} MB
-                                </span>
-                            }
-                        </div>
-                    </div>
-                </div>
+                <app-storage-breakdown title="Cache breakdown" [total]="formatMB(totalBytes()) + ' MB'"
+                                       [segments]="segments()"/>
 
                 <!-- Per model → version → type purge -->
                 @for (m of models(); track m.name) {
@@ -175,24 +150,6 @@ const TONES = ['brand', 'success', 'violet', 'teal', 'warning'];
         .ca-pick { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
         .ca-pick select { flex: 1; }
         .ca-sub { font-size: 11px; }
-        .ca-stack {
-            display: flex;
-            height: 14px;
-            border-radius: 4px;
-            overflow: hidden;
-            border: 1px solid var(--color-border-subtle);
-            margin-bottom: 8px;
-            background: var(--color-surface-mid);
-        }
-        .ca-stack-seg { height: 100%; }
-        .ca-legend {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 14px;
-            font-size: 10.5px;
-            color: var(--color-text-muted);
-        }
-        .ca-legend-row { display: flex; align-items: center; gap: 5px; }
         .ca-legend-dot { width: 8px; height: 8px; border-radius: 2px; display: inline-block; flex-shrink: 0; }
         .card { margin-bottom: 14px; }
         .ca-model .card-title { display: flex; align-items: center; gap: 7px; text-transform: none; letter-spacing: 0; font-family: var(--font-mono); }
@@ -226,6 +183,9 @@ export class LatentCacheSectionComponent implements OnInit {
     protected purging = signal<string | null>(null);
     protected models = signal<CacheModelRow[]>([]);
     protected totalBytes = computed(() => this.models().reduce((a, m) => a + m.bytes, 0));
+    protected segments = computed<BreakdownSegment[]>(() => this.models().map(m => ({
+        key: m.name, name: m.name, size: `${this.formatMB(m.bytes)} MB`, bytes: m.bytes, tone: m.tone,
+    })));
     protected cachedDatasets = signal<string[]>([]);
     protected chosen = signal<string | null>(null);
     protected activeName = computed(() => this.datasetName() || this.chosen());
@@ -267,9 +227,7 @@ export class LatentCacheSectionComponent implements OnInit {
         return (bytes / (1024 * 1024)).toFixed(1);
     }
 
-    protected toneColor(tone: string): string {
-        return `var(--color-${tone})`;
-    }
+    protected readonly toneColor = toneColor;
 
     private typeLabel(key: string): string {
         if (key === 'latents') return 'Latents';

@@ -445,7 +445,7 @@ def test_resume_still_selects_a_checkpoint_after_each_preset(client, mgr, tmp_pa
 
 def test_routes_run_on_the_storage_executor(client, mgr, monkeypatch):
     names = []
-    monkeypatch.setattr(service, "list_runs", lambda dataset=None, *, manager: names.append(
+    monkeypatch.setattr(service, "list_runs", lambda dataset=None, *, manager, sizes=False: names.append(
         threading.current_thread().name) or [])
     assert client.get("/api/storage/runs").status_code == 200
     assert names and names[0].startswith("run-storage")
@@ -1217,3 +1217,77 @@ def test_storage_preview_marks_the_newest_state_and_another_jobs_target(client, 
     assert {d["name"]: d["resume"] for d in plan["delete"]} == {
         "checkpoint-000100": False, "checkpoint-000200": True, "checkpoint-000500": True,
     }
+
+
+def _sized(client, job) -> dict:
+    return _mine(client.get("/api/storage/runs", params={"sizes": "true"}).json(), job)[0]
+
+
+def _deny_scandir(monkeypatch, folder: Path) -> None:
+    real, denied = os.scandir, os.path.normcase(str(folder))
+
+    def scandir(path="."):
+        if os.path.normcase(os.fspath(path)) == denied:
+            raise PermissionError(13, "Access is denied", os.fspath(path))
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+
+
+def test_storage_list_sizes_equal_the_detail(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path)
+    _fixture(tmp_path, FIX_C)
+    row = _sized(client, job)
+    assert row["bytes"] == 4400
+    assert client.get(f"/api/storage/runs/{_rid(job)}").json()["bytes"] == 4400
+    plain = _mine(client.get("/api/storage/runs").json(), job)[0]
+    assert plain == {**row, "bytes": None}
+    assert (plain["state_count"], plain["weights_count"]) == (4, 4)
+
+
+def test_storage_list_sizes_of_an_unreadable_or_missing_folder_are_unknown(client, mgr, tmp_path, monkeypatch):
+    job = _job(mgr, tmp_path)
+    gone = _job(mgr, tmp_path, lora="run2")
+    run = _fixture(tmp_path, FIX_B)
+    assert _sized(client, job)["bytes"] == 5500  # control: the same folder, readable
+    _deny_scandir(monkeypatch, run)
+    row = _sized(client, job)
+    assert row["bytes"] is None and "Access is denied" in row["blocked"]
+    missing = _sized(client, gone)
+    assert (missing["bytes"], missing["exists"]) == (None, False)
+
+
+def test_storage_list_sizes_of_an_unreadable_item_are_unknown(client, mgr, tmp_path, monkeypatch):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    assert _sized(client, job)["bytes"] == 5500
+    nested = run / "checkpoint-000200" / "adapter"
+    nested.mkdir()
+    _deny_scandir(monkeypatch, nested)
+    row = _sized(client, job)
+    assert row["bytes"] is None
+    assert (row["state_count"], row["blocked"]) == (5, None)
+
+
+def test_storage_list_sizes_leave_a_linked_item_out(client, mgr, tmp_path):
+    root = tmp_path / "outputs"
+    job = _job(mgr, root)
+    run = _fixture(root, [100])
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "big.bin").write_bytes(b"x" * 5000)
+    make_link(LINK_DIR, run / "checkpoint-000200", outside)
+    assert _sized(client, job)["bytes"] == 1100
+
+
+def test_storage_list_sizes_read_no_payload(client, mgr, tmp_path, monkeypatch):
+    from app.engine.components import checkpoints
+
+    job = _job(mgr, tmp_path)
+    _fixture(tmp_path, FIX_C)
+
+    def never(folder):
+        raise AssertionError(f"the list read a payload: {folder}")
+
+    monkeypatch.setattr(checkpoints, "_checkpoint_content_intact", never)
+    assert _sized(client, job)["bytes"] == 4400

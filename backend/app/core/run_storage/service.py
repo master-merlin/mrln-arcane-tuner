@@ -75,12 +75,16 @@ class Inventory:
     recorded: Recorded
 
 
-def _inventory(run: RunFolder, path: Path | None, refs: list[JobRef], *, sizes: bool = True) -> Inventory:
+def _inventory(
+    run: RunFolder, path: Path | None, refs: list[JobRef], *, sizes: bool = True, decide: bool = True
+) -> Inventory:
     """Items, protection, history and scores of a contained folder.
 
     The prefixes come from the run's jobs and from what its saves recorded,
     one set for the row, the detail and the apply alike. A state folder whose
     resume check hit a lock is kept with that problem under every preset.
+    Without ``decide`` no payload is read and nothing is protected or scored:
+    such an inventory is for display, never for a delete.
     Raises ``InventoryError`` when the folder exists but can't be listed.
     """
     if path is None or not path.is_dir():
@@ -95,14 +99,14 @@ def _inventory(run: RunFolder, path: Path | None, refs: list[JobRef], *, sizes: 
         else i
         for i in items_of(entries, prefixes, sizes=sizes)
     ]
-    protected = protected_folders(path, items, refs) if sizes else {}
+    protected = protected_folders(path, items, refs) if decide else {}
     items = [
         dataclasses.replace(i, problem=protected[i.name])
         if protected.get(i.name, RESUME) != RESUME and not i.problem else i
         for i in items
     ]
     protected = {name: why for name, why in protected.items() if why == RESUME}
-    history = read_validation_records(path) if sizes else None
+    history = read_validation_records(path) if decide else None
     usable = history.records if history and not history.problem else []
     scores = nearest_scores([i.step for i in items if i.step is not None], usable)
     return Inventory(items, protected, history, scores, prefixes, recorded)
@@ -116,23 +120,26 @@ def _blocked(manager, run: RunFolder, refs: list[JobRef], trainers: Trainers) ->
 Located = tuple[Path | None, str | None, Inventory | None]  # folder, refusal, inventory
 
 
-def _located(manager, run: RunFolder, refs: list[JobRef]) -> Located:  # noqa: ANN001
-    """The contained folder, why it is refused, and its unsized inventory."""
+def _located(manager, run: RunFolder, refs: list[JobRef], sizes: bool) -> Located:  # noqa: ANN001
+    """The contained folder, why it is refused, and its inventory for display."""
     path, refusal = manager.contained_run_dir(run.run_dir, run.root)
     if path is None or not path.is_dir():
         return path, refusal, None
     try:
-        return path, refusal, _inventory(run, path, refs, sizes=False)
+        return path, refusal, _inventory(run, path, refs, sizes=sizes, decide=False)
     except InventoryError as exc:
         return path, refusal or str(exc), None
 
 
-def _row(
-    manager, run: RunFolder, refs: list[JobRef], trainers: Trainers, located: Located | None = None  # noqa: ANN001
-) -> dict[str, Any]:
-    """The run's row; ``located`` when the caller already read the folder."""
+def _known_bytes(items: list[RunItem]) -> int | None:
+    """The items' bytes; None when one could not be read (it has a problem and no bytes)."""
+    return None if any(i.problem and not i.bytes for i in items) else sum(i.bytes for i in items)
+
+
+def _row(manager, run: RunFolder, refs: list[JobRef], trainers: Trainers, located: Located) -> dict[str, Any]:  # noqa: ANN001
+    """The run's row from its ``located`` folder; ``bytes`` is for the caller to fill."""
     newest = run.jobs[0]
-    path, refusal, inv = located or _located(manager, run, refs)
+    path, refusal, inv = located
     exists = path is not None and path.is_dir()
     items = inv.items if inv else []
     return {
@@ -149,18 +156,26 @@ def _row(
         "state_count": sum(1 for i in items if i.kind == "state"),
         "weights_count": sum(1 for i in items if i.kind == "weights"),
         "has_final": any(i.is_final for i in items),
+        "bytes": None,
     }
 
 
-def list_runs(dataset: str | None = None, *, manager) -> list[dict[str, Any]]:  # noqa: ANN001
+def list_runs(dataset: str | None = None, *, manager, sizes: bool = False) -> list[dict[str, Any]]:  # noqa: ANN001
     """One row per run folder any job resolves to, newest job first.
 
     ``dataset`` keeps the runs trained on it (see ``run_datasets``).
+    ``sizes`` measures each run's items; an unread size is None, never 0.
     """
     refs = manager.storage_job_refs()
     runs = sorted(manager.storage_runs(refs), key=lambda r: r.jobs[0].created_at, reverse=True)
     trainers = scan_trainers()
-    rows = [_row(manager, r, refs, trainers) for r in runs]
+    rows = []
+    for run in runs:
+        located = _located(manager, run, refs, sizes)
+        row = _row(manager, run, refs, trainers, located)
+        if sizes and (inv := located[2]):
+            row["bytes"] = _known_bytes(inv.items)
+        rows.append(row)
     return [r for r in rows if dataset is None or dataset in r["datasets"]]
 
 

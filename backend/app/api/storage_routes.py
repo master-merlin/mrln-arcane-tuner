@@ -61,9 +61,10 @@ async def _run(fn, *args, **kwargs) -> Any:  # noqa: ANN001
 
 
 @router.get("/storage/runs", response_model=StorageRunList)
-async def list_runs(dataset: str | None = None):
-    """Every run folder a job resolves to; ``dataset`` keeps runs trained on it."""
-    return await _run(service.list_runs, dataset, manager=get_job_manager())
+async def list_runs(dataset: str | None = None, sizes: bool = False):
+    """Every run folder a job resolves to; ``dataset`` keeps runs trained on it,
+    ``sizes`` measures each run's checkpoints."""
+    return await _run(service.list_runs, dataset, manager=get_job_manager(), sizes=sizes)
 
 
 @router.get("/storage/runs/{run_id}", response_model=StorageRunDetail)

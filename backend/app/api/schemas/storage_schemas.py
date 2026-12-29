@@ -69,6 +69,7 @@ class StorageRunRow(BaseModel):
     state_count: int
     weights_count: int
     has_final: bool
+    bytes: int | None = None  # None: not asked for, or not readable
 
 
 class StorageRunList(RootModel[list[StorageRunRow]]):

@@ -29,6 +29,9 @@ PRESETS = (
 # A request mode beside the presets, never one of them: the caller names the items.
 SELECTED = "delete_selected"
 
+# Why a selected weights file stays when another of its step was not selected.
+UNPAIRED = "its pair is not selected"
+
 EVERY_N_MIN = 2
 EVERY_N_MAX = 1000
 
@@ -178,13 +181,19 @@ def _held(item: RunItem) -> str | None:
     return "link" if item.link else item.problem
 
 
-def _group_holds(items: Sequence[RunItem]) -> dict[tuple[int | None, bool], str]:
-    """Weights of one step go or stay together: a held member keeps the group."""
+def _group_holds(
+    items: Sequence[RunItem], chosen: Collection[str] | None
+) -> dict[tuple[int | None, bool], str]:
+    """Weights of one step go or stay together: a held member keeps the group,
+    and so does one left out of the selection ``chosen``."""
     holds: dict[tuple[int | None, bool], str] = {}
     for item in items:
         reason = _held(item)
         if item.kind == "weights" and reason:
             holds.setdefault((item.step, item.is_final), reason)
+    for item in items:
+        if chosen is not None and item.kind == "weights" and item.name not in chosen:
+            holds.setdefault((item.step, item.is_final), UNPAIRED)
     return holds
 
 
@@ -211,15 +220,19 @@ def plan_cleanup(
     ``delete_all``. ``final`` (folder and file) goes only under ``delete_all``.
 
     ``SELECTED`` deletes the items in ``names`` and, like ``delete_all``,
-    takes a protected or final one too: the user named it.
+    takes a protected or final one too: the user named it. A weights file
+    named without the others of its step stays (``UNPAIRED``).
     """
     protected = {} if preset in ("delete_all", SELECTED) else protected or {}
     keeps = _selection_keeps(names) if preset == SELECTED else _preset_keeps(items, preset, every_n, scores or {})
-    groups = _group_holds(items)
+    groups = _group_holds(items, names if preset == SELECTED else None)
     delete: list[RunItem] = []
     keep: list[tuple[RunItem, str]] = []
     for item in items:
-        if reason := _hold(item, groups):
+        reason = _hold(item, groups)
+        if reason == UNPAIRED and keeps(item):
+            reason = "preset"  # the one not selected: nobody asked for it
+        if reason:
             keep.append((item, reason))
         elif item.name in protected:
             keep.append((item, protected[item.name]))

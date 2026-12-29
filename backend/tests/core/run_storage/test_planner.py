@@ -318,6 +318,16 @@ def test_storage_plan_selection_keeps_the_weights_of_a_held_step():
     assert {i.name: why for i, why in plan.keep}["run1_000100_high_noise.safetensors"] == "link"
 
 
+def test_storage_plan_selection_keeps_part_of_a_pair():
+    high, low = "run1_000100_high_noise.safetensors", "run1_000100_low_noise.safetensors"
+    plan = plan_cleanup(W, "delete_selected", names={high, "checkpoint-000100"})
+    assert _names(plan.delete) == {"checkpoint-000100"}
+    why = {i.name: reason for i, reason in plan.keep}
+    assert (why[high], why[low]) == ("its pair is not selected", "preset")
+    plan = plan_cleanup(W, "delete_selected", names={high, low})
+    assert (_names(plan.delete), plan.bytes_freed) == (W_PAIR_100, 200)
+
+
 def test_storage_plan_selection_ignores_protection_like_delete_all():
     # An older state keep_last deletes unless it is protected.
     protected = {"checkpoint-000100": "resume"}

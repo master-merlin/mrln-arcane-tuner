@@ -177,10 +177,11 @@ export class CheckpointsSectionComponent implements OnInit {
     });
     /** Every loaded row with its item keys: not grouped again at each click. */
     private rows = computed(() => [...this.details()].flatMap(([runId, d]) =>
-        rowsOf(d.items).map(({ names, bytes }) => ({ keys: names.map(name => itemKey(runId, name)), bytes }))));
-    /** The checked rows: a two-expert step is one. */
+        rowsOf(d.items).map(({ names, bytes }) => ({ runId, names, keys: names.map(name => itemKey(runId, name)), bytes }))));
+    /** The checked rows: a two-expert step is one, checked only as a whole. */
+    private picked = computed(() => this.rows().filter(r => r.keys.every(key => this.selected().has(key))));
     protected selection = computed(() => {
-        const rows = this.rows().filter(r => r.keys.every(key => this.selected().has(key)));
+        const rows = this.picked();
         return { count: rows.length, size: formatBytes(rows.reduce((n, r) => n + (r.bytes ?? 0), 0)) };
     });
     protected progress = computed(() => {
@@ -339,8 +340,7 @@ export class CheckpointsSectionComponent implements OnInit {
 
     protected deleteSelected(): void {
         this.ask((this.runs() ?? []).flatMap(run => {
-            const names = (this.details().get(run.run_id)?.items ?? []).map(i => i.name)
-                .filter(name => this.selected().has(itemKey(run.run_id, name)));
+            const names = this.picked().filter(r => r.runId === run.run_id).flatMap(r => r.names);
             const body: CleanupRequest = { preset: 'delete_selected', names, dry_run: true };
             return names.length ? [{ run, body }] : [];
         }), this.unreadTicks());

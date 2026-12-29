@@ -314,6 +314,15 @@ describe('CheckpointsSectionComponent — selecting', () => {
         expect(storage.cleanupRun.mock.calls[0][1].names).toEqual(pair);
     });
 
+    it('one file of a pair selected without the other is not sent', () => {
+        const pair = ['run1_000100_high_noise.safetensors', 'run1_000100_low_noise.safetensors'];
+        storage.getRun.mockReturnValue(of(detail('J1', { items: [item(OLD), ...pair.map(name => item(name))] })));
+        const fixture = setup({ expandedRuns: ['J1'], selectedItems: [`J1/${OLD}`, `J1/${pair[0]}`] });
+        expect(text(fixture.nativeElement.querySelector('.modal-foot'))).toContain('1 selected · 1000 B');
+        press(fixture, find(fixture, 'delete-selected'));
+        expect(storage.cleanupRun.mock.calls[0][1].names).toEqual([OLD]);
+    });
+
     it('Delete selected across two runs sends one dry run per run', () => {
         storage.listRuns.mockReturnValue(of([run('J1'), J2, J3]));
         const fixture = setup({ expandedRuns: ['J1', 'J3'] });

@@ -573,7 +573,8 @@ rows, each with its size:
 - **Weights** — the LoRA saved at that step, `{name}_NNNNNN.safetensors`. A
   two-expert model such as Wan 2.2 saves a
   `{name}_NNNNNN_high_noise.safetensors` and a `…_low_noise.safetensors` pair;
-  the pair is one row, because one file is no use without the other.
+  the pair is one row, because one file is no use without the other. The two
+  are always deleted or kept together.
 
 Where the run measured validation, the step also shows the score nearest to
 it. A row that is a link or can't be read shows why and has no checkbox and no

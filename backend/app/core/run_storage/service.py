@@ -40,8 +40,10 @@ from app.core.run_storage.inventory import (
     folder_prefixes,
     items_of,
     list_run_folder,
+    manifest_check,
     protected_folders,
     read_recorded,
+    read_state,
     read_validation_records,
     run_datasets,
     run_key,
@@ -331,16 +333,18 @@ def _changed(path: Path, item: RunItem, stamp) -> str | None:  # noqa: ANN001
     """Why what is at ``path`` is not the item previewed; None when it is.
 
     The same file system object (``STAMP``) as at the token check and, for a
-    folder, the same files in it, all readable, and no link.
+    folder, the same files in it, all readable, its manifest and record too,
+    and no link. A save that reads fine but is damaged is still the item.
     """
     if stamp is None or _lstat(path, STAMP) != stamp:
         return CHANGED
     if item.kind != "state":
         return None
     tree = tree_bytes(path)
-    if tree.error:
-        return f"skipped: the item can't be read ({tree.error})"
-    if tree.linked:
+    leaves, problem = manifest_check(path)
+    if problem := tree.error or problem or read_state(path)[1]:
+        return f"skipped: the item can't be read ({problem})"
+    if tree.linked or leaves:
         return "skipped: the item now holds a link"
     return None if tree.digest == item.digest else CHANGED
 

@@ -1519,6 +1519,42 @@ def test_storage_single_weight_replaced_during_unlink_retry_stays(client, mgr, t
     assert (body["results"][0]["deleted"], body["bytes_freed"]) == (True, 100)  # the previewed one
 
 
+@pytest.mark.parametrize("record", ["manifest.json", "training_state.json"])
+@pytest.mark.parametrize("when", ["before the move", "after the move"])
+def test_storage_manifest_read_error_after_token_check_keeps_state(client, mgr, tmp_path, monkeypatch, record, when):
+    from app.engine.components.checkpoints import MANIFEST_NAME
+
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    state = run / "checkpoint-000100"
+    (state / MANIFEST_NAME).write_text(json.dumps({"files": {}}))
+    name = MANIFEST_NAME if record == "manifest.json" else record
+    before = _listing(state)
+    plan = _preview(client, _rid(job), PICK, names=[state.name])
+    real_token, real_read, armed = service._token, Path.read_text, []
+
+    def read_text(self, *args, **kwargs):
+        there = self.parent.name == state.name if when == "before the move" else "removing-" in self.parent.name
+        if armed and self.name == name and there:
+            raise OSError(5, "I/O error", str(self))
+        return real_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(service, "_token", lambda *args: (real_token(*args), armed.append(True))[0])
+    monkeypatch.setattr(Path, "read_text", read_text)
+    body = _apply(client, _rid(job), PICK, plan, names=[state.name]).json()
+    assert body["results"][0]["deleted"] is False and "I/O error" in body["results"][0]["error"]
+    assert _listing(state) == before
+
+
+def test_storage_damaged_save_that_reads_fine_is_deleted(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path)
+    run = _fixture_e(tmp_path)
+    plan = _preview(client, _rid(job), PICK, names=["checkpoint-000200"])
+    body = _apply(client, _rid(job), PICK, plan, names=["checkpoint-000200"]).json()
+    assert body["results"][0]["deleted"] is True, body
+    assert not (run / "checkpoint-000200").exists()
+
+
 def test_storage_first_staged_expert_edited_during_second_move_keeps_pair(client, mgr, tmp_path, monkeypatch):
     job = _job(mgr, tmp_path)
     run = _pair_run(tmp_path)

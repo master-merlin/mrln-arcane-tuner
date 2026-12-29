@@ -4,7 +4,6 @@ import { HttpClientTestingModule, HttpTestingController, provideHttpClientTestin
 import { transientErrorInterceptor } from '../interceptors/transient-error.interceptor';
 import { StorageService, type BatchStep, type CleanupResult } from './storage.service';
 import { RuntimeConfigService } from './runtime-config.service';
-import { run } from '../../testing/checkpoint-runs';
 import { ToastService } from './toast';
 
 const RESULT: CleanupResult = {
@@ -49,38 +48,6 @@ describe('StorageService', () => {
         expect(req.request.params.get('dataset')).toBe('my ds');
         expect(req.request.params.get('sizes')).toBe('true');
         req.flush([]);
-    });
-
-    describe('the kept list', () => {
-        const list = (dataset?: string) => {
-            svc.listRuns(dataset).subscribe({ error: () => undefined });
-            return http.expectOne(r => r.url === '/api/storage/runs' && r.params.get('dataset') === (dataset ?? null));
-        };
-
-        it('is the last answer, for its own dataset only', () => {
-            expect(svc.keptRuns('ds1')).toBeNull();
-            list('ds1').flush([run('J1')]);
-            expect(svc.keptRuns('ds1')).toEqual([run('J1')]);
-            expect(svc.keptRuns('ds2')).toBeNull();
-            expect(svc.keptRuns()).toBeNull();
-            list().flush([run('J3')]);
-            expect(svc.keptRuns()).toEqual([run('J3')]);
-            expect(svc.keptRuns('ds1')).toBeNull();
-        });
-
-        it('an older answer never replaces a newer one', () => {
-            const old = list('ds1');
-            const newer = list('ds1');
-            newer.flush([run('J3')]);
-            old.flush([run('J1')]);
-            expect(svc.keptRuns('ds1')).toEqual([run('J3')]);
-        });
-
-        it('a failed list leaves the kept one', () => {
-            list('ds1').flush([run('J1')]);
-            list('ds1').flush({ detail: 'busy' }, { status: 503, statusText: 'Busy' });
-            expect(svc.keptRuns('ds1')).toEqual([run('J1')]);
-        });
     });
 
     it('gets a run by run id, encoded', () => {

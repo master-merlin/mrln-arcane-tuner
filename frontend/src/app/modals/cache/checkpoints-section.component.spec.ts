@@ -31,14 +31,14 @@ const J2 = run('J2', { blocked: 'job J2 is pending', bytes: 3000 });
 const J3 = run('J3', { bytes: 1100 });
 
 let storage: {
-    listRuns: ReturnType<typeof vi.fn>; keptRuns: ReturnType<typeof vi.fn>; getRun: ReturnType<typeof vi.fn>; cleanupRun: ReturnType<typeof vi.fn>;
+    listRuns: ReturnType<typeof vi.fn>; getRun: ReturnType<typeof vi.fn>; cleanupRun: ReturnType<typeof vi.fn>;
     applyBatch: ReturnType<typeof vi.fn>; dismissBatch: ReturnType<typeof vi.fn>;
     batch: ReturnType<typeof signal<StorageBatch | null>>;
 };
 let toast: { success: ReturnType<typeof vi.fn>; error: ReturnType<typeof vi.fn>; info: ReturnType<typeof vi.fn> };
 type Fixture = ComponentFixture<CheckpointsSectionComponent>;
 
-function build(inputs: { datasetName?: string; expandedRuns?: string[]; selectedItems?: string[] } = {}): Fixture {
+function build(inputs: { datasetName?: string; expandedRuns?: string[]; selectedItems?: string[]; keptRuns?: StorageRun[] } = {}): Fixture {
     const fixture = TestBed.createComponent(CheckpointsSectionComponent);
     for (const [name, value] of Object.entries(inputs)) fixture.componentRef.setInput(name, value);
     fixture.detectChanges();
@@ -104,7 +104,6 @@ const refusal = (detailText: string, status = 409) =>
 beforeEach(() => {
     storage = {
         listRuns: vi.fn().mockReturnValue(of([run('J1'), J2])),
-        keptRuns: vi.fn().mockReturnValue(null),
         getRun: vi.fn((id: string) => of(detail(id))),
         cleanupRun: vi.fn((id: string, body: CleanupRequest) => of(plan(id, body))),
         applyBatch: vi.fn().mockReturnValue(true),
@@ -600,23 +599,47 @@ describe('CheckpointsSectionComponent — across the confirm', () => {
 
     const titles = (fixture: Fixture) => cards(fixture).map(c => text(c.querySelector('.cp-title')));
 
-    it('shows the kept list of its dataset at once, then the newer answer', () => {
+    it('a confirm keeps the list for the section built after it, until the newer answer', () => {
+        const first = setup();
+        pressIn(first, 'J1_dev', '[data-action="delete-all"]');
+        first.destroy();
+        TestBed.inject(OverlayStore).closeModal();
+        const kept = modalData()['keptRuns'] as StorageRun[];
+        expect(kept.map(r => r.run_id)).toEqual(['J1', 'J2']);
         const list = new Subject<StorageRun[]>();
-        storage.keptRuns.mockReturnValue([run('J1')]);
         storage.listRuns.mockReturnValue(list);
-        const fixture = setup({ datasetName: 'ds1' });
-        expect(storage.keptRuns).toHaveBeenCalledWith('ds1');
-        expect(titles(fixture)).toEqual(['J1_dev']);
-        expect(storage.listRuns).toHaveBeenCalledTimes(1);
+        const second = build({ keptRuns: kept });
+        expect(titles(second)).toEqual(['J1_dev', 'J2_dev']);
         list.next([J3]);
+        second.detectChanges();
+        expect(titles(second)).toEqual(['J3_dev']);
+        expect(modalData()['keptRuns']).toBeUndefined();
+    });
+
+    it('Clear all and Delete all wait for the fresh list', () => {
+        const list = new Subject<StorageRun[]>();
+        storage.listRuns.mockReturnValue(list);
+        const fixture = setup({ keptRuns: [run('J1')] });
+        const deleteAll = () => card(fixture, 'J1_dev').querySelector('[data-action="delete-all"]') as HTMLButtonElement;
+        expect([find(fixture, 'clear-all')!.disabled, deleteAll().disabled]).toEqual([true, true]);
+        expect(text(fixture.nativeElement.querySelector('.modal-foot'))).toContain('Refreshing');
+        list.next([run('J1')]);
         fixture.detectChanges();
-        expect(titles(fixture)).toEqual(['J3_dev']);
+        expect([find(fixture, 'clear-all')!.disabled, deleteAll().disabled]).toEqual([false, false]);
+        expect(all(fixture)).not.toContain('Refreshing');
+    });
+
+    it('a list kept from before a batch that ended is not shown', () => {
+        storage.listRuns.mockReturnValue(new Subject<StorageRun[]>());
+        storage.batch.set({ running: false, total: 1, done: 1, outcomes: [] });
+        const fixture = setup({ keptRuns: [run('J1')] });
+        expect(titles(fixture)).toEqual([]);
+        expect(all(fixture)).toContain('Loading runs');
     });
 
     it('with a kept list nothing is fetched while the batch runs, and everything once at its end', () => {
-        storage.keptRuns.mockReturnValue([run('J1'), J2]);
         storage.batch.set({ running: true, total: 1, done: 0, outcomes: [] });
-        const fixture = setup({ expandedRuns: ['J1'], selectedItems: [`J1/${OLD}`, `J1/${NEW}`] });
+        const fixture = setup({ expandedRuns: ['J1'], selectedItems: [`J1/${OLD}`, `J1/${NEW}`], keptRuns: [run('J1'), J2] });
         expect(titles(fixture)).toEqual(['J1_dev', 'J2_dev']);
         expect(storage.listRuns).not.toHaveBeenCalled();
         expect(storage.getRun).not.toHaveBeenCalled();
@@ -628,9 +651,8 @@ describe('CheckpointsSectionComponent — across the confirm', () => {
     });
 
     it('a card opened while the batch runs leaves the other selections alone', () => {
-        storage.keptRuns.mockReturnValue([run('J1'), J3]);
         storage.batch.set({ running: true, total: 1, done: 0, outcomes: [] });
-        const fixture = setup({ selectedItems: [`J1/${OLD}`] });
+        const fixture = setup({ selectedItems: [`J1/${OLD}`], keptRuns: [run('J1'), J3] });
         toggle(fixture, 'J3_dev');
         expect(text(card(fixture, 'J3_dev'))).toContain(OLD);
         storage.listRuns.mockReturnValue(of([run('J1'), J3]));

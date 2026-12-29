@@ -1,6 +1,6 @@
 import { Injectable, inject, signal } from '@angular/core';
 import { HttpClient, HttpParams } from '@angular/common/http';
-import { Observable, catchError, concatMap, defer, from, map, of, retry, tap, throwError, timer } from 'rxjs';
+import { Observable, catchError, concatMap, defer, from, map, of, retry, throwError, timer } from 'rxjs';
 import { formatBytes } from '../shared/format-bytes';
 import { plural } from '../shared/plural';
 import { RuntimeConfigService } from './runtime-config.service';
@@ -194,26 +194,11 @@ export class StorageService {
     readonly latentPurged = signal<{ dataset: string } | null>(null);
     readonly batch = signal<StorageBatch | null>(null);
 
-    /** The newest list asked for, once it answered. */
-    private kept: { dataset: string; runs: StorageRun[] } | null = null;
-    private lists = 0;
-
-    /** The runs with their sizes, only those trained on `dataset` when given; `keptRuns` keeps the answer. */
+    /** The runs with their sizes, only those trained on `dataset` when given. */
     listRuns(dataset?: string): Observable<StorageRun[]> {
         let params = new HttpParams().set('sizes', true);
         if (dataset) params = params.set('dataset', dataset);
-        const turn = ++this.lists;
-        return this.http.get<StorageRun[]>(this.baseUrl, { params }).pipe(
-            // A list asked for since is newer than this answer.
-            tap(runs => {
-                if (turn === this.lists) this.kept = { dataset: dataset ?? '', runs };
-            }),
-        );
-    }
-
-    /** The last list, when it is `dataset`'s: a section built again shows it while the next one loads. */
-    keptRuns(dataset?: string): StorageRun[] | null {
-        return this.kept?.dataset === (dataset ?? '') ? this.kept.runs : null;
+        return this.http.get<StorageRun[]>(this.baseUrl, { params });
     }
 
     getRun(runId: string): Observable<StorageRunDetail> {

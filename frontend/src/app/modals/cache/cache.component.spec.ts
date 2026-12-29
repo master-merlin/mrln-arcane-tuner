@@ -5,7 +5,7 @@
  * (latent-cache-section.component.spec.ts).
  */
 import { TestBed } from '@angular/core/testing';
-import { of } from 'rxjs';
+import { Observable, Subject, of } from 'rxjs';
 import { CacheModalComponent } from './cache.component';
 import { OverlayStore } from '../../state/overlay.store';
 import { DatasetService } from '../../services/dataset';
@@ -28,7 +28,6 @@ function setup(data: Record<string, unknown>) {
                 provide: StorageService,
                 useValue: {
                     listRuns: vi.fn().mockReturnValue(of([])),
-                    keptRuns: () => null,
                     getRun: vi.fn(),
                     cleanupRun: vi.fn(),
                     batch: () => null,
@@ -91,10 +90,10 @@ describe('CacheModalComponent — the checkpoints section state', () => {
     };
     const box = (el: HTMLElement) => el.querySelector('app-checkpoints-section input[type="checkbox"]') as HTMLInputElement | null;
 
-    function open(data: Record<string, unknown>) {
+    function open(data: Record<string, unknown>, list: Observable<unknown> = of([run])) {
         const fixture = setup({});
         const storage = TestBed.inject(StorageService) as unknown as Record<string, ReturnType<typeof vi.fn>>;
-        storage['listRuns'].mockReturnValue(of([run]));
+        storage['listRuns'].mockReturnValue(list);
         storage['getRun'].mockReturnValue(of({ ...run, items: [item], presets: [] }));
         fixture.destroy();
         const overlay = TestBed.inject(OverlayStore);
@@ -108,6 +107,21 @@ describe('CacheModalComponent — the checkpoints section state', () => {
     it('passes expandedRuns and selectedItems from the modal data', () => {
         const fixture = open({ expandedRuns: ['J1'], selectedItems: ['J1/checkpoint-000100'] });
         expect(box(fixture.nativeElement)?.checked).toBe(true);
+    });
+
+    it('passes the list kept over a confirm, and a modal opened anew has none', () => {
+        const names = (el: HTMLElement) => Array.from(el.querySelectorAll('.cp-title')).map(t => t.textContent?.trim());
+        const pending = new Subject<never>();
+        const kept = open({ keptRuns: [run] }, pending);
+        expect(names(kept.nativeElement)).toEqual(['J1_dev']);
+        kept.destroy();
+        const overlay = TestBed.inject(OverlayStore);
+        overlay.closeModal();
+        overlay.openModal('cache', { section: 'checkpoints' });
+        const anew = TestBed.createComponent(CacheModalComponent);
+        anew.detectChanges();
+        expect(names(anew.nativeElement)).toEqual([]);
+        expect(anew.nativeElement.textContent).toContain('Loading runs');
     });
 
     it('a selection undone stays undone after a visit to the other tab', () => {

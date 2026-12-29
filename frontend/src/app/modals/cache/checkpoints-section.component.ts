@@ -43,8 +43,8 @@ type Answer = { planned: PlannedRun } | { skipped: SkippedRun; stale: boolean };
  * Every delete asks the server for a dry run first and applies only from the
  * confirm, with that dry run's names and token. The confirm modal destroys
  * this component and builds a new one when it closes: the expanded cards and
- * the selection are kept in the modal data, the list and the confirmed
- * deletes in `StorageService` (`keptRuns`, `batch`).
+ * the selection are kept in the modal data, and so is the list until the next
+ * one answers; the confirmed deletes run in `StorageService.batch`.
  *
  * An answer changes the screen only while it is the newest of its kind: the
  * list and an action's dry runs drop their predecessor, each run's detail
@@ -73,7 +73,7 @@ type Answer = { planned: PlannedRun } | { skipped: SkippedRun; stale: boolean };
                     <app-checkpoint-run-card
                         [run]="r" [tone]="tone(i)" [detail]="details().get(r.run_id) ?? null"
                         [detailError]="detailErrors().get(r.run_id) ?? null" [expanded]="expanded().has(r.run_id)"
-                        [selected]="selected()" [busy]="busy()"
+                        [selected]="selected()" [busy]="busy()" [refreshing]="refreshing()"
                         [preview]="preview()?.runId === r.run_id ? preview() : null"
                         (toggled)="toggle(r)" (retry)="loadDetail(r.run_id)" (deleteAll)="deleteRun(r)"
                         (deleteRow)="deleteRow(r, $event)" (rowSelect)="select(r, $event.row, $event.on)"
@@ -100,12 +100,15 @@ type Answer = { planned: PlannedRun } | { skipped: SkippedRun; stale: boolean };
         }
 
         <div class="modal-foot">
-            @if (clearable().length) {
-                <button class="btn danger-out" type="button" data-action="clear-all" style="margin-right: auto;"
-                        [disabled]="busy()" (click)="clearAll()">
-                    <app-ico name="Trash2" [size]="13"/> Clear all checkpoints
-                </button>
-            }
+            <div class="cp-all">
+                @if (clearable().length) {
+                    <button class="btn danger-out" type="button" data-action="clear-all"
+                            [disabled]="busy() || refreshing()" (click)="clearAll()">
+                        <app-ico name="Trash2" [size]="13"/> Clear all checkpoints
+                    </button>
+                }
+                @if (refreshing() && !busy()) { <span class="ca-sub" role="status">Refreshing…</span> }
+            </div>
             @if (selection().count) {
                 <span class="mono ca-sub cp-count">{{ selection().count }} selected · {{ selection().size }}</span>
                 <button class="btn danger-out" type="button" data-action="delete-selected"
@@ -120,6 +123,7 @@ type Answer = { planned: PlannedRun } | { skipped: SkippedRun; stale: boolean };
         /* Sits between the modal-layer shell and .modal-body: keep the flex chain. */
         :host { display: contents; }
         .cp-retry { align-self: center; }
+        .cp-all { display: flex; align-items: center; gap: 10px; margin-right: auto; }
         .cp-count { align-self: center; }
         .cp-status {
             flex: none; max-height: 140px; overflow-y: auto; padding: 10px 22px; font-size: 12px;
@@ -135,6 +139,8 @@ export class CheckpointsSectionComponent implements OnInit {
     /** Run ids of the cards open, and item keys selected, before a confirm rebuilt the modal (modal data). */
     readonly expandedRuns = input<string[] | undefined>(undefined);
     readonly selectedItems = input<string[] | undefined>(undefined);
+    /** The list on screen when a confirm opened. */
+    readonly keptRuns = input<StorageRun[] | undefined>(undefined);
 
     protected overlay = inject(OverlayStore);
     private storage = inject(StorageService);
@@ -152,6 +158,10 @@ export class CheckpointsSectionComponent implements OnInit {
     /** The runs an action left alone when it opened no confirm. */
     private refused = signal<SkippedRun[]>([]);
 
+    /** A list answer is still to come. */
+    private listing = signal(false);
+    /** The list on screen may be out of date. */
+    protected refreshing = computed(() => this.listing() && this.runs() !== null);
     protected busy = computed(() => !!this.storage.batch()?.running);
     protected clearable = computed(() => this.withItems().filter(r => !r.blocked));
     protected segments = computed<BreakdownSegment[]>(() => (this.runs() ?? []).flatMap((r, i) =>
@@ -192,8 +202,6 @@ export class CheckpointsSectionComponent implements OnInit {
         (this.runs() ?? []).filter(r => r.exists && r.state_count + r.weights_count > 0));
 
     private lists = new Subject<void>();
-    /** A list answer is still to come. */
-    private listing = false;
     private detailQueue = new Subject<{ runId: string; turn: number }>();
     /** Each run whose detail is still to come, with the number of its newest request. */
     private waiting = new Map<string, number>();
@@ -231,9 +239,10 @@ export class CheckpointsSectionComponent implements OnInit {
     ngOnInit(): void {
         this.expanded.set(new Set(this.expandedRuns() ?? []));
         this.selected.set(new Set(this.selectedItems() ?? []));
-        this.runs.set(this.storage.keptRuns(this.datasetName()));
+        // A batch that has ended made the kept list wrong (every action forgets the batch before it).
+        this.runs.set((this.seenBatch?.running !== false && this.keptRuns()) || null);
         // The end of a running batch reloads: a scan before it would be thrown away.
-        if (this.runs() && this.busy()) this.listing = true;
+        if (this.runs() && this.busy()) this.listing.set(true);
         else this.reload();
     }
 
@@ -247,13 +256,14 @@ export class CheckpointsSectionComponent implements OnInit {
         this.detailErrors.set(new Map());
         this.listError.set(null);
         // Both before either answers: a selected item is dropped only by an answer.
-        this.listing = true;
+        this.listing.set(true);
         needed.forEach(runId => this.loadDetail(runId));
         this.lists.next();
     }
 
     private showList(runs: StorageRun[] | null, error: string | null): void {
-        this.listing = false;
+        this.listing.set(false);
+        if (this.keptRuns()) this.overlay.patchModalData({ keptRuns: undefined });
         this.runs.set(runs);
         this.listError.set(error);
         this.settle();
@@ -291,7 +301,7 @@ export class CheckpointsSectionComponent implements OnInit {
     /** Drop every selected item the newest answers no longer let go; one whose detail is to come, or can be asked again, waits. */
     private settle(): void {
         const runs = this.runs();
-        if (this.listing || !runs || !this.selected().size) return;
+        if (this.listing() || !runs || !this.selected().size) return;
         this.setSelected([...reconcile(this.selected(), runs, this.details(), new Set([...this.waiting.keys(), ...this.unread]))]);
     }
 
@@ -429,6 +439,7 @@ export class CheckpointsSectionComponent implements OnInit {
                 ...body, dry_run: false, confirm_delete: plan.delete.map(d => d.name), plan_token: plan.plan_token,
             },
         }));
+        this.overlay.patchModalData({ keptRuns: this.runs() ?? undefined });
         this.overlay.openModal('confirm', {
             title: 'Delete checkpoints?',
             message: confirmText(plans, skipped),

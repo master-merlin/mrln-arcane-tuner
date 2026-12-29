@@ -55,7 +55,7 @@ const EVERY_N_MAX = 1000;
                         @if (blocked()) { <span class="chip warning">in use</span> }
                         <span class="mono ca-sub cp-size">{{ size(run().bytes) }}</span>
                         <button class="btn sm danger-out" type="button" data-action="delete-all"
-                                [disabled]="off() || !hasItems()" (click)="deleteAll.emit()">
+                                [disabled]="off() || refreshing() || !hasItems()" (click)="deleteAll.emit()">
                             <app-ico name="Trash2" [size]="12"/> Delete all
                         </button>
                     } @else {
@@ -218,6 +218,8 @@ export class CheckpointRunCardComponent {
     /** Selected item keys (`itemKey`), of every run. */
     readonly selected = input<ReadonlySet<string>>(new Set<string>());
     readonly busy = input(false);
+    /** A newer list is on its way: deleting everything waits for what it holds. */
+    readonly refreshing = input(false);
     /** This run's preset with its dry run's answer, while it is shown. */
     readonly preview = input<PlannedRun | null>(null);
 

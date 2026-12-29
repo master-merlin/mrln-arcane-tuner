@@ -1,4 +1,5 @@
 import { ChangeDetectionStrategy, Component, computed, inject, signal } from '@angular/core';
+import type { StorageRun } from '../../services/storage.service';
 import { OverlayStore } from '../../state/overlay.store';
 import { TabsComponent, type TabItem } from '../../ui/tabs/tabs.component';
 import { CheckpointsSectionComponent } from './checkpoints-section.component';
@@ -13,6 +14,8 @@ interface StorageModalData {
     /** The checkpoints section: run ids of its open cards, keys of its selected items. */
     expandedRuns?: string[];
     selectedItems?: string[];
+    /** Its list, from a confirm's opening until the next answer. */
+    keptRuns?: StorageRun[];
     /** The dataset picked in the latent section of the global modal. */
     latentDataset?: string;
 }
@@ -51,7 +54,7 @@ export const SECTIONS: readonly TabItem<StorageSectionId>[] = [
             }
             @case ('checkpoints') {
                 <app-checkpoints-section [datasetName]="data.datasetName" [expandedRuns]="data.expandedRuns"
-                                         [selectedItems]="data.selectedItems"/>
+                                         [selectedItems]="data.selectedItems" [keptRuns]="data.keptRuns"/>
             }
         }
     `,

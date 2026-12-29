@@ -1039,6 +1039,26 @@ def test_recorded_prefixes_reach_the_row_detail_and_apply(client, mgr, tmp_path,
     assert sorted(p.name for p in run.iterdir()) == []
 
 
+def test_storage_weights_outlive_the_last_state_that_named_them(client, mgr, tmp_path, monkeypatch):
+    """The job moved to another name: once the last state that recorded the
+    old one is deleted, the weights beside it are still listed and counted."""
+    job = _job(mgr, tmp_path, lora="run2")
+    run = tmp_path / RUN
+    _state(run, 100)
+    _trained(run / "checkpoint-000100", "run1")
+    for name in (HIGH, LOW):
+        (run / name).write_bytes(b"x" * 100)
+    (run / "other_000100.safetensors").write_bytes(b"x" * 100)
+    _rows(monkeypatch, _row_of(job, output_dir=str(run)))
+    rid = run_id_of(run_key(str(run)))
+    plan = _preview(client, rid, PICK, names=["checkpoint-000100"])
+    assert _apply(client, rid, PICK, plan, names=["checkpoint-000100"]).status_code == 200
+    detail = client.get(f"/api/storage/runs/{rid}").json()
+    assert ({i["name"] for i in detail["items"]}, detail["bytes"]) == ({HIGH, LOW}, 200)
+    rows = client.get("/api/storage/runs", params={"sizes": "true"}).json()
+    assert next(r for r in rows if r["run_id"] == rid)["bytes"] == 200
+
+
 TRAINER_FOLDERS = ("lora_sdxl_base_1.0", "untitled_sdxl_base_1.0")
 
 

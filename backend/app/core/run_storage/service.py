@@ -29,6 +29,7 @@ from app.core.run_storage.inventory import (
     ValidationHistory,
     Weights,
     classify,
+    folder_prefixes,
     is_link,
     items_of,
     list_run_folder,
@@ -84,8 +85,8 @@ def _with_problems(items: list[RunItem], problems: dict[str, str]) -> list[RunIt
 def _inventory(run: RunFolder, path: Path | None, refs: list[JobRef], *, decide: bool = True) -> Inventory:
     """Items, protection, history and scores of a contained folder.
 
-    The prefixes come from the run's jobs and from what its saves recorded,
-    one set for the row, the detail and the apply alike. A state folder whose
+    The prefixes come from the run's jobs, its folder's name and what its saves
+    recorded, one set for the row, the detail and the apply alike. A state folder whose
     resume check hit a lock is kept with that problem under every preset.
     Without ``decide`` no payload is read and nothing is sized, protected or
     scored: such an inventory is for display, never for a delete.
@@ -97,7 +98,7 @@ def _inventory(run: RunFolder, path: Path | None, refs: list[JobRef], *, decide:
     # weights are classified by every prefix.
     entries = list_run_folder(path)
     recorded = read_recorded(path, items_of(entries, (), sizes=False))
-    prefixes = run_prefixes(run, recorded.prefixes)
+    prefixes = run_prefixes(run, recorded.prefixes | folder_prefixes(run))
     items = _with_problems(items_of(entries, prefixes, sizes=decide), recorded.problems)
     protected = protected_folders(path, items, refs) if decide else {}
     items = _with_problems(items, {name: why for name, why in protected.items() if why != RESUME})

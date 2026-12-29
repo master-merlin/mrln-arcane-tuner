@@ -22,6 +22,7 @@ from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
+from app.core.naming import model_part_from_definition_id
 from app.core.run_storage.cleanup import original_name
 from app.core.run_storage.planner import RunItem
 from app.engine.components import run_history
@@ -218,6 +219,19 @@ def run_prefixes(run: RunFolder, recorded: Collection[str] = ()) -> set[str]:
             m = _LORA_FILE_RE.match(os.path.basename(path))
             if m and run_key(os.path.dirname(anchored(path))) == here:
                 out.add(m.group(1))
+    return out
+
+
+def folder_prefixes(run: RunFolder) -> set[str]:
+    """The LoRA name in the folder's own name, ``{lora_name}_{model}``, for each
+    model of its jobs: a job renamed since keeps its old weights even when no
+    save that recorded the old name is left."""
+    out = set()
+    for job in run.jobs:
+        model = model_part_from_definition_id(str(job.config.get("definition_id") or ""))
+        lora = run.run_name.removesuffix(f"_{model}") if model else ""
+        if lora and lora != run.run_name:
+            out.add(lora)
     return out
 
 

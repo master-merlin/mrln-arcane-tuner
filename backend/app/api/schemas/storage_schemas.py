@@ -9,7 +9,9 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, RootModel, model_validator
 
-from app.core.run_storage.planner import EVERY_N_MAX, EVERY_N_MIN
+from app.core.run_storage.planner import EVERY_N_MAX, EVERY_N_MIN, SELECTED
+
+NAMES_MAX = 10000
 
 PresetId = Literal[
     "keep_last",
@@ -22,8 +24,10 @@ PresetId = Literal[
 
 
 class CleanupRequest(BaseModel):
-    preset: PresetId
+    preset: PresetId | Literal["delete_selected"]
     every_n: int | None = Field(None, ge=EVERY_N_MIN, le=EVERY_N_MAX)
+    # Item names of the run, never paths; only for ``delete_selected``.
+    names: list[str] | None = Field(None, min_length=1, max_length=NAMES_MAX)
     dry_run: bool = True
     confirm_delete: list[str] | None = None
     plan_token: str | None = None
@@ -34,6 +38,14 @@ class CleanupRequest(BaseModel):
             raise ValueError("every_n is required for keep_every_nth")
         if self.preset != "keep_every_nth" and self.every_n is not None:
             raise ValueError("every_n applies only to keep_every_nth")
+        return self
+
+    @model_validator(mode="after")
+    def _names_only_for_a_selection(self) -> CleanupRequest:
+        if self.preset == SELECTED and self.names is None:
+            raise ValueError("names is required for delete_selected")
+        if self.preset != SELECTED and self.names is not None:
+            raise ValueError("names applies only to delete_selected")
         return self
 
 
@@ -91,6 +103,7 @@ class StorageRunDetail(StorageRunRow):
 class CleanupDeleteItem(BaseModel):
     name: str
     bytes: int
+    resume: bool = False
 
 
 class CleanupKeptItem(BaseModel):

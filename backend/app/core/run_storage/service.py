@@ -16,6 +16,7 @@ import json
 import os
 import secrets
 import stat
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +46,7 @@ from app.core.run_storage.inventory import (
 )
 from app.core.run_storage.planner import (
     PRESETS,
+    SELECTED,
     CleanupPlan,
     PresetUnavailable,
     RunItem,
@@ -217,30 +219,43 @@ def _lstat(path: Path | None, fields: tuple[str, str]) -> tuple[int, int] | None
 
 
 def _token(
-    key: str, ident, preset: str, every_n: int | None, run_dir: Path | None, plan: CleanupPlan  # noqa: ANN001
+    key: str, ident, preset: str, every_n: int | None, run_dir: Path | None, plan: CleanupPlan,  # noqa: ANN001
+    resume: Collection[str],
 ) -> tuple[str, dict[str, tuple[int, int] | None]]:
-    """The plan's token, and each delete item's ``(st_ino, st_mtime_ns)`` it hashed."""
+    """The plan's token, and each delete item's ``(st_ino, st_mtime_ns)`` it hashed.
+
+    ``resume`` names the items a job would resume from; the token covers the
+    mark, so one that appears after the preview's warning voids it.
+    """
     parts: list[Any] = [key, ident, preset, every_n]
     stamps: dict[str, tuple[int, int] | None] = {}
     for item in sorted(plan.delete, key=lambda i: i.name):
         stamps[item.name] = _lstat(run_dir / item.name, STAMP) if run_dir is not None else None
-        parts.append((item.name, item.kind, item.bytes, stamps[item.name]))
+        parts.append((item.name, item.kind, item.bytes, stamps[item.name], item.name in resume))
     return hashlib.sha256(json.dumps(parts, default=list).encode()).hexdigest(), stamps
 
 
-def _plan(inv: Inventory, preset: str, every_n: int | None) -> CleanupPlan:
+def _plan(inv: Inventory, preset: str, every_n: int | None, names: Collection[str] | None) -> CleanupPlan:
+    if preset == SELECTED:
+        known = {i.name for i in inv.items}
+        gone = [n for n in names or () if n not in known]
+        if gone:
+            raise PlanChanged(f"not a checkpoint of this run any more: {gone[0]}; reload the list")
     if not inv.items:
         return CleanupPlan((), (), 0)
     if preset == "keep_best_validation" and inv.history is not None and inv.history.problem:
         raise PresetUnavailable(inv.history.problem)
-    return plan_cleanup(inv.items, preset, every_n=every_n, protected=inv.protected, scores=inv.scores)
+    return plan_cleanup(inv.items, preset, every_n=every_n, protected=inv.protected, scores=inv.scores,
+                        names=names)
 
 
-def _response(plan: CleanupPlan, dry_run: bool, blocked, token: str, results=None, freed=None) -> dict[str, Any]:  # noqa: ANN001
+def _response(
+    plan: CleanupPlan, dry_run: bool, blocked, token: str, resume: Collection[str], results=None, freed=None  # noqa: ANN001
+) -> dict[str, Any]:
     return {
         "dry_run": dry_run,
         "blocked": blocked,
-        "delete": [{"name": i.name, "bytes": i.bytes} for i in plan.delete],
+        "delete": [{"name": i.name, "bytes": i.bytes, "resume": i.name in resume} for i in plan.delete],
         "keep": [{"name": i.name, "reason": reason} for i, reason in plan.keep],
         "bytes_freed": plan.bytes_freed if freed is None else freed,
         "plan_token": token,
@@ -339,8 +354,9 @@ def cleanup_run(
     dry_run: bool = True,
     confirm_delete: list[str] | None = None,
     plan_token: str | None = None,
+    names: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Preview (``dry_run``) or apply a preset on the run ``run_id``."""
+    """Preview (``dry_run``) or apply a preset, or the selection ``names``, on the run ``run_id``."""
     from app.core.job_manager import JobConflictError
 
     refs = manager.storage_job_refs()
@@ -349,9 +365,11 @@ def cleanup_run(
     path, refusal = manager.contained_run_dir(run.run_dir, run.root)
     key, ident = run_key(run.run_dir), _lstat(path, IDENTITY)
     if dry_run:
-        plan = _plan(_inventory(run, path, refs), preset, every_n)
+        inv = _inventory(run, path, refs)
+        plan = _plan(inv, preset, every_n, names)
         blocked = refusal or _blocked(manager, run, refs, trainers)
-        return _response(plan, True, blocked, _token(key, ident, preset, every_n, path, plan)[0])
+        token = _token(key, ident, preset, every_n, path, plan, inv.protected)[0]
+        return _response(plan, True, blocked, token, inv.protected)
     if path is None:
         raise PlanChanged(refusal or "refused: the run folder cannot be resolved")
     with manager.hold_run_folder(run, trainers):
@@ -366,10 +384,10 @@ def cleanup_run(
         if reason:
             raise JobConflictError(reason)
         inv = _inventory(run, path, refs)
-        plan = _plan(inv, preset, every_n)
-        token, stamps = _token(key, ident, preset, every_n, path, plan)
-        names = {i.name for i in plan.delete}
-        if plan_token != token or confirm_delete is None or set(confirm_delete) != names:
+        plan = _plan(inv, preset, every_n, names)
+        token, stamps = _token(key, ident, preset, every_n, path, plan, inv.protected)
+        doomed = {i.name for i in plan.delete}
+        if plan_token != token or confirm_delete is None or set(confirm_delete) != doomed:
             raise PlanChanged("the run folder changed since the preview; preview again")
         results, freed, broken = [], 0, None
         weights = weights_pattern(inv.prefixes)
@@ -384,4 +402,4 @@ def cleanup_run(
             deleted, error = _delete_item(path, item, weights, stamps.get(item.name))
             results.append({"name": item.name, "deleted": deleted, "error": error})
             freed += item.bytes if deleted else 0
-    return _response(plan, False, None, token, results, freed)
+    return _response(plan, False, None, token, inv.protected, results, freed)

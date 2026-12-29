@@ -1058,3 +1058,135 @@ def test_an_unreadable_active_config_blocks_every_surface(client, mgr, tmp_path,
     assert "broken-job" in _preview(client, _rid(job), "keep_last")["blocked"]
     r = _apply(client, _rid(job), "keep_last", plan)
     assert r.status_code == 409 and "broken-job" in r.json()["detail"]
+
+
+PICK = "delete_selected"
+
+
+def test_storage_selection_preview_and_apply_delete_only_the_named_items(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    names = ["checkpoint-000100", "run1_000300.safetensors"]
+    before = _listing(tmp_path)
+    plan = _preview(client, _rid(job), PICK, names=names)
+    assert {d["name"] for d in plan["delete"]} == set(names)
+    assert plan["bytes_freed"] == 1100
+    assert _listing(tmp_path) == before
+    r = _apply(client, _rid(job), PICK, plan, names=names)
+    assert r.status_code == 200, r.text
+    assert r.json()["bytes_freed"] == 1100
+    assert [res["deleted"] for res in r.json()["results"]] == [True, True]
+    assert {p.name for p in run.iterdir()} == {
+        "checkpoint-000200", "checkpoint-000300", "checkpoint-000400", "checkpoint-000500",
+        "run1_000100.safetensors", "run1_000200.safetensors", "run1_000400.safetensors", "run1_000500.safetensors",
+    }
+
+
+@pytest.mark.parametrize("folder", [True, False])
+def test_storage_selection_of_a_missing_item_is_refused(client, mgr, tmp_path, folder):
+    job = _job(mgr, tmp_path)
+    if folder:
+        _fixture(tmp_path, FIX_B)
+    before = _listing(tmp_path)
+    url = f"/api/storage/runs/{_rid(job)}/cleanup"
+    for names in (["checkpoint-000999"], ["../x"], ["checkpoint-000999", "checkpoint-000100"]):
+        r = client.post(url, json={"preset": PICK, "names": names})
+        assert r.status_code == 409, (names, r.text)
+        assert names[0] in r.json()["detail"]
+    assert _listing(tmp_path) == before
+
+
+def test_storage_selection_never_deletes_a_held_item(client, mgr, tmp_path):
+    root = tmp_path / "outputs"
+    job = _job(mgr, root)
+    run = _fixture(root, [100, 300])
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "big.bin").write_bytes(b"x" * 5000)
+    make_link(LINK_DIR, run / "checkpoint-000200", outside)
+    names = ["checkpoint-000200", "checkpoint-000300"]
+    plan = _preview(client, _rid(job), PICK, names=names)
+    assert [d["name"] for d in plan["delete"]] == ["checkpoint-000300"]
+    assert {"name": "checkpoint-000200", "reason": "link"} in plan["keep"]
+    r = _apply(client, _rid(job), PICK, plan, names=names)
+    assert r.status_code == 200, r.text
+    assert not (run / "checkpoint-000300").exists()
+    assert os.path.lexists(run / "checkpoint-000200")
+    assert _listing(outside) == [("big.bin", 5000)]
+
+
+def test_storage_selection_marks_and_deletes_the_resume_state(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    rid = _rid(job)
+    other = _preview(client, rid, PICK, names=["checkpoint-000100"])
+    assert [d["resume"] for d in other["delete"]] == [False]
+    whole = _preview(client, rid, "delete_all")
+    assert [d["name"] for d in whole["delete"] if d["resume"]] == ["checkpoint-000500"]
+    plan = _preview(client, rid, PICK, names=["checkpoint-000500"])
+    assert [(d["name"], d["resume"]) for d in plan["delete"]] == [("checkpoint-000500", True)]
+    assert _apply(client, rid, PICK, plan, names=["checkpoint-000500"]).status_code == 200
+    assert not (run / "checkpoint-000500").exists()
+
+
+def test_storage_selection_apply_refuses_a_resume_target_set_after_the_preview(client, mgr, tmp_path, monkeypatch):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    other = _job(mgr, tmp_path, lora="run2")
+    names = ["checkpoint-000100"]
+    plan = _preview(client, _rid(job), PICK, names=names)
+    real_hold = mgr.hold_run_folder
+
+    def hold_after_a_resume_is_set(*args, **kwargs):
+        other.config["resume_from_checkpoint"] = str(run / "checkpoint-000100")
+        return real_hold(*args, **kwargs)
+
+    monkeypatch.setattr(mgr, "hold_run_folder", hold_after_a_resume_is_set)
+    r = _apply(client, _rid(job), PICK, plan, names=names)
+    assert r.status_code == 409, r.text
+    assert (run / "checkpoint-000100").is_dir()
+
+
+def test_storage_selection_apply_refuses_an_item_changed_since_the_preview(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    names = ["run1_000300.safetensors"]
+    plan = _preview(client, _rid(job), PICK, names=names)
+    _weights(run, 300, size=200)
+    assert _apply(client, _rid(job), PICK, plan, names=names).status_code == 409
+    assert (run / names[0]).stat().st_size == 200
+    plan = _preview(client, _rid(job), PICK, names=names)
+    _weights(run, 600)  # not selected: the plan of the selection is the same
+    assert _apply(client, _rid(job), PICK, plan, names=names).status_code == 200
+    assert not (run / names[0]).exists()
+
+
+def test_storage_selection_apply_checks_the_block(client, mgr, tmp_path):
+    done = _job(mgr, tmp_path)
+    _fixture(tmp_path, FIX_B)
+    names = ["checkpoint-000100"]
+    plan = _preview(client, _rid(done), PICK, names=names)
+    _job(mgr, tmp_path, status=JobStatus.PENDING)
+    before = _listing(tmp_path)
+    r = _apply(client, _rid(done), PICK, plan, names=names)
+    assert r.status_code == 409 and "pending" in r.json()["detail"]
+    assert _listing(tmp_path) == before
+
+
+def test_storage_selection_request_shape(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path)
+    _fixture(tmp_path, FIX_B)
+    url = f"/api/storage/runs/{_rid(job)}/cleanup"
+    for body in ({"preset": PICK}, {"preset": PICK, "names": []}, {"preset": "keep_last", "names": ["x"]},
+                 {"preset": PICK, "names": ["x"] * 10001}, {"preset": PICK, "names": ["x"], "every_n": 2}):
+        r = client.post(url, json=body)
+        assert r.status_code == 422 and r.json()["error_code"], (str(body)[:80], r.text[:200])
+    # Control: the same mode with a name of the run is accepted.
+    assert client.post(url, json={"preset": PICK, "names": ["checkpoint-000100"]}).status_code == 200
+
+
+def test_storage_detail_never_offers_the_selection_mode(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path)
+    _fixture(tmp_path, FIX_C, records=C_RECORDS)
+    ids = [p["id"] for p in client.get(f"/api/storage/runs/{_rid(job)}").json()["presets"]]
+    assert len(ids) == 6 and PICK not in ids

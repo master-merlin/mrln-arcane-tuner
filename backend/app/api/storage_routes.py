@@ -88,7 +88,7 @@ def _locked_apply(**kwargs) -> dict:
 
 @router.post("/storage/runs/{run_id}/cleanup", response_model=CleanupResult)
 async def cleanup_run(run_id: str, request: CleanupRequest):
-    """Preview (``dry_run``) or apply a retention preset to a run folder."""
+    """Preview (``dry_run``) or apply a retention preset, or a named selection, to a run folder."""
     fn = service.cleanup_run if request.dry_run else _locked_apply
     try:
         return await _run(
@@ -100,6 +100,7 @@ async def cleanup_run(run_id: str, request: CleanupRequest):
             dry_run=request.dry_run,
             confirm_delete=request.confirm_delete,
             plan_token=request.plan_token,
+            names=request.names,
         )
     except KeyError:
         raise HTTPException(status_code=404, detail="Run not found")

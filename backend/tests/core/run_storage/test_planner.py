@@ -5,6 +5,8 @@ computed by the planner under test.
 """
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from app.core.run_storage.planner import (
@@ -223,6 +225,49 @@ W = [
 ]
 W_PAIR_100 = {"run1_000100_high_noise.safetensors", "run1_000100_low_noise.safetensors"}
 W_STATES = {"checkpoint-000100", "checkpoint-000200"}
+
+
+def _left(item: RunItem) -> RunItem:
+    """The item under the name an interrupted removal left it."""
+    return replace(item, name=f".{item.name}.removing-0123456789ab")
+
+
+PAIR_FINAL = [_expert("final", "high"), _expert("final", "low")]
+
+
+@pytest.mark.parametrize("fragment", [
+    pytest.param([_left(PAIR_FINAL[1])], id="one-left"),
+    pytest.param([_left(PAIR_FINAL[0]), PAIR_FINAL[1]], id="one-moved"),
+    pytest.param([_left(i) for i in PAIR_FINAL], id="both-moved"),
+])
+def test_storage_plan_leftover_never_displaces_the_last_complete_save(fragment):
+    whole = [_expert("000100", "high"), _expert("000100", "low")]
+    kept = {i.name for i, _ in plan_cleanup(whole + fragment, "keep_last").keep}
+    assert W_PAIR_100 <= kept
+    assert preset_availability(whole + fragment, {})["keep_final"]
+    with pytest.raises(PresetUnavailable):
+        plan_cleanup(whole + fragment, "keep_final")
+    assert _names(plan_cleanup(whole + fragment, "delete_all").delete) == W_PAIR_100 | _names(fragment)
+
+
+def test_storage_plan_leftover_takes_no_place_among_the_steps():
+    items = [_weights(100), _weights(200), _left(_weights(300)), _weights(400), _left(_weights(500))]
+    kept = {i.name for i, _ in plan_cleanup(items, "keep_every_nth", every_n=2).keep}
+    assert {"run1_000200.safetensors", "run1_000400.safetensors"} <= kept and "run1_000100.safetensors" not in kept
+    best = plan_cleanup(items, "keep_best_validation", scores={500: Score(0.1, 500), 100: Score(0.2, 100)})
+    assert "run1_000100.safetensors" in {i.name for i, _ in best.keep}
+
+
+def test_storage_plan_leftover_of_a_step_saved_again_changes_nothing():
+    items = [_weights(100), *PAIR_FINAL, _left(PAIR_FINAL[0])]
+    plan = plan_cleanup(items, "keep_final")
+    assert _names(PAIR_FINAL) <= {i.name for i, _ in plan.keep}
+    assert _names(plan.delete) == {"run1_000100.safetensors"}
+
+
+@pytest.mark.parametrize("preset,every_n", [("keep_last", None), ("keep_every_nth", 2)])
+def test_storage_plan_only_leftovers_are_not_deleted_by_a_keeping_preset(preset, every_n):
+    assert plan_cleanup([_left(i) for i in PAIR_FINAL] + [_left(_weights(100))], preset, every_n=every_n).delete == ()
 
 
 @pytest.mark.parametrize("preset,every_n,names,freed", [

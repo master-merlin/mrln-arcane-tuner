@@ -1,11 +1,11 @@
 import { ChangeDetectionStrategy, Component, computed, input, output, signal } from '@angular/core';
 import { IcoComponent } from '../../icons/ico.component';
-import type {
-    CleanupResult, StoragePresetId, StorageRun, StorageRunDetail,
-} from '../../services/storage.service';
+import type { StoragePresetId, StorageRun, StorageRunDetail } from '../../services/storage.service';
 import { formatBytes } from '../../shared/format-bytes';
-import { groupItems, itemKey, keptForAReason, type StepRow } from './checkpoint-cleanup';
+import { plural } from '../../shared/plural';
+import { groupItems, itemKey, keptForAReason, type PlannedRun, type StepRow } from './checkpoint-cleanup';
 import { toneColor } from './storage-breakdown.component';
+import { STORAGE_STYLES } from './storage-styles';
 
 const PRESET_LABELS: Record<StoragePresetId, string> = {
     keep_last: 'Keep only the last checkpoint',
@@ -33,7 +33,7 @@ const EVERY_N_MAX = 1000;
     imports: [IcoComponent],
     changeDetection: ChangeDetectionStrategy.OnPush,
     template: `
-        <div class="card ca-model">
+        <div class="card">
             <div class="card-head">
                 @if (run().exists) {
                     <button class="cp-toggle" type="button" data-action="toggle"
@@ -87,8 +87,8 @@ const EVERY_N_MAX = 1000;
                                 @for (p of presets(); track p.id) {
                                     <button class="btn sm" type="button" [attr.data-preset]="p.id"
                                             [disabled]="off() || !p.available" [attr.title]="p.reason"
-                                            [attr.aria-pressed]="!!preview() && asked() === p.id"
-                                            (click)="ask(p.id)">{{ label(p.id) }}</button>
+                                            [attr.aria-pressed]="preview()?.body.preset === p.id"
+                                            (click)="presetPreview.emit({ preset: p.id, everyN: p.id === 'keep_every_nth' ? everyN() : null })">{{ label(p.id) }}</button>
                                     @if (p.id === 'keep_every_nth') {
                                         <label class="ca-sub">N
                                             <input class="input cp-n" type="number" min="2" max="1000" [disabled]="off()"
@@ -97,7 +97,7 @@ const EVERY_N_MAX = 1000;
                                     }
                                 }
                             </div>
-                            @if (preview(); as p) {
+                            @if (preview()?.plan; as p) {
                                 <div class="cp-preview">
                                     @if (p.blocked) {
                                         <div class="cp-warn">{{ p.blocked }}</div>
@@ -105,7 +105,7 @@ const EVERY_N_MAX = 1000;
                                         <div>Nothing to delete with this preset.</div>
                                     } @else {
                                         <div class="cp-preview-line">
-                                            <span>Deletes {{ p.delete.length }} item{{ p.delete.length === 1 ? '' : 's' }}. Frees {{ size(p.bytes_freed) }}</span>
+                                            <span>Deletes {{ plural(p.delete.length, 'item') }}. Frees {{ size(p.bytes_freed) }}</span>
                                             <button class="btn sm danger-out" type="button" data-action="apply"
                                                     [disabled]="off()" (click)="presetApply.emit()">
                                                 <app-ico name="Trash2" [size]="12"/> Delete
@@ -137,7 +137,7 @@ const EVERY_N_MAX = 1000;
                                         @if (r.held) {
                                             <span class="cp-nobox"></span>
                                         } @else {
-                                            <input class="cp-box" type="checkbox" [checked]="isSelected(r)" [disabled]="off()"
+                                            <input type="checkbox" [checked]="isSelected(r)" [disabled]="off()"
                                                    [attr.aria-label]="'Select ' + r.names.join(', ')"
                                                    (change)="rowSelect.emit({ row: r, on: $any($event.target).checked })">
                                         }
@@ -166,20 +166,10 @@ const EVERY_N_MAX = 1000;
             }
         </div>
     `,
-    styles: [`
+    styles: [STORAGE_STYLES, `
         :host { display: block; }
-        .card { margin-bottom: 14px; }
         .card-head { gap: 12px; }
-        .ca-sub { font-size: 11px; }
-        .ca-legend-dot { width: 8px; height: 8px; border-radius: 2px; display: inline-block; flex-shrink: 0; }
-        .ca-head-right { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
-        .ca-versions { display: flex; flex-direction: column; gap: 12px; }
-        .ca-version { border-left: 2px solid var(--color-border-default); padding-left: 12px; }
-        .ca-version-head { display: flex; align-items: center; gap: 10px; margin-bottom: 7px; }
-        .ca-ver-tag {
-            font-size: 10px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase;
-            color: var(--color-brand-light); font-family: var(--font-mono);
-        }
+        .ca-head-right { flex-shrink: 0; }
         .cp-toggle {
             display: flex; align-items: center; gap: 7px; flex: 1; min-width: 0; padding: 0; border: 0;
             background: none; color: var(--color-text-secondary); font: 600 12px var(--font-mono); text-align: left;
@@ -202,9 +192,8 @@ const EVERY_N_MAX = 1000;
         .cp-preview-line { display: flex; align-items: center; gap: 10px; }
         .cp-item { display: flex; align-items: center; gap: 10px; padding: 4px 0; font-size: 12px; }
         .cp-item + .cp-item { border-top: 1px solid var(--color-border-subtle); }
-        .cp-box, .cp-nobox { width: 15px; height: 15px; flex-shrink: 0; }
-        .cp-box { accent-color: var(--color-brand); cursor: pointer; }
-        .cp-box:disabled { cursor: not-allowed; }
+        /* As wide as a checkbox, so the names line up. */
+        .cp-nobox { width: 1rem; height: 1rem; flex-shrink: 0; }
         .cp-name { display: flex; flex-direction: column; min-width: 0; overflow-wrap: anywhere; }
         .cp-kind { color: var(--color-text-muted); white-space: nowrap; }
         .cp-why { white-space: normal; overflow-wrap: anywhere; }
@@ -221,7 +210,8 @@ export class CheckpointRunCardComponent {
     /** Selected item keys (`itemKey`), of every run. */
     readonly selected = input<ReadonlySet<string>>(new Set<string>());
     readonly busy = input(false);
-    readonly preview = input<CleanupResult | null>(null);
+    /** This run's preset with its dry run's answer, while it is shown. */
+    readonly preview = input<PlannedRun | null>(null);
 
     // Not `toggle` and `select`: those are DOM events too, and the number
     // field's native `select` would reach the listener.
@@ -235,8 +225,6 @@ export class CheckpointRunCardComponent {
     readonly retry = output<void>();
 
     protected everyN = signal(EVERY_N_MIN);
-    /** The preset whose preview is shown. */
-    protected asked = signal<StoragePresetId | null>(null);
 
     protected blocked = computed(() => this.run().blocked ?? this.detail()?.blocked ?? null);
     protected off = computed(() => this.busy() || !!this.blocked());
@@ -248,15 +236,12 @@ export class CheckpointRunCardComponent {
     /** Deleting everything is the head's button. */
     protected presets = computed(() => (this.detail()?.presets ?? []).filter(p => p.id !== 'delete_all'));
     protected kept = computed(() => {
-        const plan = this.preview();
-        return plan ? keptForAReason(plan) : [];
+        const planned = this.preview();
+        return planned ? keptForAReason(planned.plan) : [];
     });
-    private doomed = computed(() => new Set(this.preview()?.delete.map(d => d.name)));
+    private doomed = computed(() => new Set(this.preview()?.plan.delete.map(d => d.name)));
 
-    protected ask(preset: StoragePresetId): void {
-        this.asked.set(preset);
-        this.presetPreview.emit({ preset, everyN: preset === 'keep_every_nth' ? this.everyN() : null });
-    }
+    protected readonly plural = plural;
 
     protected setEveryN(field: HTMLInputElement): void {
         const n = Math.round(+field.value);

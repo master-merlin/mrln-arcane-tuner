@@ -4,37 +4,29 @@
  */
 import { TestBed } from '@angular/core/testing';
 import { CheckpointRunCardComponent } from './checkpoint-run-card.component';
-import type { CleanupResult, StorageItem, StorageRun, StorageRunDetail } from '../../services/storage.service';
+import type { PlannedRun } from './checkpoint-cleanup';
+import { NEW, OLD, detail as runDetail, item, run } from '../../../testing/checkpoint-runs';
+import { runRef, type CleanupResult } from '../../services/storage.service';
 
-const RUN: StorageRun = {
-    run_id: 'J1', run_dir: '/out/J1_dev', job_id: 'job-J1', run_name: 'J1_dev', lora_name: 'J1',
-    definition_id: 'flux/dev', jobs: [{ id: 'job-J1', status: 'completed', created_at: 1 }], datasets: ['ds1'],
-    exists: true, blocked: null, state_count: 2, weights_count: 0, has_final: false, bytes: 2000,
-};
+const RUN = run('J1');
 
-function state(step: number, extra: Partial<StorageItem> = {}): StorageItem {
-    return {
-        name: `checkpoint-000${step}`, kind: 'state', step, is_final: false, bytes: 1000, link: false,
-        problem: null, resume: false, score: null, score_step: null, ...extra,
-    };
-}
+const detail = (items = [item(OLD, { score: 0.3, score_step: 80 }), item(NEW, { resume: true })]) => runDetail('J1', {
+    items,
+    presets: [
+        { id: 'keep_last', available: true, reason: null },
+        { id: 'keep_final', available: false, reason: 'this run has no final save' },
+        { id: 'delete_all', available: true, reason: null },
+        { id: 'keep_every_nth', available: true, reason: null },
+    ],
+});
 
-function detail(items = [state(100, { score: 0.3, score_step: 80 }), state(200, { resume: true })]): StorageRunDetail {
-    return {
-        ...RUN, bytes: 2000, items,
-        presets: [
-            { id: 'keep_last', available: true, reason: null },
-            { id: 'keep_final', available: false, reason: 'this run has no final save' },
-            { id: 'delete_all', available: true, reason: null },
-            { id: 'keep_every_nth', available: true, reason: null },
-        ],
-    };
-}
-
-const PREVIEW: CleanupResult = {
+const PLAN: CleanupResult = {
     dry_run: true, blocked: null, delete: [{ name: 'checkpoint-000100', bytes: 1000, resume: false }],
     keep: [{ name: 'checkpoint-000200', reason: 'resume' }], bytes_freed: 1000, plan_token: 'tok', results: [],
 };
+const preview = (extra: Partial<CleanupResult> = {}): PlannedRun =>
+    ({ ...runRef(RUN), body: { preset: 'keep_last', dry_run: true }, plan: { ...PLAN, ...extra } });
+const PREVIEW = preview();
 
 function render(inputs: Record<string, unknown> = {}) {
     const fixture = TestBed.createComponent(CheckpointRunCardComponent);
@@ -109,7 +101,7 @@ describe('CheckpointRunCardComponent — checkpoints', () => {
 
     it('a held row has no checkbox or delete and shows why', () => {
         const { el } = render({
-            expanded: true, detail: detail([state(100, { problem: 'unreadable: denied', bytes: 0 }), state(200)]),
+            expanded: true, detail: detail([item(OLD, { problem: 'unreadable: denied', bytes: 0 }), item(NEW)]),
         });
         const held = (Array.from(el.querySelectorAll('.cp-item')) as HTMLElement[])
             .find(r => text(r).includes('checkpoint-000100'))!;
@@ -183,17 +175,19 @@ describe('CheckpointRunCardComponent — presets', () => {
 
     it('a preview strikes its doomed rows and offers Delete', () => {
         const { fixture, el, heard } = render({ expanded: true, detail: detail(), preview: PREVIEW });
+        const pressed = Array.from(el.querySelectorAll('[aria-pressed="true"]')).map(b => b.getAttribute('data-preset'));
+        expect(pressed).toEqual(['keep_last']);
         const doomed = Array.from(el.querySelectorAll('.cp-doomed .cp-name')).map(text);
         expect(doomed).toEqual(['checkpoint-000100']);
         expect(text(el)).toContain('Deletes 1 item. Frees 1000 B');
         expect(text(el.querySelector('.cp-kept'))).toContain('checkpoint-000200 — resume');
         button(el, '[data-action="apply"]').click();
         expect(heard['presetApply']).toHaveLength(1);
-        fixture.componentRef.setInput('preview', { ...PREVIEW, blocked: 'job J1 is running' });
+        fixture.componentRef.setInput('preview', preview({ blocked: 'job J1 is running' }));
         fixture.detectChanges();
         expect(text(el)).toContain('job J1 is running');
         expect(el.querySelector('[data-action="apply"]')).toBeNull();
-        fixture.componentRef.setInput('preview', { ...PREVIEW, delete: [], bytes_freed: 0 });
+        fixture.componentRef.setInput('preview', preview({ delete: [], bytes_freed: 0 }));
         fixture.detectChanges();
         expect(text(el)).toContain('Nothing to delete with this preset.');
         expect(el.querySelector('[data-action="apply"]')).toBeNull();

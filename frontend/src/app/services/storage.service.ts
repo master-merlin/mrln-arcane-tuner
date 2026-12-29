@@ -1,7 +1,8 @@
 import { Injectable, inject, signal } from '@angular/core';
 import { HttpClient, HttpParams } from '@angular/common/http';
-import { Observable, catchError, concatMap, from, map, of, tap } from 'rxjs';
+import { Observable, catchError, concatMap, from, map, of } from 'rxjs';
 import { formatBytes } from '../shared/format-bytes';
+import { plural } from '../shared/plural';
 import { RuntimeConfigService } from './runtime-config.service';
 import { ToastService } from './toast';
 
@@ -88,23 +89,36 @@ export interface CleanupResult {
     results: { name: string; deleted: boolean; error: string | null }[];
 }
 
-/** One run's confirmed apply in a batch. */
-export interface BatchStep {
+/** The run a cleanup is about. Its folder is its label: two runs can share a name. */
+export interface RunRef {
     runId: string;
     runName: string;
     runDir: string;
+}
+
+export function runRef(run: StorageRun): RunRef {
+    return { runId: run.run_id, runName: run.run_name, runDir: run.run_dir };
+}
+
+/** One run's confirmed apply in a batch. */
+export interface BatchStep extends RunRef {
     body: CleanupRequest;
 }
 
-export interface BatchOutcome {
-    runId: string;
-    runName: string;
-    runDir: string;
+export interface BatchOutcome extends RunRef {
     deleted: number;
     freed: number;
     failed: { name: string; error: string }[];
     /** Why the whole run was refused, or null. */
     error: string | null;
+}
+
+/** What the outcomes left undeleted and why, one line each. */
+export function failureLines(outcomes: BatchOutcome[]): string[] {
+    return outcomes.flatMap(o => [
+        ...(o.error ? [`${o.runDir}: ${o.error}`] : []),
+        ...o.failed.map(f => `${o.runDir}, ${f.name}: ${f.error}`),
+    ]);
 }
 
 export interface StorageBatch {
@@ -127,14 +141,11 @@ const TOAST_FAILURES = 3;
 /**
  * Training run folders and their checkpoint cleanup (`/api/storage/runs`).
  *
- * `applied` outlives the component that asked: the confirm modal destroys
- * the storage modal and builds a new one when it closes, so the section
- * alive when an apply answers reads this signal and reloads its run.
- * `latentPurged` does the same for a latent-cache purge: a new object per
- * purge, so a second purge of one dataset is a change too.
- *
- * `batch` is the one confirmed delete in progress, over one or more runs: it
- * lives here because the section that confirmed it is gone by then.
+ * Both signals outlive the component that asked: the confirm modal destroys
+ * the storage modal and builds a new one when it closes. `batch` is the one
+ * confirmed delete in progress, over one or more runs; the section alive when
+ * it ends reloads. `latentPurged` tells of a latent-cache purge: a new object
+ * per purge, so a second purge of one dataset is a change too.
  */
 @Injectable({ providedIn: 'root' })
 export class StorageService {
@@ -142,14 +153,13 @@ export class StorageService {
     private toast = inject(ToastService);
     private baseUrl = `${inject(RuntimeConfigService).apiUrl}/storage/runs`;
 
-    readonly applied = signal<{ runId: string; result: CleanupResult } | null>(null);
     readonly latentPurged = signal<{ dataset: string } | null>(null);
     readonly batch = signal<StorageBatch | null>(null);
 
-    listRuns(dataset?: string, sizes = true): Observable<StorageRun[]> {
-        let params = new HttpParams();
+    /** The runs with their sizes, only those trained on `dataset` when given. */
+    listRuns(dataset?: string): Observable<StorageRun[]> {
+        let params = new HttpParams().set('sizes', true);
         if (dataset) params = params.set('dataset', dataset);
-        if (sizes) params = params.set('sizes', true);
         return this.http.get<StorageRun[]>(this.baseUrl, { params });
     }
 
@@ -159,13 +169,6 @@ export class StorageService {
 
     cleanupRun(runId: string, body: CleanupRequest): Observable<CleanupResult> {
         return this.http.post<CleanupResult>(`${this.baseUrl}/${encodeURIComponent(runId)}/cleanup`, body);
-    }
-
-    /** Apply a previewed plan; `applied` names the run once the answer arrives. */
-    apply(runId: string, body: CleanupRequest): Observable<CleanupResult> {
-        return this.cleanupRun(runId, body).pipe(
-            tap(result => this.applied.set({ runId, result })),
-        );
     }
 
     /**
@@ -191,9 +194,8 @@ export class StorageService {
         if (!this.batch()?.running) this.batch.set(null);
     }
 
-    private applyStep({ runId, runName, runDir, body }: BatchStep): Observable<BatchOutcome> {
-        const run = { runId, runName, runDir };
-        return this.apply(runId, body).pipe(
+    private applyStep({ body, ...run }: BatchStep): Observable<BatchOutcome> {
+        return this.cleanupRun(run.runId, body).pipe(
             map(res => ({
                 ...run,
                 deleted: res.results.filter(r => r.deleted).length,
@@ -211,11 +213,8 @@ export class StorageService {
     private toastBatch(outcomes: BatchOutcome[]): void {
         const deleted = outcomes.reduce((n, o) => n + o.deleted, 0);
         const freed = outcomes.reduce((n, o) => n + o.freed, 0);
-        const sum = `Deleted ${deleted} item${deleted === 1 ? '' : 's'}, freed ${formatBytes(freed)}.`;
-        const failures = outcomes.flatMap(o => [
-            ...(o.error ? [`${o.runName}: ${o.error}`] : []),
-            ...o.failed.map(f => `${o.runName}, ${f.name}: ${f.error}`),
-        ]);
+        const sum = `Deleted ${plural(deleted, 'item')}, freed ${formatBytes(freed)}.`;
+        const failures = failureLines(outcomes);
         if (!failures.length) {
             this.toast.success(sum);
             return;

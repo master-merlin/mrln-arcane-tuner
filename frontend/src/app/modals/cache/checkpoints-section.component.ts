@@ -5,17 +5,20 @@ import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { EMPTY, Observable, Subject, catchError, concatMap, from, map, mergeMap, of, switchMap, toArray } from 'rxjs';
 import { IcoComponent } from '../../icons/ico.component';
 import {
-    StorageService, storageErrorText, type CleanupRequest, type CleanupResult, type StorageHttpError,
+    StorageService, failureLines, runRef, storageErrorText, type CleanupRequest, type StorageHttpError,
     type StoragePresetId, type StorageRun, type StorageRunDetail,
 } from '../../services/storage.service';
 import { ToastService } from '../../services/toast';
 import { OverlayStore } from '../../state/overlay.store';
 import { formatBytes } from '../../shared/format-bytes';
+import { plural } from '../../shared/plural';
+import { ModalEmptyComponent } from '../../ui/modal-empty/modal-empty.component';
 import {
-    confirmText, groupItems, itemKey, keptForAReason, reconcile, type PlannedRun, type SkippedRun, type StepRow,
+    confirmText, itemKey, keptText, reconcile, rowsOf, runIdOf, type PlannedRun, type SkippedRun, type StepRow,
 } from './checkpoint-cleanup';
 import { CheckpointRunCardComponent } from './checkpoint-run-card.component';
 import { StorageBreakdownComponent, TONES, type BreakdownSegment } from './storage-breakdown.component';
+import { STORAGE_STYLES } from './storage-styles';
 
 /** The server takes four storage requests at once: the list, the details and a delete share them. */
 const DETAILS_AT_ONCE = 2;
@@ -50,19 +53,18 @@ type Answer = { planned: PlannedRun } | { skipped: SkippedRun; stale: boolean };
 @Component({
     selector: 'app-checkpoints-section',
     standalone: true,
-    imports: [IcoComponent, CheckpointRunCardComponent, StorageBreakdownComponent],
+    imports: [IcoComponent, CheckpointRunCardComponent, ModalEmptyComponent, StorageBreakdownComponent],
     changeDetection: ChangeDetectionStrategy.OnPush,
     template: `
         <div class="modal-body">
             @if (listError(); as error) {
-                <div class="ca-empty">
-                    <app-ico name="AlertTriangle" [size]="20"/> Could not load the training runs: {{ error }}
-                    <button class="btn sm" type="button" data-action="retry-list" (click)="reload()">Retry</button>
-                </div>
+                <app-modal-empty icon="AlertTriangle" [message]="'Could not load the training runs: ' + error">
+                    <button class="btn sm cp-retry" type="button" data-action="retry-list" (click)="reload()">Retry</button>
+                </app-modal-empty>
             } @else if (runs() === null) {
                 <div class="ca-empty">Loading runs…</div>
             } @else if (runs()!.length === 0) {
-                <div class="ca-empty"><app-ico name="Info" [size]="20"/> No training runs found.</div>
+                <app-modal-empty message="No training runs found."/>
             } @else {
                 @if (segments().length) {
                     <app-storage-breakdown title="Checkpoints by run" [total]="total()" [segments]="segments()"/>
@@ -72,7 +74,7 @@ type Answer = { planned: PlannedRun } | { skipped: SkippedRun; stale: boolean };
                         [run]="r" [tone]="tone(i)" [detail]="details().get(r.run_id) ?? null"
                         [detailError]="detailErrors().get(r.run_id) ?? null" [expanded]="expanded().has(r.run_id)"
                         [selected]="selected()" [busy]="busy()"
-                        [preview]="preview()?.runId === r.run_id ? preview()!.plan : null"
+                        [preview]="preview()?.runId === r.run_id ? preview() : null"
                         (toggled)="toggle(r)" (retry)="loadDetail(r.run_id)" (deleteAll)="deleteRun(r)"
                         (deleteRow)="deleteRow(r, $event)" (rowSelect)="select(r, $event.row, $event.on)"
                         (presetPreview)="previewPreset(r, $event)" (presetApply)="confirmPreview()"
@@ -110,14 +112,10 @@ type Answer = { planned: PlannedRun } | { skipped: SkippedRun; stale: boolean };
             <button class="btn ghost" type="button" (click)="overlay.closeModal()">Close</button>
         </div>
     `,
-    styles: [`
+    styles: [STORAGE_STYLES, `
         /* Sits between the modal-layer shell and .modal-body: keep the flex chain. */
         :host { display: contents; }
-        .ca-empty {
-            display: flex; align-items: center; gap: 10px; padding: 28px; justify-content: center;
-            color: var(--color-text-muted); font-size: 13px;
-        }
-        .ca-sub { font-size: 11px; }
+        .cp-retry { align-self: center; }
         .cp-count { align-self: center; }
         .cp-status {
             flex: none; max-height: 140px; overflow-y: auto; padding: 10px 22px; font-size: 12px;
@@ -161,12 +159,14 @@ export class CheckpointsSectionComponent implements OnInit {
         const present = (this.runs() ?? []).filter(r => r.exists);
         const unread = present.filter(r => r.bytes === null).length;
         const sum = formatBytes(present.reduce((n, r) => n + (r.bytes ?? 0), 0));
-        return unread ? `${sum} + ${unread} run${unread === 1 ? '' : 's'} not readable` : sum;
+        return unread ? `${sum} + ${plural(unread, 'run')} not readable` : sum;
     });
+    /** Every loaded row with its item keys: not grouped again at each click. */
+    private rows = computed(() => [...this.details()].flatMap(([runId, d]) =>
+        rowsOf(d.items).map(({ names, bytes }) => ({ keys: names.map(name => itemKey(runId, name)), bytes }))));
     /** The checked rows: a two-expert step is one. */
     protected selection = computed(() => {
-        const rows = [...this.details()].flatMap(([runId, d]) => groupItems(d.items).flatMap(g => g.rows)
-            .filter(r => r.names.every(name => this.selected().has(itemKey(runId, name)))));
+        const rows = this.rows().filter(r => r.keys.every(key => this.selected().has(key)));
         return { count: rows.length, size: formatBytes(rows.reduce((n, r) => n + (r.bytes ?? 0), 0)) };
     });
     protected progress = computed(() => {
@@ -176,10 +176,7 @@ export class CheckpointsSectionComponent implements OnInit {
     });
     protected failures = computed(() => [
         ...this.refused().map(s => `${s.runDir}: ${s.reason}`),
-        ...(this.storage.batch()?.outcomes ?? []).flatMap(o => [
-            ...(o.error ? [`${o.runDir}: ${o.error}`] : []),
-            ...o.failed.map(f => `${o.runDir}, ${f.name}: ${f.error}`),
-        ]),
+        ...failureLines(this.storage.batch()?.outcomes ?? []),
     ]);
     private withItems = computed(() =>
         (this.runs() ?? []).filter(r => r.exists && r.state_count + r.weights_count > 0));
@@ -191,7 +188,6 @@ export class CheckpointsSectionComponent implements OnInit {
     private waiting = new Map<string, number>();
     private turn = 0;
     private asks = new Subject<Ask | null>();
-    private seenApplied = this.storage.applied();
     private seenBatch = this.storage.batch();
 
     constructor() {
@@ -211,14 +207,11 @@ export class CheckpointsSectionComponent implements OnInit {
             takeUntilDestroyed(this.destroyRef),
         ).subscribe(({ ask, answers }) => this.showAnswers(ask, answers));
         effect(() => {
-            const applied = this.storage.applied();
             const batch = this.storage.batch();
             // Not at each run of a batch: once, at its end.
-            if (batch?.running) return;
-            const changed = applied !== this.seenApplied || (!!batch && batch !== this.seenBatch);
-            this.seenApplied = applied;
+            if (!batch || batch.running || batch === this.seenBatch) return;
             this.seenBatch = batch;
-            if (changed) untracked(() => this.reload());
+            untracked(() => this.reload());
         });
     }
 
@@ -232,7 +225,7 @@ export class CheckpointsSectionComponent implements OnInit {
     protected reload(): void {
         this.dropDryRuns();
         this.waiting.clear();
-        const needed = new Set([...this.expanded(), ...[...this.selected()].map(key => key.split('/')[0])]);
+        const needed = new Set([...this.expanded(), ...[...this.selected()].map(runIdOf)]);
         this.details.update(d => new Map([...d].filter(([runId]) => needed.has(runId))));
         this.detailErrors.set(new Map());
         this.listError.set(null);
@@ -280,9 +273,7 @@ export class CheckpointsSectionComponent implements OnInit {
     private settle(): void {
         const runs = this.runs();
         if (this.listing || !runs || !this.selected().size) return;
-        const open = new Set(runs.filter(r => !r.blocked && this.waiting.has(r.run_id)).map(r => r.run_id));
-        const kept = reconcile(this.selected(), runs, this.details());
-        this.setSelected([...this.selected()].filter(key => kept.has(key) || open.has(key.split('/')[0])));
+        this.setSelected([...reconcile(this.selected(), runs, this.details(), new Set(this.waiting.keys()))]);
     }
 
     private setSelected(keys: string[]): void {
@@ -333,8 +324,7 @@ export class CheckpointsSectionComponent implements OnInit {
     protected clearAll(): void {
         this.ask(
             this.clearable().map(run => ({ run, body: { preset: 'delete_all', dry_run: true } })),
-            this.withItems().filter(r => r.blocked)
-                .map(r => ({ runName: r.run_name, runDir: r.run_dir, reason: r.blocked! })),
+            this.withItems().filter(r => r.blocked).map(r => ({ ...runRef(r), reason: r.blocked! })),
         );
     }
 
@@ -360,11 +350,11 @@ export class CheckpointsSectionComponent implements OnInit {
     private dryRuns(ask: Ask): Observable<{ ask: Ask; answers: Answer[] }> {
         return from(ask.steps).pipe(
             concatMap(({ run, body }) => {
-                const where = { runName: run.run_name, runDir: run.run_dir };
+                const ref = runRef(run);
                 return this.storage.cleanupRun(run.run_id, body).pipe(
-                    map((plan): Answer => ({ planned: { runId: run.run_id, ...where, body, plan } })),
+                    map((plan): Answer => ({ planned: { ...ref, body, plan } })),
                     catchError((err: StorageHttpError) => of<Answer>({
-                        skipped: { ...where, reason: storageErrorText(err) },
+                        skipped: { ...ref, reason: storageErrorText(err) },
                         stale: err?.status === 404 || err?.status === 409,
                     })),
                 );
@@ -384,8 +374,8 @@ export class CheckpointsSectionComponent implements OnInit {
         const skipped = [...ask.skipped, ...answers.flatMap(a => ('skipped' in a ? [a.skipped] : []))];
         const plans: PlannedRun[] = [];
         for (const p of planned) {
-            const reason = p.plan.blocked ?? (p.plan.delete.length ? null : keptReasons(p));
-            if (reason) skipped.push({ runName: p.runName, runDir: p.runDir, reason });
+            const reason = p.plan.blocked ?? (p.plan.delete.length ? null : keptText(p));
+            if (reason) skipped.push({ ...p, reason });
             else if (p.plan.delete.length) plans.push(p);
         }
         if (plans.length) {
@@ -404,8 +394,8 @@ export class CheckpointsSectionComponent implements OnInit {
     }
 
     private confirm(plans: PlannedRun[], skipped: SkippedRun[]): void {
-        const steps = plans.map(({ runId, runName, runDir, body, plan }) => ({
-            runId, runName, runDir,
+        const steps = plans.map(({ body, plan, ...ref }) => ({
+            ...ref,
             body: {
                 ...body, dry_run: false, confirm_delete: plan.delete.map(d => d.name), plan_token: plan.plan_token,
             },
@@ -432,12 +422,6 @@ export class CheckpointsSectionComponent implements OnInit {
     protected tone(index: number): string {
         return TONES[index % TONES.length];
     }
-}
-
-/** Why a run's plan deletes nothing though items were asked for, or null when it holds none. */
-function keptReasons({ plan, body }: { plan: CleanupResult; body: CleanupRequest }): string | null {
-    const kept = keptForAReason(plan, body.names);
-    return kept.length ? kept.map(k => `${k.name} (${k.reason})`).join(', ') : null;
 }
 
 function without<V>(entries: ReadonlyMap<string, V>, key: string): Map<string, V> {

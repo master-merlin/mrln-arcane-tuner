@@ -1,5 +1,6 @@
 import { ChangeDetectionStrategy, Component, input } from '@angular/core';
 import { IcoComponent } from '../../icons/ico.component';
+import { STORAGE_STYLES } from './storage-styles';
 
 /** The colours the entries of a breakdown take in turn. */
 export const TONES = ['brand', 'success', 'violet', 'teal', 'warning'];
@@ -53,10 +54,8 @@ export interface BreakdownSegment {
             </div>
         </div>
     `,
-    styles: [`
+    styles: [STORAGE_STYLES, `
         :host { display: block; }
-        .card { margin-bottom: 14px; }
-        .ca-sub { font-size: 11px; }
         .ca-stack {
             display: flex;
             height: 14px;
@@ -75,7 +74,6 @@ export interface BreakdownSegment {
             color: var(--color-text-muted);
         }
         .ca-legend-row { display: flex; align-items: center; gap: 5px; }
-        .ca-legend-dot { width: 8px; height: 8px; border-radius: 2px; display: inline-block; flex-shrink: 0; }
     `],
 })
 export class StorageBreakdownComponent {

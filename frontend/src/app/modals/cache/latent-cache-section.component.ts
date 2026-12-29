@@ -3,8 +3,10 @@ import { IcoComponent } from '../../icons/ico.component';
 import { DatasetService } from '../../services/dataset';
 import { StorageService } from '../../services/storage.service';
 import { ToastService } from '../../services/toast';
+import { plural } from '../../shared/plural';
 import { OverlayStore } from '../../state/overlay.store';
 import { StorageBreakdownComponent, TONES, toneColor, type BreakdownSegment } from './storage-breakdown.component';
+import { STORAGE_STYLES } from './storage-styles';
 
 interface CacheTypeRow {
     /** Raw cache-type dir name sent to the purge API (`latents`, `te1`, …). */
@@ -133,37 +135,14 @@ interface CacheModelRow {
             <button class="btn ghost" type="button" (click)="overlay.closeModal()">Close</button>
         </div>
     `,
-    styles: [`
+    styles: [STORAGE_STYLES, `
         /* This host sits between the modal-layer shell (a max-height flex
            column) and .modal-body (its flex:1 scroll area): display:contents
            keeps the flex chain, or a long model list gets CLIPPED. */
         :host { display: contents; }
-        .ca-empty {
-            display: flex;
-            align-items: center;
-            gap: 10px;
-            padding: 28px;
-            justify-content: center;
-            color: var(--color-text-muted);
-            font-size: 13px;
-        }
         .ca-pick { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
         .ca-pick select { flex: 1; }
-        .ca-sub { font-size: 11px; }
-        .ca-legend-dot { width: 8px; height: 8px; border-radius: 2px; display: inline-block; flex-shrink: 0; }
-        .card { margin-bottom: 14px; }
         .ca-model .card-title { display: flex; align-items: center; gap: 7px; text-transform: none; letter-spacing: 0; font-family: var(--font-mono); }
-        .ca-head-right { display: flex; align-items: center; gap: 10px; }
-        .ca-versions { display: flex; flex-direction: column; gap: 12px; }
-        .ca-version {
-            border-left: 2px solid var(--color-border-default);
-            padding-left: 12px;
-        }
-        .ca-version-head { display: flex; align-items: center; gap: 10px; margin-bottom: 7px; }
-        .ca-ver-tag {
-            font-size: 10px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase;
-            color: var(--color-brand-light); font-family: var(--font-mono);
-        }
         .ca-ver-clear { margin-left: auto; }
         .ca-type-row { display: flex; gap: 8px; flex-wrap: wrap; }
     `],
@@ -325,7 +304,7 @@ export class LatentCacheSectionComponent implements OnInit {
                         const n = res?.deleted ?? 0;
                         this.toast.success(
                             freed > 0
-                                ? `Purged ${n} item${n === 1 ? '' : 's'} — freed ${this.formatMB(freed)} MB.`
+                                ? `Purged ${plural(n, 'item')} — freed ${this.formatMB(freed)} MB.`
                                 : 'Cache purged.',
                         );
                         this.purging.set(null);

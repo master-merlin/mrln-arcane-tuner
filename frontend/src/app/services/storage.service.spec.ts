@@ -35,21 +35,13 @@ describe('StorageService', () => {
 
     afterEach(() => http.verify());
 
-    it('lists runs, filtered by a dataset when one is given', () => {
-        svc.listRuns(undefined, false).subscribe();
-        http.expectOne('/api/storage/runs').flush([]);
-        svc.listRuns('my ds', false).subscribe();
+    it('lists runs with their sizes, filtered by a dataset when one is given', () => {
+        svc.listRuns().subscribe();
+        http.expectOne('/api/storage/runs?sizes=true').flush([]);
+        svc.listRuns('my ds').subscribe();
         const req = http.expectOne(r => r.url === '/api/storage/runs');
         expect(req.request.params.get('dataset')).toBe('my ds');
-        expect(req.request.params.has('sizes')).toBe(false);
-        req.flush([]);
-    });
-
-    it('listRuns sends sizes=true and the dataset', () => {
-        svc.listRuns('ds1').subscribe();
-        const req = http.expectOne(r => r.url === '/api/storage/runs');
         expect(req.request.params.get('sizes')).toBe('true');
-        expect(req.request.params.get('dataset')).toBe('ds1');
         req.flush([]);
     });
 
@@ -67,19 +59,6 @@ describe('StorageService', () => {
         expect(req.request.method).toBe('POST');
         expect(req.request.body).toEqual(body);
         req.flush(RESULT);
-    });
-
-    it('apply sets applied when the answer arrives', () => {
-        const body = {
-            preset: 'keep_last' as const, dry_run: false,
-            confirm_delete: ['checkpoint-000100'], plan_token: 't1',
-        };
-        svc.apply('J1', body).subscribe();
-        expect(svc.applied()).toBeNull();
-        const req = http.expectOne('/api/storage/runs/J1/cleanup');
-        expect(req.request.body).toEqual(body);
-        req.flush(RESULT);
-        expect(svc.applied()).toEqual({ runId: 'J1', result: RESULT });
     });
 
     it('a purge notice is a new object each time, the same dataset twice included', () => {
@@ -115,7 +94,6 @@ describe('StorageService', () => {
         });
 
         it('a refused run does not stop the batch', () => {
-            const applied = vi.spyOn(svc.applied, 'set');
             svc.applyBatch([step('J1'), step('J3')]);
             http.expectOne(url('J1')).flush({ detail: 'job J1 is pending' }, { status: 409, statusText: 'Conflict' });
             http.expectOne(url('J3')).flush(RESULT);
@@ -125,13 +103,10 @@ describe('StorageService', () => {
                 runId: 'J1', runName: 'J1_dev', runDir: '/out/J1_dev',
                 deleted: 0, freed: 0, failed: [], error: 'job J1 is pending',
             });
-            expect(applied).toHaveBeenCalledTimes(1);
-            expect(applied).toHaveBeenCalledWith({ runId: 'J3', result: RESULT });
             expect(toast.success).not.toHaveBeenCalled();
             expect(toast.error).toHaveBeenCalledTimes(1);
             const said = toast.error.mock.calls[0][0] as string;
-            expect(said).toContain('J1');
-            expect(said).toContain('job J1 is pending');
+            expect(said).toContain('/out/J1_dev: job J1 is pending');
             expect(said).toContain('Deleted 1 item, freed 1000 B');
         });
 
@@ -158,7 +133,7 @@ describe('StorageService', () => {
                 failed: [{ name: 'checkpoint-000100', error: 'skipped: a file in it is in use' }],
             });
             expect(toast.success).not.toHaveBeenCalled();
-            expect(toast.error).toHaveBeenCalledWith(expect.stringContaining('checkpoint-000100'));
+            expect(toast.error).toHaveBeenCalledWith(expect.stringContaining('/out/J1_dev, checkpoint-000100: skipped'));
         });
 
         it("a partly failed run counts what went and only the server's freed bytes", () => {

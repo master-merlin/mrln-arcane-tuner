@@ -136,8 +136,10 @@ def _known_bytes(items: list[RunItem]) -> int | None:
     return None if any(i.problem and not i.bytes for i in items) else sum(i.bytes for i in items)
 
 
-def _row(manager, run: RunFolder, refs: list[JobRef], trainers: Trainers, located: Located) -> dict[str, Any]:  # noqa: ANN001
-    """The run's row from its ``located`` folder; ``bytes`` is for the caller to fill."""
+def _row(
+    manager, run: RunFolder, refs: list[JobRef], trainers: Trainers, located: Located, size: int | None  # noqa: ANN001
+) -> dict[str, Any]:
+    """The run's row from its ``located`` folder; ``size`` is None when not asked for or unknown."""
     newest = run.jobs[0]
     path, refusal, inv = located
     exists = path is not None and path.is_dir()
@@ -156,7 +158,7 @@ def _row(manager, run: RunFolder, refs: list[JobRef], trainers: Trainers, locate
         "state_count": sum(1 for i in items if i.kind == "state"),
         "weights_count": sum(1 for i in items if i.kind == "weights"),
         "has_final": any(i.is_final for i in items),
-        "bytes": None,
+        "bytes": size,
     }
 
 
@@ -172,10 +174,8 @@ def list_runs(dataset: str | None = None, *, manager, sizes: bool = False) -> li
     rows = []
     for run in runs:
         located = _located(manager, run, refs, sizes)
-        row = _row(manager, run, refs, trainers, located)
-        if sizes and (inv := located[2]):
-            row["bytes"] = _known_bytes(inv.items)
-        rows.append(row)
+        size = _known_bytes(inv.items) if sizes and (inv := located[2]) else None
+        rows.append(_row(manager, run, refs, trainers, located, size))
     return [r for r in rows if dataset is None or dataset in r["datasets"]]
 
 
@@ -204,7 +204,7 @@ def run_detail(run_id: str, *, manager) -> dict[str, Any]:  # noqa: ANN001
     trainers = scan_trainers()
     path, refusal = manager.contained_run_dir(run.run_dir, run.root)
     inv = _inventory(run, path, refs)
-    row = _row(manager, run, refs, trainers, (path, refusal, inv))
+    row = _row(manager, run, refs, trainers, (path, refusal, inv), sum(i.bytes for i in inv.items))
     row["items"] = [
         {
             "name": i.name, "kind": i.kind, "step": i.step, "is_final": i.is_final,
@@ -215,7 +215,6 @@ def run_detail(run_id: str, *, manager) -> dict[str, Any]:  # noqa: ANN001
         }
         for i in inv.items
     ]
-    row["bytes"] = sum(i.bytes for i in inv.items)
     row["presets"] = _presets(inv.items, inv.scores, inv.history)
     return row
 

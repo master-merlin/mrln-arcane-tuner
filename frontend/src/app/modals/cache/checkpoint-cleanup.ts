@@ -1,7 +1,8 @@
 import type {
-    CleanupRequest, CleanupResult, StorageItem, StorageRun, StorageRunDetail,
+    CleanupRequest, CleanupResult, RunRef, StorageItem, StorageRun, StorageRunDetail,
 } from '../../services/storage.service';
 import { formatBytes } from '../../shared/format-bytes';
+import { plural } from '../../shared/plural';
 
 /** What one checkbox and one delete button act on: a state folder, or a step's weights. */
 export interface StepRow {
@@ -23,17 +24,12 @@ export interface StepGroup {
 }
 
 /** A run whose dry run answered: what its apply will ask for. */
-export interface PlannedRun {
-    runId: string;
-    runName: string;
-    runDir: string;
+export interface PlannedRun extends RunRef {
     body: CleanupRequest;
     plan: CleanupResult;
 }
 
-export interface SkippedRun {
-    runName: string;
-    runDir: string;
+export interface SkippedRun extends RunRef {
     reason: string;
 }
 
@@ -75,31 +71,52 @@ export function groupItems(items: StorageItem[]): StepGroup[] {
     });
 }
 
+/** The run's rows, in the order of `groupItems`. */
+export function rowsOf(items: StorageItem[]): StepRow[] {
+    return groupItems(items).flatMap(g => g.rows);
+}
+
 /** A selected item's key; a run id holds no slash. */
 export function itemKey(runId: string, name: string): string {
     return `${runId}/${name}`;
 }
 
-/** The selected items that can still be deleted, by the newest list and details. */
-export function reconcile(
-    selected: ReadonlySet<string>, runs: StorageRun[], details: ReadonlyMap<string, StorageRunDetail>,
-): Set<string> {
-    const free = new Set<string>();
-    for (const run of runs) {
-        const detail = details.get(run.run_id);
-        if (!detail || run.blocked || detail.blocked) continue;
-        for (const row of groupItems(detail.items).flatMap(g => g.rows)) {
-            if (!row.held) row.names.forEach(name => free.add(itemKey(run.run_id, name)));
-        }
-    }
-    return new Set([...selected].filter(key => free.has(key)));
+/** The run id of an `itemKey`. */
+export function runIdOf(key: string): string {
+    return key.slice(0, key.indexOf('/'));
 }
 
-const count = (n: number) => `${n} item${n === 1 ? '' : 's'}`;
+/**
+ * The selected items that can still be deleted, by the newest list and
+ * details; those of a run in `pending` stay until its detail answers.
+ */
+export function reconcile(
+    selected: ReadonlySet<string>, runs: StorageRun[], details: ReadonlyMap<string, StorageRunDetail>,
+    pending: ReadonlySet<string> = new Set(),
+): Set<string> {
+    const waiting = new Set<string>();
+    const free = new Set<string>();
+    for (const { run_id: id, blocked } of runs) {
+        const detail = details.get(id);
+        if (blocked) continue;
+        if (pending.has(id)) waiting.add(id);
+        else if (detail && !detail.blocked) {
+            for (const row of rowsOf(detail.items)) {
+                if (!row.held) row.names.forEach(name => free.add(itemKey(id, name)));
+            }
+        }
+    }
+    return new Set([...selected].filter(key => free.has(key) || waiting.has(runIdOf(key))));
+}
 
 /** The plan's kept items worth a word: held or protected ones the request would have deleted. */
 export function keptForAReason(plan: CleanupResult, names?: string[] | null): { name: string; reason: string }[] {
     return plan.keep.filter(k => k.reason !== 'preset' && (!names || names.includes(k.name)));
+}
+
+/** Those items as `name (reason)`, '' when the plan keeps none. */
+export function keptText({ plan, body }: PlannedRun): string {
+    return keptForAReason(plan, body.names).map(k => `${k.name} (${k.reason})`).join(', ');
 }
 
 /** The confirm's words: what goes, what it frees, from where, and what stays and why. */
@@ -109,14 +126,14 @@ export function confirmText(plans: PlannedRun[], skipped: SkippedRun[]): string 
     const where = plans.length === 1
         ? `in ${plans[0].runDir} will be deleted.`
         : `in ${plans.length} runs will be deleted: ` + plans
-            .map(p => `${p.runDir} (${count(p.plan.delete.length)}, ${formatBytes(p.plan.bytes_freed)})`).join('; ') + '.';
-    const out = [`${count(total)} (${formatBytes(bytes)}) ${where}`];
-    const listed = (names: (p: PlannedRun) => string[]) => plans
-        .filter(p => names(p).length)
-        .map(p => (plans.length > 1 ? `${p.runDir}: ` : '') + names(p).join(', ')).join('; ');
-    const resume = listed(p => p.plan.delete.filter(d => d.resume).map(d => d.name));
+            .map(p => `${p.runDir} (${plural(p.plan.delete.length, 'item')}, ${formatBytes(p.plan.bytes_freed)})`).join('; ') + '.';
+    const out = [`${plural(total, 'item')} (${formatBytes(bytes)}) ${where}`];
+    const listed = (words: (p: PlannedRun) => string) => plans
+        .filter(words)
+        .map(p => (plans.length > 1 ? `${p.runDir}: ` : '') + words(p)).join('; ');
+    const resume = listed(p => p.plan.delete.filter(d => d.resume).map(d => d.name).join(', '));
     if (resume) out.push(`Warning: this deletes the state training would resume from: ${resume}.`);
-    const kept = listed(p => keptForAReason(p.plan, p.body.names).map(k => `${k.name} (${k.reason})`));
+    const kept = listed(keptText);
     if (kept) out.push(`Kept: ${kept}.`);
     if (skipped.length) {
         out.push(`Skipped: ${skipped.map(s => `${s.runName} in ${s.runDir}: ${s.reason}`).join('; ')}.`);

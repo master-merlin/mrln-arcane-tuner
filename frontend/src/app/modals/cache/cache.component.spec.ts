@@ -30,8 +30,6 @@ function setup(data: Record<string, unknown>) {
                     listRuns: vi.fn().mockReturnValue(of([])),
                     getRun: vi.fn(),
                     cleanupRun: vi.fn(),
-                    apply: vi.fn(),
-                    applied: () => null,
                     batch: () => null,
                     latentPurged: () => null,
                 },

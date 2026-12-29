@@ -10,44 +10,13 @@ import { TestBed, type ComponentFixture } from '@angular/core/testing';
 import { signal } from '@angular/core';
 import { Observable, Subject, of, throwError } from 'rxjs';
 import { CheckpointsSectionComponent } from './checkpoints-section.component';
+import { NEW, OLD, detail, item, run } from '../../../testing/checkpoint-runs';
 import { OverlayStore } from '../../state/overlay.store';
 import type {
-    CleanupRequest, CleanupResult, StorageBatch, StorageItem, StorageRun, StorageRunDetail,
+    CleanupRequest, CleanupResult, StorageBatch, StorageRun, StorageRunDetail,
 } from '../../services/storage.service';
 import { StorageService } from '../../services/storage.service';
 import { ToastService } from '../../services/toast';
-
-/** A run addressed by its run id `id`; its one job is `job-<id>`. */
-function run(id: string, extra: Partial<StorageRun> = {}): StorageRun {
-    return {
-        run_id: id, run_dir: `/out/${id}_dev`, job_id: `job-${id}`, run_name: `${id}_dev`, lora_name: id,
-        definition_id: 'flux/dev',
-        jobs: [{ id: `job-${id}`, status: 'completed', created_at: 1 }], datasets: ['ds1'], exists: true,
-        blocked: null, state_count: 2, weights_count: 0, has_final: false, bytes: 2000, ...extra,
-    };
-}
-
-function state(name: string, extra: Partial<StorageItem> = {}): StorageItem {
-    return {
-        name, kind: 'state', step: Number(name.slice(-6)), is_final: false, bytes: 1000, link: false,
-        problem: null, resume: false, score: null, score_step: null, ...extra,
-    };
-}
-
-const OLD = 'checkpoint-000100';
-const NEW = 'checkpoint-000200';
-
-function detail(id: string, extra: Partial<StorageRunDetail> = {}): StorageRunDetail {
-    return {
-        ...run(id), bytes: 2000, items: [state(OLD), state(NEW, { resume: true })],
-        presets: [
-            { id: 'keep_last', available: true, reason: null },
-            { id: 'delete_all', available: true, reason: null },
-            { id: 'keep_every_nth', available: true, reason: null },
-        ],
-        ...extra,
-    };
-}
 
 /** What the server would answer: a selection deletes its names, keep_last the old state, delete_all both. */
 function plan(id: string, body: CleanupRequest, extra: Partial<CleanupResult> = {}): CleanupResult {
@@ -64,7 +33,6 @@ const J3 = run('J3', { bytes: 1100 });
 let storage: {
     listRuns: ReturnType<typeof vi.fn>; getRun: ReturnType<typeof vi.fn>; cleanupRun: ReturnType<typeof vi.fn>;
     applyBatch: ReturnType<typeof vi.fn>; dismissBatch: ReturnType<typeof vi.fn>;
-    applied: ReturnType<typeof signal<{ runId: string; result: CleanupResult } | null>>;
     batch: ReturnType<typeof signal<StorageBatch | null>>;
 };
 let toast: { success: ReturnType<typeof vi.fn>; error: ReturnType<typeof vi.fn>; info: ReturnType<typeof vi.fn> };
@@ -115,8 +83,9 @@ function tick(fixture: Fixture, folder: string, name: string): void {
     press(fixture, row(card(fixture, folder), name).querySelector('input[type="checkbox"]') as HTMLElement);
 }
 
+/** A batch ended: the section loads everything again. */
 function reload(fixture: Fixture): void {
-    storage.applied.set({ runId: 'J1', result: plan('J1', { preset: 'keep_last', dry_run: false }) });
+    storage.batch.set({ running: false, total: 1, done: 1, outcomes: [] });
     fixture.detectChanges();
     TestBed.tick();
     fixture.detectChanges();
@@ -139,7 +108,6 @@ beforeEach(() => {
         cleanupRun: vi.fn((id: string, body: CleanupRequest) => of(plan(id, body))),
         applyBatch: vi.fn().mockReturnValue(true),
         dismissBatch: vi.fn(),
-        applied: signal(null),
         batch: signal(null),
     };
     toast = { success: vi.fn(), error: vi.fn(), info: vi.fn() };
@@ -221,7 +189,7 @@ describe('CheckpointsSectionComponent — expanding', () => {
         const fixture = setup();
         toggle(fixture, 'J1_dev');
         toggle(fixture, 'J3_dev');
-        pending['J3'].next(detail('J3', { items: [state('checkpoint-000333')] }));
+        pending['J3'].next(detail('J3', { items: [item('checkpoint-000333')] }));
         pending['J1'].next(detail('J1'));
         fixture.detectChanges();
         expect(text(card(fixture, 'J1_dev'))).toContain(OLD);
@@ -337,7 +305,7 @@ describe('CheckpointsSectionComponent — selecting', () => {
     it('a two-expert pair is one box and both its files go', () => {
         const pair = ['run1_000100_high_noise.safetensors', 'run1_000100_low_noise.safetensors'];
         storage.getRun.mockReturnValue(of(detail('J1', {
-            items: pair.map(name => state(name, { kind: 'weights', step: 100, bytes: 100 })),
+            items: pair.map(name => item(name, { bytes: 100 })),
         })));
         const fixture = setup({ expandedRuns: ['J1'] });
         tick(fixture, 'J1_dev', pair[0]);
@@ -434,7 +402,7 @@ describe('CheckpointsSectionComponent — reload and late answers', () => {
     it('a reload after an apply reconciles the selection', () => {
         const fixture = setup({ expandedRuns: ['J1'] });
         tick(fixture, 'J1_dev', OLD);
-        storage.getRun.mockReturnValue(of(detail('J1', { items: [state(NEW)] })));
+        storage.getRun.mockReturnValue(of(detail('J1', { items: [item(NEW)] })));
         reload(fixture);
         expect(storage.listRuns).toHaveBeenCalledTimes(2);
         expect(find(fixture, 'delete-selected')).toBeNull();
@@ -456,7 +424,7 @@ describe('CheckpointsSectionComponent — reload and late answers', () => {
         tick(fixture, 'J1_dev', OLD);
         toggle(fixture, 'J1_dev');
         expect(text(fixture.nativeElement.querySelector('.modal-foot'))).toContain('1 selected · 1000 B');
-        storage.getRun.mockReturnValue(of(detail('J1', { items: [state(NEW)] })));
+        storage.getRun.mockReturnValue(of(detail('J1', { items: [item(NEW)] })));
         reload(fixture);
         expect(modalData()['selectedItems']).toEqual([]);
     });
@@ -508,7 +476,7 @@ describe('CheckpointsSectionComponent — reload and late answers', () => {
         toggle(fixture, 'J1_dev');
         toggle(fixture, 'J1_dev');
         reload(fixture);
-        late.next(detail('J1', { items: [state('checkpoint-000999')] }));
+        late.next(detail('J1', { items: [item('checkpoint-000999')] }));
         fixture.detectChanges();
         toggle(fixture, 'J1_dev');
         expect(storage.getRun).toHaveBeenCalledTimes(2);
@@ -535,7 +503,9 @@ describe('CheckpointsSectionComponent — a batch', () => {
     it('the list is loaded again once when a batch ends, not at each of its runs', () => {
         storage.batch.set({ running: true, total: 2, done: 0, outcomes: [] });
         const fixture = setup();
-        reload(fixture);
+        storage.batch.set({ running: true, total: 2, done: 1, outcomes: [outcome('J1')] });
+        fixture.detectChanges();
+        TestBed.tick();
         expect(storage.listRuns).toHaveBeenCalledTimes(1);
         storage.batch.set({ running: false, total: 2, done: 2, outcomes: [outcome('J1'), outcome('J3')] });
         fixture.detectChanges();

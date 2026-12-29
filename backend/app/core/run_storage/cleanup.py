@@ -45,7 +45,7 @@ def look(path: Path) -> tuple[bool, str | None]:
     except FileNotFoundError:
         return True, None
     except OSError as exc:
-        return False, f"not verified: {exc}"
+        return False, f"not verified: {exc.strerror or exc}"
     return False, None
 
 
@@ -80,7 +80,7 @@ def remove_file_verified(target: Path) -> tuple[bool, str | None]:
     except FileNotFoundError:
         pass
     except OSError as exc:
-        error = str(exc)
+        error = exc.strerror or str(exc)  # without the path: a caller may give the file another
     return _verdict(target, error)
 
 
@@ -97,7 +97,7 @@ def put_back(staged: Path, target: Path) -> str:
             os.link(staged, target, follow_symlinks=False)
             os.unlink(staged)
     except OSError as exc:
-        return place(staged, f"; its name could not be given back ({exc})")
+        return place(staged, f"; its name could not be given back ({exc.strerror or exc})")
     return ""
 
 

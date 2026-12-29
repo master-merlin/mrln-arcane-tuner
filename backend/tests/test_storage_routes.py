@@ -1580,6 +1580,36 @@ def test_storage_single_weight_staged_replacement_during_unlink_retry_stays(clie
     assert (run / name).read_bytes() == b"new"
 
 
+def test_storage_pair_failed_unlink_and_denied_stat_keeps_both(client, mgr, tmp_path, monkeypatch):
+    """The first removal fails and nothing can be looked at after it: the second is not touched."""
+    job = _job(mgr, tmp_path)
+    run = _pair_run(tmp_path)
+    before = _listing(run)
+    apply = _pair_delete(client, _rid(job), PICK)
+    real_unlink, real_lstat, refused = os.unlink, os.lstat, []
+
+    def unlink(path, **kwargs):
+        if HIGH in Path(path).name:
+            refused.append(path)
+            raise PermissionError(13, "in use", os.fspath(path))
+        return real_unlink(path, **kwargs)
+
+    def lstat(path, **kwargs):
+        if refused and HIGH in Path(path).name:
+            raise PermissionError(13, "denied", os.fspath(path))
+        return real_lstat(path, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", unlink)
+    monkeypatch.setattr(os, "lstat", lstat)
+    monkeypatch.setattr(cleanup, "_lstat", lstat)
+    body = apply()
+    monkeypatch.undo()
+    assert [x["deleted"] for x in body["results"]] == [False, False], body
+    assert "removing-" not in json.dumps(body["results"])  # both have their names back
+    assert body["bytes_freed"] == 0
+    assert _listing(run) == before
+
+
 def test_storage_first_staged_expert_edited_during_second_move_keeps_pair(client, mgr, tmp_path, monkeypatch):
     job = _job(mgr, tmp_path)
     run = _pair_run(tmp_path)
@@ -1696,8 +1726,8 @@ def test_storage_putting_back_never_replaces_a_file(tmp_path):
 
 
 def test_storage_pair_removal_that_cant_be_verified_names_no_place(client, mgr, tmp_path, monkeypatch):
-    """The files are gone but the look afterwards failed: each says so, names
-    no place and counts nothing as freed; the second is not kept without the first."""
+    """The first file is gone but the look afterwards failed: it says so,
+    names no place and counts nothing as freed; the second is not touched."""
     job = _job(mgr, tmp_path)
     run = _pair_run(tmp_path)
     apply = _pair_delete(client, _rid(job), PICK)
@@ -1705,8 +1735,9 @@ def test_storage_pair_removal_that_cant_be_verified_names_no_place(client, mgr, 
     body = apply()
     assert "removing-" not in json.dumps(body["results"]), body
     monkeypatch.undo()
-    assert not [p.name for p in run.iterdir() if "run1_000100" in p.name]
+    assert [p.name for p in run.iterdir() if "run1_000100" in p.name] == [LOW]
     assert all(not x["deleted"] and "not verified" in x["error"] for x in body["results"])
+    assert "its name could not be given back" in {x["name"]: x for x in body["results"]}[HIGH]["error"]
     assert body["bytes_freed"] == 0
 
 

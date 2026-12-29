@@ -366,8 +366,9 @@ def _remove_together(run_dir: Path, items: list[RunItem], stamps) -> list[tuple[
     Every item is moved aside, which the OS refuses while another process
     holds a file of it. Once all are, each must still be the one previewed;
     only then is one removed, under its new name, so a file written since at
-    the old one is never touched. Until something is gone, any failure puts
-    all of them back. A crash in between leaves them listed as leftovers.
+    the old one is never touched. The first item not shown gone ends it: with
+    nothing gone yet all are put back, else (or when a folder may be half
+    gone) what is left stays aside, listed as a leftover, as after a crash.
     """
     moved: list[Path] = []
 
@@ -396,9 +397,11 @@ def _remove_together(run_dir: Path, items: list[RunItem], stamps) -> list[tuple[
     results: list[tuple[bool, str | None]] = []
     for item, staged in zip(items, moved):
         removed, error = (remove_tree_verified if item.kind == "state" else remove_file_verified)(staged)
-        if not removed and not results and _changed(staged, item, stamps[item.name]) is None:
-            return refused(item, str(error))
-        results.append((removed, None if removed else place(staged, str(error))))
+        if not removed:
+            if not results and item.kind != "state":
+                return refused(item, str(error))
+            return results + [(False, place(s, f"{item.name}: {error}")) for s in moved[len(results):]]
+        results.append((True, None))
     return results
 
 

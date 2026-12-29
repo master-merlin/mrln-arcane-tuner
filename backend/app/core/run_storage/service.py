@@ -9,8 +9,10 @@ token); it refuses when the plan or the folder differs from what the user
 previewed and confirmed, and re-checks each item's identity before its delete.
 
 Out of reach, and accepted: a process that keeps a file open and writes to it
-in the instant between the last check and its unlink. No job of this app does,
-since none runs on a run that can be cleaned.
+in the instant between the last check and its unlink, or one that writes into a
+state folder under the name we moved it to while it is removed (an entry in it
+that fails is tried once more). No job of this app does, since none runs on a
+run that can be cleaned.
 """
 from __future__ import annotations
 

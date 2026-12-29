@@ -1309,7 +1309,7 @@ def test_storage_pair_with_a_locked_file_stays_whole(client, mgr, tmp_path, monk
     real_rename, real_unlink, unlinked = os.rename, os.unlink, []
 
     def unlink(path, **kwargs):
-        if "run1_000100" in Path(path).name and len(unlinked) < 2:  # and its one retry
+        if "run1_000100" in Path(path).name and not unlinked:
             unlinked.append(path)
             raise PermissionError(13, "in use", os.fspath(path))
         return real_unlink(path, **kwargs)
@@ -1498,7 +1498,7 @@ def test_storage_state_left_aside_is_never_the_resume_state(client, mgr, tmp_pat
     assert marks["checkpoint-000100"] is True and marks[left] is False
 
 
-def test_storage_single_weight_replaced_during_unlink_retry_stays(client, mgr, tmp_path, monkeypatch):
+def test_storage_single_weight_written_again_as_its_unlink_fails_stays(client, mgr, tmp_path, monkeypatch):
     job = _job(mgr, tmp_path)
     run = _fixture(tmp_path, FIX_B)
     name = "run1_000100.safetensors"
@@ -1516,7 +1516,9 @@ def test_storage_single_weight_replaced_during_unlink_retry_stays(client, mgr, t
     monkeypatch.setattr(os, "unlink", unlink)
     body = _apply(client, _rid(job), PICK, plan, names=[name]).json()
     assert refused and (run / name).read_bytes() == b"new"
-    assert (body["results"][0]["deleted"], body["bytes_freed"]) == (True, 100)  # the previewed one
+    assert (body["results"][0]["deleted"], body["bytes_freed"]) == (False, 0)
+    left = next(p for p in run.iterdir() if p.name.startswith(f".{name}"))  # the previewed one
+    assert left.stat().st_size == 100 and left.name in body["results"][0]["error"]
 
 
 @pytest.mark.parametrize("record", ["manifest.json", "training_state.json"])
@@ -1553,6 +1555,29 @@ def test_storage_damaged_save_that_reads_fine_is_deleted(client, mgr, tmp_path):
     body = _apply(client, _rid(job), PICK, plan, names=["checkpoint-000200"]).json()
     assert body["results"][0]["deleted"] is True, body
     assert not (run / "checkpoint-000200").exists()
+
+
+def test_storage_single_weight_staged_replacement_during_unlink_retry_stays(client, mgr, tmp_path, monkeypatch):
+    """Another file takes the staged name as the unlink fails: it is not tried again."""
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    name = "run1_000100.safetensors"
+    plan = _preview(client, _rid(job), PICK, names=[name])
+    real, refused = os.unlink, []
+
+    def unlink(path, **kwargs):
+        if name in Path(path).name and not refused:
+            refused.append(path)
+            (tmp_path / "new.bin").write_bytes(b"new")
+            os.replace(tmp_path / "new.bin", path)
+            raise PermissionError(13, "in use", os.fspath(path))
+        return real(path, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", unlink)
+    body = _apply(client, _rid(job), PICK, plan, names=[name]).json()
+    assert (body["results"][0]["deleted"], body["bytes_freed"]) == (False, 0)
+    assert "in use" in body["results"][0]["error"]
+    assert (run / name).read_bytes() == b"new"
 
 
 def test_storage_first_staged_expert_edited_during_second_move_keeps_pair(client, mgr, tmp_path, monkeypatch):

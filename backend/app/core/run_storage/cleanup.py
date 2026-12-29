@@ -3,7 +3,7 @@
 A call returning is no proof: on Windows an antivirus scan or an indexer can
 hold a file, ``shutil.rmtree`` with an error handler swallows it, and a caller
 would then tell the user "deleted" while the bytes are still there. Each
-function here retries once and then reports what the disk shows.
+function here reports what the disk shows.
 """
 from __future__ import annotations
 
@@ -50,7 +50,11 @@ def look(path: Path) -> tuple[bool, str | None]:
 
 
 def remove_tree_verified(target: Path) -> tuple[bool, str | None]:
-    """Remove a folder tree; ``(removed, error)`` with ``removed`` read from disk."""
+    """Remove a folder tree; ``(removed, error)`` with ``removed`` read from disk.
+
+    An entry that fails is tried once more: a scanner's short lock would
+    otherwise leave half a folder.
+    """
     retry_errors: list[str] = []
 
     def _on_error(func, err_path, exc):  # noqa: ANN001
@@ -66,22 +70,18 @@ def remove_tree_verified(target: Path) -> tuple[bool, str | None]:
 
 
 def remove_file_verified(target: Path) -> tuple[bool, str | None]:
-    """Remove one file (or a link itself); ``(removed, error)`` read from disk."""
-    error: str | None = None
-    for attempt in range(2):
-        try:
-            os.unlink(target)
-            break
-        except FileNotFoundError:
-            break
-        except PermissionError as exc:
-            error = str(exc)
-            if attempt == 0:
-                time.sleep(RETRY_DELAY_S)
-        except OSError as exc:
-            error = str(exc)
-            break
-    return _verdict(target, error or "the file is still on disk")
+    """Remove one file (or a link itself); ``(removed, error)`` read from disk.
+
+    Never tried twice: by then the name could hold another file.
+    """
+    error = "the file is still on disk"
+    try:
+        os.unlink(target)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        error = str(exc)
+    return _verdict(target, error)
 
 
 def put_back(staged: Path, target: Path) -> str:

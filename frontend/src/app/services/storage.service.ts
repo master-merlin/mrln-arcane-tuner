@@ -1,6 +1,7 @@
 import { Injectable, inject, signal } from '@angular/core';
 import { HttpClient, HttpParams } from '@angular/common/http';
 import { Observable, catchError, concatMap, defer, from, map, of, retry, throwError, timeout, timer } from 'rxjs';
+import { STORAGE_BUSY } from '../interceptors/transient-error.interceptor';
 import { formatBytes } from '../shared/format-bytes';
 import { plural } from '../shared/plural';
 import { RuntimeConfigService } from './runtime-config.service';
@@ -171,8 +172,9 @@ function resent<T>(request: Observable<T>): Observable<T> {
         let running = 0;
         return request.pipe(retry({
             delay: (err: StorageHttpError) => {
-                if (err?.status === 503 && busy < BUSY_WAITS.length) return timer(BUSY_WAITS[busy++]);
-                if (err?.error?.error_code === 'STORAGE_CLEANUP_RUNNING' && running++ < RUNNING_WAITS) {
+                const code = err?.error?.error_code;
+                if (code === STORAGE_BUSY && busy < BUSY_WAITS.length) return timer(BUSY_WAITS[busy++]);
+                if (code === 'STORAGE_CLEANUP_RUNNING' && running++ < RUNNING_WAITS) {
                     return timer(RUNNING_WAIT);
                 }
                 return throwError(() => err);

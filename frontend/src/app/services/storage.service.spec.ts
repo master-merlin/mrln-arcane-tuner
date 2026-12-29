@@ -2,7 +2,7 @@ import { TestBed } from '@angular/core/testing';
 import { provideHttpClient, withInterceptors } from '@angular/common/http';
 import { HttpClientTestingModule, HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { transientErrorInterceptor } from '../interceptors/transient-error.interceptor';
-import { StorageService, type BatchStep, type CleanupResult } from './storage.service';
+import { StorageService, storageErrorText, type BatchStep, type CleanupResult, type StorageHttpError } from './storage.service';
 import { RuntimeConfigService } from './runtime-config.service';
 import { ToastService } from './toast';
 
@@ -15,6 +15,9 @@ const RESULT: CleanupResult = {
     plan_token: 't1',
     results: [{ name: 'checkpoint-000100', deleted: true, error: null }],
 };
+
+/** The server's refusal while all its storage slots are taken. */
+const BUSY = { detail: 'Storage is busy; try again shortly', error_code: 'STORAGE_BUSY' };
 
 describe('StorageService', () => {
     let svc: StorageService;
@@ -72,7 +75,7 @@ describe('StorageService', () => {
         const ask = () => svc.cleanupRun('J1', { preset: 'keep_last', dry_run: true })
             .subscribe({ next: v => seen.push(v), error: (e: { status: number }) => seen.push(e.status) });
         const busy = () => http.expectOne('/api/storage/runs/J1/cleanup')
-            .flush({ detail: 'Storage is busy' }, { status: 503, statusText: 'Busy' });
+            .flush(BUSY, { status: 503, statusText: 'Busy' });
         const waits = [1000, 2000, 4000];
         ask();
         for (const wait of waits) {
@@ -107,8 +110,21 @@ describe('StorageService', () => {
         http.expectNone('/api/storage/runs/J1/cleanup');
     });
 
-    it("the list and a detail ask a busy server again through the app's interceptor", () => {
+    it.each([
+        ['a server that is down', { detail: 'upstream down' }],
+        ['another refusal', { detail: 'no', error_code: 'HTTP_503' }],
+    ])('a 503 of %s is not asked again', (_who, body) => {
         vi.useFakeTimers();
+        const seen: number[] = [];
+        svc.cleanupRun('J1', { preset: 'keep_last', dry_run: true }).subscribe({ error: (e: { status: number }) => seen.push(e.status) });
+        http.expectOne('/api/storage/runs/J1/cleanup').flush(body, { status: 503, statusText: 'x' });
+        expect(seen).toEqual([503]);
+        vi.advanceTimersByTime(60_000);
+        http.expectNone('/api/storage/runs/J1/cleanup');
+    });
+
+    /** The service behind the interceptor the app installs. */
+    function throughInterceptor(): void {
         TestBed.resetTestingModule();
         TestBed.configureTestingModule({
             providers: [
@@ -119,11 +135,37 @@ describe('StorageService', () => {
         });
         svc = TestBed.inject(StorageService);
         http = TestBed.inject(HttpTestingController);
+    }
+
+    it("an exhausted busy cleanup keeps the server's reason through the app's interceptor", () => {
+        vi.useFakeTimers();
+        throughInterceptor();
+        const url = '/api/storage/runs/J1/cleanup';
+        const exhaust = () => {
+            for (const wait of [1000, 2000, 4000, 0]) {
+                http.expectOne(url).flush(BUSY, { status: 503, statusText: 'Busy' });
+                vi.advanceTimersByTime(wait);
+            }
+            http.expectNone(url);
+        };
+        const seen: string[] = [];
+        svc.cleanupRun('J1', { preset: 'keep_last', dry_run: true })
+            .subscribe({ error: (e: StorageHttpError) => seen.push(storageErrorText(e)) });
+        exhaust();
+        expect(seen).toEqual([BUSY.detail]);
+        svc.applyBatch([{ runId: 'J1', runName: 'J1_dev', runDir: '/out/J1_dev', body: { preset: 'delete_all', dry_run: false } }]);
+        exhaust();
+        expect(svc.batch()).toMatchObject({ running: false, outcomes: [{ error: BUSY.detail, lost: false }] });
+    });
+
+    it("the list and a detail ask a busy server again through the app's interceptor", () => {
+        vi.useFakeTimers();
+        throughInterceptor();
         const seen: unknown[] = [];
         svc.listRuns().subscribe(v => seen.push(v));
         svc.getRun('J1').subscribe(v => seen.push(v));
         for (const url of ['/api/storage/runs?sizes=true', '/api/storage/runs/J1']) {
-            http.expectOne(url).flush({ detail: 'Storage is busy' }, { status: 503, statusText: 'Busy' });
+            http.expectOne(url).flush(BUSY, { status: 503, statusText: 'Busy' });
         }
         vi.advanceTimersByTime(1000);
         http.expectOne('/api/storage/runs?sizes=true').flush(['list']);
@@ -187,7 +229,7 @@ describe('StorageService', () => {
         it('a busy server is asked again before the run is refused', () => {
             vi.useFakeTimers();
             svc.applyBatch([step('J1')]);
-            refuse('J1', 503);
+            refuse('J1', 503, BUSY);
             http.expectNone(url('J1'));
             vi.advanceTimersByTime(1000);
             http.expectOne(url('J1')).flush(RESULT);

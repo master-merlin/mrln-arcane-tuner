@@ -465,6 +465,19 @@ def test_a_fifth_concurrent_scan_is_refused(client, mgr):
             storage_routes._in_flight.release()
 
 
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_storage_busy_refusal_has_its_own_error_code(client, mgr, tmp_path, monkeypatch, dry_run):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    before = _listing(run)
+    monkeypatch.setattr(storage_routes, "_in_flight", threading.BoundedSemaphore(1))
+    with storage_routes._in_flight:
+        r = client.post(f"/api/storage/runs/{_rid(job)}/cleanup", json={"preset": "delete_all", "dry_run": dry_run})
+    assert (r.status_code, r.json()["error_code"]) == (503, "STORAGE_BUSY")
+    assert r.json()["detail"] == "Storage is busy; try again shortly"
+    assert _listing(run) == before
+
+
 def test_a_cancelled_request_keeps_its_slot_until_its_work_ends():
     """The slot follows the executor work, not the coroutine awaiting it."""
     entered, release = threading.Event(), threading.Event()

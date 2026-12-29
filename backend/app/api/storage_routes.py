@@ -34,6 +34,15 @@ _in_flight = threading.BoundedSemaphore(4)
 _apply_lock = threading.Lock()
 
 
+class StorageBusy(HTTPException):
+    """Every slot is taken: refused before any work, so the client may ask again."""
+
+    error_code = "STORAGE_BUSY"
+
+    def __init__(self) -> None:
+        super().__init__(status_code=503, detail="Storage is busy; try again shortly")
+
+
 class CleanupRunning(HTTPException):
     """A second apply: refused before it starts, so the client may ask again."""
 
@@ -59,7 +68,7 @@ async def _run(fn, *args, **kwargs) -> Any:  # noqa: ANN001
     running.
     """
     if not _in_flight.acquire(blocking=False):
-        raise HTTPException(status_code=503, detail="Storage is busy; try again shortly")
+        raise StorageBusy
     try:
         work = _storage_executor.submit(partial(fn, *args, **kwargs))
     except BaseException:

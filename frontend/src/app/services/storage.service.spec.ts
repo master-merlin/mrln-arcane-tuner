@@ -1,5 +1,7 @@
 import { TestBed } from '@angular/core/testing';
-import { HttpClientTestingModule, HttpTestingController } from '@angular/common/http/testing';
+import { provideHttpClient, withInterceptors } from '@angular/common/http';
+import { HttpClientTestingModule, HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
+import { transientErrorInterceptor } from '../interceptors/transient-error.interceptor';
 import { StorageService, type BatchStep, type CleanupResult } from './storage.service';
 import { RuntimeConfigService } from './runtime-config.service';
 import { run } from '../../testing/checkpoint-runs';
@@ -34,7 +36,10 @@ describe('StorageService', () => {
         http = TestBed.inject(HttpTestingController);
     });
 
-    afterEach(() => http.verify());
+    afterEach(() => {
+        vi.useRealTimers();
+        http.verify();
+    });
 
     it('lists runs with their sizes, filtered by a dataset when one is given', () => {
         svc.listRuns().subscribe();
@@ -94,6 +99,56 @@ describe('StorageService', () => {
         req.flush(RESULT);
     });
 
+    it('a dry run asks a busy server again, three times at most', () => {
+        vi.useFakeTimers();
+        const seen: unknown[] = [];
+        const ask = () => svc.cleanupRun('J1', { preset: 'keep_last', dry_run: true })
+            .subscribe({ next: v => seen.push(v), error: (e: { status: number }) => seen.push(e.status) });
+        const busy = () => http.expectOne('/api/storage/runs/J1/cleanup')
+            .flush({ detail: 'Storage is busy' }, { status: 503, statusText: 'Busy' });
+        const waits = [1000, 2000, 4000];
+        ask();
+        for (const wait of waits) {
+            busy();
+            vi.advanceTimersByTime(wait - 1);
+            http.expectNone('/api/storage/runs/J1/cleanup');
+            vi.advanceTimersByTime(1);
+        }
+        http.expectOne('/api/storage/runs/J1/cleanup').flush(RESULT);
+        expect(seen).toEqual([RESULT]);
+        ask();
+        for (const wait of waits) {
+            busy();
+            vi.advanceTimersByTime(wait);
+        }
+        busy();
+        expect(seen).toEqual([RESULT, 503]);
+    });
+
+    it("the list and a detail ask a busy server again through the app's interceptor", () => {
+        vi.useFakeTimers();
+        TestBed.resetTestingModule();
+        TestBed.configureTestingModule({
+            providers: [
+                provideHttpClient(withInterceptors([transientErrorInterceptor])), provideHttpClientTesting(),
+                { provide: RuntimeConfigService, useValue: { apiUrl: '/api' } },
+                { provide: ToastService, useValue: toast },
+            ],
+        });
+        svc = TestBed.inject(StorageService);
+        http = TestBed.inject(HttpTestingController);
+        const seen: unknown[] = [];
+        svc.listRuns().subscribe(v => seen.push(v));
+        svc.getRun('J1').subscribe(v => seen.push(v));
+        for (const url of ['/api/storage/runs?sizes=true', '/api/storage/runs/J1']) {
+            http.expectOne(url).flush({ detail: 'Storage is busy' }, { status: 503, statusText: 'Busy' });
+        }
+        vi.advanceTimersByTime(1000);
+        http.expectOne('/api/storage/runs?sizes=true').flush(['list']);
+        http.expectOne('/api/storage/runs/J1').flush('detail');
+        expect(seen).toEqual([['list'], 'detail']);
+    });
+
     it('a purge notice is a new object each time, the same dataset twice included', () => {
         expect(svc.latentPurged()).toBeNull();
         svc.notifyLatentPurged('ds1');
@@ -134,13 +189,63 @@ describe('StorageService', () => {
             expect([batch.running, batch.total, batch.done]).toEqual([false, 2, 2]);
             expect(batch.outcomes[0]).toEqual({
                 runId: 'J1', runName: 'J1_dev', runDir: '/out/J1_dev',
-                deleted: 0, freed: 0, failed: [], error: 'job J1 is pending',
+                deleted: 0, freed: 0, failed: [], error: 'job J1 is pending', lost: false,
             });
             expect(toast.success).not.toHaveBeenCalled();
             expect(toast.error).toHaveBeenCalledTimes(1);
             const said = toast.error.mock.calls[0][0] as string;
             expect(said).toContain('/out/J1_dev: job J1 is pending');
             expect(said).toContain('Deleted 1 item, freed 1000 B');
+        });
+
+        const refuse = (id: string, status: number, body: object = { detail: 'refused' }) =>
+            http.expectOne(url(id)).flush(body, { status, statusText: 'x' });
+        const RUNNING = { detail: 'another storage cleanup is running', error_code: 'STORAGE_CLEANUP_RUNNING' };
+
+        it('a busy server is asked again before the run is refused', () => {
+            vi.useFakeTimers();
+            svc.applyBatch([step('J1')]);
+            refuse('J1', 503);
+            http.expectNone(url('J1'));
+            vi.advanceTimersByTime(1000);
+            http.expectOne(url('J1')).flush(RESULT);
+            expect(svc.batch()!.outcomes[0]).toMatchObject({ deleted: 1, error: null });
+        });
+
+        it.each([0, 502, 504, 524])('a lost answer (%i) is neither deleted nor failed, and the next run goes on', status => {
+            svc.applyBatch([step('J1'), step('J3')]);
+            if (status) refuse('J1', status);
+            else http.expectOne(url('J1')).error(new ProgressEvent('error'));
+            http.expectOne(url('J3')).flush(RESULT);
+            expect(svc.batch()!.outcomes[0]).toMatchObject({ deleted: 0, freed: 0, failed: [], error: null, lost: true });
+            const said = toast.error.mock.calls[0][0] as string;
+            expect(said).toContain('Deleted 1 item, freed 1000 B.');
+            expect(said).toContain('/out/J1_dev: no answer; the delete may still be running or done');
+            expect(said).not.toContain('Not deleted');
+        });
+
+        it('waits for another cleanup to end before the next run', () => {
+            vi.useFakeTimers();
+            svc.applyBatch([step('J1'), step('J3')]);
+            refuse('J1', 504);
+            refuse('J3', 409, RUNNING);
+            vi.advanceTimersByTime(5000);
+            refuse('J3', 409, RUNNING);
+            vi.advanceTimersByTime(5000);
+            http.expectOne(url('J3')).flush(RESULT);
+            expect(svc.batch()!.outcomes[1]).toMatchObject({ deleted: 1, error: null });
+        });
+
+        it('gives up on another cleanup after a minute', () => {
+            vi.useFakeTimers();
+            svc.applyBatch([step('J1')]);
+            for (let waited = 0; waited < 60; waited += 5) {
+                refuse('J1', 409, RUNNING);
+                expect(svc.batch()!.running).toBe(true);
+                vi.advanceTimersByTime(5000);
+            }
+            refuse('J1', 409, RUNNING);
+            expect(svc.batch()!.outcomes[0].error).toBe('another storage cleanup is running');
         });
 
         it('a second batch while one runs is refused, and an empty one sends nothing', () => {

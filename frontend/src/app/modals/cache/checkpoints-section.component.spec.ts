@@ -518,6 +518,15 @@ describe('CheckpointsSectionComponent — a batch', () => {
         expect(storage.listRuns).toHaveBeenCalledTimes(2);
     });
 
+    it('a run whose answer was lost is not listed as not deleted', () => {
+        storage.batch.set({ running: false, total: 1, done: 1, outcomes: [{ ...outcome('J1'), deleted: 0, lost: true }] });
+        const fixture = setup();
+        const list = text(fixture.nativeElement.querySelector('.cp-failures'));
+        expect(list).toContain('/out/J1_dev: no answer; the delete may still be running or done');
+        expect(list).not.toContain('Not deleted');
+        expect(find(fixture, 'dismiss')).not.toBeNull();
+    });
+
     it('a finished batch lists each failure with its reason', () => {
         storage.batch.set({
             running: false, total: 2, done: 2, outcomes: [

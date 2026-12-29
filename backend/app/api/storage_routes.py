@@ -34,6 +34,15 @@ _in_flight = threading.BoundedSemaphore(4)
 _apply_lock = threading.Lock()
 
 
+class CleanupRunning(HTTPException):
+    """A second apply: refused before it starts, so the client may ask again."""
+
+    error_code = "STORAGE_CLEANUP_RUNNING"
+
+    def __init__(self) -> None:
+        super().__init__(status_code=409, detail="another storage cleanup is running; try again when it ends")
+
+
 def get_job_manager():
     """The job manager the routes act on (a seam for tests)."""
     from app.core.job_manager import job_manager
@@ -80,7 +89,7 @@ async def run_detail(run_id: str):
 
 def _locked_apply(**kwargs) -> dict:
     if not _apply_lock.acquire(blocking=False):
-        raise service.PlanChanged("another storage cleanup is running; try again when it ends")
+        raise CleanupRunning
     try:
         return service.cleanup_run(**kwargs)
     finally:

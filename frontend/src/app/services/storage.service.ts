@@ -1,6 +1,6 @@
 import { Injectable, inject, signal } from '@angular/core';
 import { HttpClient, HttpParams } from '@angular/common/http';
-import { Observable, catchError, concatMap, from, map, of, tap } from 'rxjs';
+import { Observable, catchError, concatMap, defer, from, map, of, retry, tap, throwError, timer } from 'rxjs';
 import { formatBytes } from '../shared/format-bytes';
 import { plural } from '../shared/plural';
 import { RuntimeConfigService } from './runtime-config.service';
@@ -111,6 +111,13 @@ export interface BatchOutcome extends RunRef {
     failed: { name: string; error: string }[];
     /** Why the whole run was refused, or null. */
     error: string | null;
+    /** No answer came: what became of the run is not known. */
+    lost?: boolean;
+}
+
+/** The runs whose answer was lost, one line each: neither deleted nor kept for sure. */
+export function lostLines(outcomes: BatchOutcome[]): string[] {
+    return outcomes.filter(o => o.lost).map(o => `${o.runDir}: no answer; the delete may still be running or done`);
 }
 
 /** What the outcomes left undeleted and why, one line each. */
@@ -128,7 +135,7 @@ export interface StorageBatch {
     outcomes: BatchOutcome[];
 }
 
-export type StorageHttpError = { status?: number; error?: { detail?: unknown } | null; message?: string };
+export type StorageHttpError = { status?: number; error?: { detail?: unknown; error_code?: string } | null; message?: string };
 
 /** The server's reason, or the transport's. */
 export function storageErrorText(err: StorageHttpError): string {
@@ -137,6 +144,37 @@ export function storageErrorText(err: StorageHttpError): string {
 }
 
 const TOAST_FAILURES = 3;
+
+/** The waits (ms) before a cleanup is sent again to a server that had no free slot. */
+const BUSY_WAITS = [1000, 2000, 4000];
+/** The wait (ms) for another cleanup to end, and how often: a minute in all. */
+const RUNNING_WAIT = 5000;
+const RUNNING_WAITS = 12;
+
+/** A gateway's word that the server's answer did not come (520 to 524: a proxy such as Cloudflare). */
+const GATEWAY = new Set([502, 504, 520, 522, 524]);
+
+/** The request went out and no whole answer came back: the server may have acted on it. */
+function answerLost(status: number | undefined): boolean {
+    return !status || status < 400 || GATEWAY.has(status);
+}
+
+/** Send again what the server refused before it started: no free slot, or another cleanup running. */
+function resent<T>(request: Observable<T>): Observable<T> {
+    return defer(() => {
+        let busy = 0;
+        let running = 0;
+        return request.pipe(retry({
+            delay: (err: StorageHttpError) => {
+                if (err?.status === 503 && busy < BUSY_WAITS.length) return timer(BUSY_WAITS[busy++]);
+                if (err?.error?.error_code === 'STORAGE_CLEANUP_RUNNING' && running++ < RUNNING_WAITS) {
+                    return timer(RUNNING_WAIT);
+                }
+                return throwError(() => err);
+            },
+        }));
+    });
+}
 
 /**
  * Training run folders and their checkpoint cleanup (`/api/storage/runs`).
@@ -182,8 +220,9 @@ export class StorageService {
         return this.http.get<StorageRunDetail>(`${this.baseUrl}/${encodeURIComponent(runId)}`);
     }
 
+    /** A preview or an apply. The reads above are sent again by the app's interceptor; a POST is not. */
     cleanupRun(runId: string, body: CleanupRequest): Observable<CleanupResult> {
-        return this.http.post<CleanupResult>(`${this.baseUrl}/${encodeURIComponent(runId)}/cleanup`, body);
+        return resent(this.http.post<CleanupResult>(`${this.baseUrl}/${encodeURIComponent(runId)}/cleanup`, body));
     }
 
     /**
@@ -219,9 +258,10 @@ export class StorageService {
                     .map(r => ({ name: r.name, error: r.error ?? 'unknown error' })),
                 error: null,
             })),
-            catchError((err: StorageHttpError) => of({
-                ...run, deleted: 0, freed: 0, failed: [], error: storageErrorText(err),
-            })),
+            catchError((err: StorageHttpError) => {
+                const lost = answerLost(err?.status);
+                return of({ ...run, deleted: 0, freed: 0, failed: [], error: lost ? null : storageErrorText(err), lost });
+            }),
         );
     }
 
@@ -229,14 +269,14 @@ export class StorageService {
         const deleted = outcomes.reduce((n, o) => n + o.deleted, 0);
         const freed = outcomes.reduce((n, o) => n + o.freed, 0);
         const sum = `Deleted ${plural(deleted, 'item')}, freed ${formatBytes(freed)}.`;
-        const failures = failureLines(outcomes);
-        if (!failures.length) {
-            this.toast.success(sum);
-            return;
-        }
-        const more = failures.length - TOAST_FAILURES;
-        this.toast.error(`${sum} Not deleted: ${failures.slice(0, TOAST_FAILURES).join('; ')}`
-            + (more > 0 ? `; and ${more} more` : ''));
+        const some = (title: string, lines: string[]) => {
+            const more = lines.length - TOAST_FAILURES;
+            return lines.length
+                ? ` ${title}: ${lines.slice(0, TOAST_FAILURES).join('; ')}${more > 0 ? `; and ${more} more` : ''}` : '';
+        };
+        const trouble = some('Not deleted', failureLines(outcomes)) + some('Not known', lostLines(outcomes));
+        if (trouble) this.toast.error(sum + trouble);
+        else this.toast.success(sum);
     }
 
     /** A latent-cache purge of `dataset` answered: the section showing it reloads. */

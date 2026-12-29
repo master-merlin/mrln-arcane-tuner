@@ -5,7 +5,7 @@ import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { EMPTY, Observable, Subject, catchError, concatMap, from, map, mergeMap, of, switchMap, toArray } from 'rxjs';
 import { IcoComponent } from '../../icons/ico.component';
 import {
-    StorageService, failureLines, runRef, storageErrorText, type CleanupRequest, type StorageHttpError,
+    StorageService, failureLines, lostLines, runRef, storageErrorText, type CleanupRequest, type StorageHttpError,
     type StoragePresetId, type StorageRun, type StorageRunDetail,
 } from '../../services/storage.service';
 import { ToastService } from '../../services/toast';
@@ -85,13 +85,17 @@ type Answer = { planned: PlannedRun } | { skipped: SkippedRun; stale: boolean };
 
         @if (progress(); as p) {
             <div class="cp-status" role="status">{{ p }}</div>
-        } @else if (failures().length) {
+        } @else if (trouble().length) {
             <div class="cp-status cp-failures" role="alert">
-                <div class="cp-failures-head">
-                    <app-ico name="AlertTriangle" [size]="13"/> Not deleted:
-                    <button class="btn sm ghost" type="button" data-action="dismiss" (click)="dismiss()">Dismiss</button>
-                </div>
-                @for (f of failures(); track $index) { <div class="mono">{{ f }}</div> }
+                @for (t of trouble(); track t.title) {
+                    <div class="cp-failures-head">
+                        <app-ico name="AlertTriangle" [size]="13"/> {{ t.title }}
+                        @if ($first) {
+                            <button class="btn sm ghost" type="button" data-action="dismiss" (click)="dismiss()">Dismiss</button>
+                        }
+                    </div>
+                    @for (line of t.lines; track $index) { <div class="mono">{{ line }}</div> }
+                }
             </div>
         }
 
@@ -174,10 +178,16 @@ export class CheckpointsSectionComponent implements OnInit {
         if (batch?.running) return `Deleting ${batch.done} of ${batch.total}…`;
         return this.checking() ? 'Checking what can be deleted…' : null;
     });
-    protected failures = computed(() => [
-        ...this.refused().map(s => `${s.runDir}: ${s.reason}`),
-        ...failureLines(this.storage.batch()?.outcomes ?? []),
-    ]);
+    protected trouble = computed(() => {
+        const outcomes = this.storage.batch()?.outcomes ?? [];
+        return [
+            {
+                title: 'Not deleted:',
+                lines: [...this.refused().map(s => `${s.runDir}: ${s.reason}`), ...failureLines(outcomes)],
+            },
+            { title: 'Not known:', lines: lostLines(outcomes) },
+        ].filter(t => t.lines.length);
+    });
     private withItems = computed(() =>
         (this.runs() ?? []).filter(r => r.exists && r.state_count + r.weights_count > 0));
 

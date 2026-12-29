@@ -269,10 +269,13 @@ def _error_code_for(status_code: int) -> str:
 
 @app.exception_handler(StarletteHTTPException)
 async def http_exception_handler(request: Request, exc: StarletteHTTPException):
-    """Wrap every ``HTTPException`` (404/409/400/…) in the standard envelope."""
+    """Wrap every ``HTTPException`` (404/409/400/…) in the standard envelope.
+
+    One that carries an ``error_code`` of its own keeps it.
+    """
     envelope = ErrorResponse(
         detail=exc.detail,
-        error_code=_error_code_for(exc.status_code),
+        error_code=getattr(exc, "error_code", None) or _error_code_for(exc.status_code),
     )
     return JSONResponse(
         status_code=exc.status_code,

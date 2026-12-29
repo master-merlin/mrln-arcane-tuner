@@ -535,6 +535,21 @@ def test_cancelled_requests_still_queued_give_their_slots_back():
     assert storage_routes._in_flight._value == 4, "a cancelled queued request kept its slot"
 
 
+def test_storage_apply_while_another_runs_has_its_own_error_code(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    plan = _preview(client, _rid(job), "delete_all")
+    before = _listing(run)
+    with storage_routes._apply_lock:
+        r = _apply(client, _rid(job), "delete_all", plan)
+    assert (r.status_code, r.json()["error_code"]) == (409, "STORAGE_CLEANUP_RUNNING")
+    assert "another storage cleanup is running" in r.json()["detail"]
+    assert _listing(run) == before
+    # Any other conflict keeps the general code.
+    r = _apply(client, _rid(job), "delete_all", {**plan, "plan_token": "x"})
+    assert (r.status_code, r.json()["error_code"]) == (409, "CONFLICT")
+
+
 def test_bad_requests_use_the_error_envelope(client, mgr, tmp_path):
     job = _job(mgr, tmp_path)
     _fixture(tmp_path, FIX_B)

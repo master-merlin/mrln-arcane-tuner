@@ -45,6 +45,7 @@ class RunItem:
     bytes: int
     link: bool = False
     problem: str | None = None
+    digest: str | None = None  # of the files in a sized state folder (``tree_bytes``)
 
 
 @dataclass(frozen=True)

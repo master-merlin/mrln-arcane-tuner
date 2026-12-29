@@ -141,6 +141,7 @@ class TreeSize:
     bytes: int
     linked: bool
     error: str | None
+    digest: str | None = None  # of every file's path, size and mtime; None with an error
 
 
 @dataclass(frozen=True)
@@ -314,11 +315,17 @@ def is_link(path: Path) -> bool:
 
 
 def tree_bytes(path: Path) -> TreeSize:
-    """The bytes of the files under ``path``, whether it holds a link, and the
-    first entry that could not be read; links are never followed."""
+    """The bytes of the files under ``path``, whether it holds a link, the
+    first entry that could not be read, and a digest that changes with any
+    file's path, size or change time; links are never followed.
+
+    Sizes and times come from ``os.lstat``: on Windows a directory listing can
+    still give the old ones for a file rewritten in place.
+    """
     total, linked = 0, False
+    seen: list[tuple[str, int, int] | tuple[str, str | None]] = []
     try:
-        entries = list(os.scandir(path))
+        entries = sorted(os.scandir(path), key=lambda e: e.name)
     except OSError as exc:
         return TreeSize(0, False, str(exc))
     for entry in entries:
@@ -330,11 +337,14 @@ def tree_bytes(path: Path) -> TreeSize:
                 if inner.error:
                     return TreeSize(0, linked or inner.linked, inner.error)
                 total, linked = total + inner.bytes, linked or inner.linked
+                seen.append((entry.name, inner.digest))
             elif entry.is_file(follow_symlinks=False):
-                total += entry.stat(follow_symlinks=False).st_size
+                st = os.lstat(entry.path)
+                total += st.st_size
+                seen.append((entry.name, st.st_size, st.st_mtime_ns))
         except OSError as exc:
             return TreeSize(0, linked, str(exc))
-    return TreeSize(total, linked, None)
+    return TreeSize(total, linked, None, hashlib.sha256(json.dumps(seen).encode()).hexdigest())
 
 
 def _name_leaves(rel: object) -> bool:
@@ -436,7 +446,7 @@ def _item(entry: os.DirEntry, weights: Weights, sizes: bool) -> RunItem | None:
         linked = tree.linked or leaves
         if problem and not linked:
             return RunItem(entry.name, kind, step, is_final, 0, problem=problem)
-        return RunItem(entry.name, kind, step, is_final, 0 if linked else tree.bytes, linked)
+        return RunItem(entry.name, kind, step, is_final, 0 if linked else tree.bytes, linked, digest=tree.digest)
     try:
         size = entry.stat(follow_symlinks=False).st_size
     except OSError as exc:

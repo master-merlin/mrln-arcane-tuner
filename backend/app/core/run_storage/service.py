@@ -245,6 +245,8 @@ def _token(
 ) -> tuple[str, dict[str, tuple[int, int] | None]]:
     """The plan's token, and each delete item's ``(st_ino, st_mtime_ns)`` it hashed.
 
+    A state folder's own stamp says nothing of a file rewritten inside it, so
+    the digest of its files is covered too.
     ``resume`` names the items a job would resume from; the token covers the
     mark, so one that appears after the preview's warning voids it. It covers
     the selection's ``names`` too: an apply asks for exactly what was previewed.
@@ -253,7 +255,7 @@ def _token(
     stamps: dict[str, tuple[int, int] | None] = {}
     for item in sorted(plan.delete, key=lambda i: i.name):
         stamps[item.name] = _lstat(run_dir / item.name, STAMP) if run_dir is not None else None
-        parts.append((item.name, item.kind, item.bytes, stamps[item.name], item.name in resume))
+        parts.append((item.name, item.kind, item.bytes, stamps[item.name], item.digest, item.name in resume))
     return hashlib.sha256(json.dumps(parts, default=list).encode()).hexdigest(), stamps
 
 
@@ -339,8 +341,8 @@ def _delete_item(run_dir: Path, item: RunItem, weights: Weights, stamp) -> tuple
     """Delete one planned item after checking, at that moment, it is still the one previewed.
 
     Same file system object (``st_ino``, ``st_mtime_ns``) as at the token
-    check, not a link, still an item of its kind, and for a folder: fully
-    readable, holding no link and no manifest name that leaves it.
+    check, not a link, still an item of its kind, and for a folder: the same
+    files, all readable, holding no link and no manifest name that leaves it.
     """
     target = run_dir / item.name
     if stamp is None or _lstat(target, STAMP) != tuple(stamp):
@@ -359,6 +361,8 @@ def _delete_item(run_dir: Path, item: RunItem, weights: Weights, stamp) -> tuple
                 return False, f"skipped: the item can't be read ({problem})"
             if tree.linked or leaves:
                 return False, "skipped: the item now holds a link"
+            if tree.digest != item.digest:
+                return False, "skipped: the item changed since the preview"
             problem = _lock_problem(target)
             if problem:
                 return False, f"skipped: the item can't be read ({problem})"

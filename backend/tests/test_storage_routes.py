@@ -1176,6 +1176,75 @@ def test_storage_selection_apply_refuses_an_item_changed_since_the_preview(clien
     assert not (run / names[0]).exists()
 
 
+def _edit_in_place(path: Path, later_ns: int = 5_000_000_000) -> None:
+    """Rewrite a file at its old size, its folder untouched, as a save does in place."""
+    st = path.stat()
+    with open(path, "r+b") as f:
+        f.write(b"y" * st.st_size)
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + later_ns))
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_storage_apply_refuses_a_same_size_edit_inside_a_state(client, mgr, tmp_path, nested):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    state = run / "checkpoint-000100"
+    target = state / "adapter" / "deep.bin" if nested else state / "pad.bin"
+    if nested:
+        target.parent.mkdir()
+        target.write_bytes(b"x" * 50)
+    names = [state.name]
+    plan = _preview(client, _rid(job), PICK, names=names)
+    before, stamp = _listing(tmp_path), os.stat(state).st_mtime_ns
+    _edit_in_place(target)
+    assert (_listing(tmp_path), os.stat(state).st_mtime_ns) == (before, stamp)  # nothing else tells of it
+    r = _apply(client, _rid(job), PICK, plan, names=names)
+    assert r.status_code == 409, r.text
+    assert _listing(tmp_path) == before
+    again = _preview(client, _rid(job), PICK, names=names)
+    assert _apply(client, _rid(job), PICK, again, names=names).status_code == 200
+    assert not state.exists()
+
+
+def test_storage_state_edited_after_the_token_check_is_skipped(client, mgr, tmp_path, monkeypatch):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    plan = _preview(client, _rid(job), "keep_last")
+    real_remove, edited = service.remove_tree_verified, []
+
+    def remove_then_edit(target):
+        if not edited:
+            edited.append(True)
+            _edit_in_place(run / "checkpoint-000300" / "pad.bin")
+        return real_remove(target)
+
+    monkeypatch.setattr(service, "remove_tree_verified", remove_then_edit)
+    r = _apply(client, _rid(job), "keep_last", plan)
+    assert r.status_code == 200, r.text
+    res = {x["name"]: x for x in r.json()["results"]}
+    assert [n for n, x in res.items() if not x["deleted"]] == ["checkpoint-000300"]
+    assert "changed since the preview" in res["checkpoint-000300"]["error"]
+    assert (run / "checkpoint-000300" / "pad.bin").is_file()
+    assert r.json()["bytes_freed"] == 3 * 1000 + 4 * 100
+
+
+def test_storage_state_file_with_no_readable_stamp_keeps_its_state(client, mgr, tmp_path, monkeypatch):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    hidden = os.path.normcase(str(run / "checkpoint-000100" / "pad.bin"))
+    real = os.lstat
+
+    def lstat(path, *args, **kwargs):
+        if os.path.normcase(os.fspath(path)) == hidden:
+            raise PermissionError(13, "Access is denied", os.fspath(path))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    plan = _preview(client, _rid(job), "delete_all")
+    assert "checkpoint-000100" not in {d["name"] for d in plan["delete"]}
+    assert any(k["name"] == "checkpoint-000100" and "Access is denied" in k["reason"] for k in plan["keep"])
+
+
 def test_storage_selection_apply_checks_the_block(client, mgr, tmp_path):
     done = _job(mgr, tmp_path)
     _fixture(tmp_path, FIX_B)

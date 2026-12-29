@@ -417,16 +417,16 @@ def weights_pattern(prefixes: Collection[str]) -> Weights:
 def classify(name: str, is_dir: bool, weights: Weights) -> tuple[str, int | None, bool] | None:
     """``(kind, step, is_final)`` for an item name, or None when it is not one.
 
-    A weights file a cleanup moved aside and never removed (a crash) is still
-    one of its step.
+    One a cleanup moved aside and never removed (a crash) is still an item of its step.
     """
+    name = original_name(name)
     if is_dir:
         from app.engine.components.checkpoints import _RESUMABLE_NAME_RE, _checkpoint_rank
 
         if not _RESUMABLE_NAME_RE.match(name):
             return None
         return ("state", None, True) if name == "final" else ("state", _checkpoint_rank(name), False)
-    m = weights.match(original_name(name)) if weights else None
+    m = weights.match(name) if weights else None
     if not m:
         return None
     return ("weights", None, True) if m.group(1) == "final" else ("weights", int(m.group(1)), False)
@@ -581,7 +581,7 @@ def protected_folders(run_dir: Path, items: Sequence[RunItem], all_jobs: Sequenc
 
     out: dict[str, str] = {}
     states = sorted(
-        (i for i in items if i.kind == "state" and not (i.link or i.problem)),
+        (i for i in items if i.kind == "state" and not (i.link or i.problem) and original_name(i.name) == i.name),
         key=lambda i: _resume_order(i.name), reverse=True,
     )
     for item in states:

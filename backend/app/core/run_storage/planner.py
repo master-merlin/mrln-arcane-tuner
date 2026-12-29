@@ -66,7 +66,7 @@ class CleanupPlan:
 
 
 class PresetUnavailable(ValueError):
-    """The preset cannot apply to this run (no final, no validation score)."""
+    """The preset cannot apply to this run (no final, no validation score, a leftover)."""
 
 
 def nearest_scores(
@@ -90,26 +90,19 @@ def nearest_scores(
     return out
 
 
-def _saves(items: Sequence[RunItem]) -> list[RunItem]:
-    """The items that count as a save of their step when a preset looks for one.
-
-    Not a link, nor weights an interrupted removal left under another name,
-    nor the rest of their step: such weights are no longer complete. A step
-    saved again since has all its names back and counts.
-    """
-    names = {i.name for i in items}
-    left = {i.name for i in items if original_name(i.name) != i.name}
-    broken = {(i.step, i.is_final) for i in items if i.name in left and original_name(i.name) not in names}
-    return [i for i in items if not i.link and i.name not in left
-            and not (i.kind == "weights" and (i.step, i.is_final) in broken)]
+def _leftover_problem(items: Sequence[RunItem]) -> str | None:
+    """Why no preset may choose what to keep: an interrupted removal left
+    something, so what its step still holds is for the user to say."""
+    left = next((i.name for i in items if original_name(i.name) != i.name), None)
+    return f"an earlier delete was cut short: {left}; delete it or put it back first" if left else None
 
 
 def _has_final(items: Sequence[RunItem]) -> bool:
-    return any(i.is_final for i in _saves(items))
+    return any(i.is_final and not i.link for i in items)
 
 
 def _numbered_steps(items: Sequence[RunItem]) -> list[int]:
-    return sorted({i.step for i in _saves(items) if i.step is not None})
+    return sorted({i.step for i in items if i.step is not None and not i.link})
 
 
 def _best_step(items: Sequence[RunItem], scores: Mapping[int, Score]) -> int | None:
@@ -126,6 +119,8 @@ def preset_availability(
         out["keep_final"] = "this run has no final save"
     if _best_step(items, scores) is None:
         out["keep_best_validation"] = "no checkpoint has a validation score at or before its step"
+    if problem := _leftover_problem(items):
+        out.update({p: problem for p in PRESETS if p != "delete_all"})
     return out
 
 
@@ -165,10 +160,10 @@ def _preset_keeps(
     """A predicate: does the preset itself keep this item?"""
     if preset == "delete_all":
         return lambda i: False
+    if problem := _leftover_problem(items):
+        raise PresetUnavailable(problem)
     if preset == "keep_last":
         marker = _last_marker(items)
-        if marker == ("step", None):
-            return lambda i: True  # only leftovers: there is no last save to keep instead
         return lambda i: _is_last(i, marker)
     if preset == "keep_weights_last_state":
         marker = _last_marker(items)
@@ -179,8 +174,6 @@ def _preset_keeps(
         return lambda i: i.is_final
     if preset == "keep_every_nth":
         kept = _every_nth_steps(items, every_n)
-        if not kept and not _has_final(items):
-            return lambda i: True
         return lambda i: i.is_final or i.step in kept
     if preset == "keep_best_validation":
         best = _best_step(items, scores)

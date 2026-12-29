@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, inject, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, computed, inject, signal } from '@angular/core';
 import { OverlayStore } from '../../state/overlay.store';
 import { TabsComponent, type TabItem } from '../../ui/tabs/tabs.component';
 import { CheckpointsSectionComponent } from './checkpoints-section.component';
@@ -10,8 +10,9 @@ interface StorageModalData {
     datasetName?: string;
     datasetId?: string;
     section?: StorageSectionId;
-    /** The run open in the checkpoints section (its run id). */
-    runId?: string;
+    /** The checkpoints section: run ids of its open cards, keys of its selected items. */
+    expandedRuns?: string[];
+    selectedItems?: string[];
     /** The dataset picked in the latent section of the global modal. */
     latentDataset?: string;
 }
@@ -49,7 +50,8 @@ export const SECTIONS: readonly TabItem<StorageSectionId>[] = [
                 <app-latent-cache-section [datasetName]="data.datasetName" [pickedDataset]="data.latentDataset"/>
             }
             @case ('checkpoints') {
-                <app-checkpoints-section [datasetName]="data.datasetName" [runId]="data.runId"/>
+                <app-checkpoints-section [datasetName]="data.datasetName" [expandedRuns]="data.expandedRuns"
+                                         [selectedItems]="data.selectedItems"/>
             }
         }
     `,
@@ -66,7 +68,12 @@ export const SECTIONS: readonly TabItem<StorageSectionId>[] = [
 export class CacheModalComponent {
     protected overlay = inject(OverlayStore);
     protected readonly sections = SECTIONS;
-    protected data: StorageModalData = (this.overlay.topModal()?.data as StorageModalData) ?? {};
+    /** Read live: a section writes its state here, and a tab built again reads it back.
+     *  The modal is not the top one while its confirm is open. */
+    private entry = computed(() => this.overlay.modalStack().filter(m => m.kind === 'cache').at(-1));
+    protected get data(): StorageModalData {
+        return (this.entry()?.data as StorageModalData | undefined) ?? {};
+    }
     protected section = signal<StorageSectionId>(
         SECTIONS.some(s => s.value === this.data.section) ? this.data.section! : 'latent',
     );

@@ -1,6 +1,6 @@
 import { Injectable, inject, signal } from '@angular/core';
 import { HttpClient, HttpParams } from '@angular/common/http';
-import { Observable, catchError, concatMap, defer, from, map, of, retry, throwError, timer } from 'rxjs';
+import { Observable, catchError, concatMap, defer, from, map, of, retry, throwError, timeout, timer } from 'rxjs';
 import { formatBytes } from '../shared/format-bytes';
 import { plural } from '../shared/plural';
 import { RuntimeConfigService } from './runtime-config.service';
@@ -151,6 +151,11 @@ const BUSY_WAITS = [1000, 2000, 4000];
 const RUNNING_WAIT = 5000;
 const RUNNING_WAITS = 12;
 
+/** How long (ms) one dry run may take: it reads the newest saves of a run. */
+const DRY_RUN_LIMIT = 10 * 60_000;
+/** How long (ms) one apply may take: it reads each state before its removal, over a terabyte at 100 MB/s. */
+const APPLY_LIMIT = 4 * 60 * 60_000;
+
 /** A gateway's word that the server's answer did not come (520 to 524: a proxy such as Cloudflare). */
 const GATEWAY = new Set([502, 504, 520, 522, 524]);
 
@@ -205,9 +210,15 @@ export class StorageService {
         return this.http.get<StorageRunDetail>(`${this.baseUrl}/${encodeURIComponent(runId)}`);
     }
 
-    /** A preview or an apply. The reads above are sent again by the app's interceptor; a POST is not. */
+    /**
+     * A preview or an apply. The reads above are sent again by the app's interceptor; a POST is not.
+     * One without an answer at its deadline ends as an error with no status: for an apply, a lost answer.
+     */
     cleanupRun(runId: string, body: CleanupRequest): Observable<CleanupResult> {
-        return resent(this.http.post<CleanupResult>(`${this.baseUrl}/${encodeURIComponent(runId)}/cleanup`, body));
+        const limit = body.dry_run ? DRY_RUN_LIMIT : APPLY_LIMIT;
+        return resent(this.http.post<CleanupResult>(`${this.baseUrl}/${encodeURIComponent(runId)}/cleanup`, body).pipe(
+            timeout({ first: limit, with: () => throwError(() => ({ message: `no answer in ${limit / 60_000} minutes` })) }),
+        ));
     }
 
     /**

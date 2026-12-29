@@ -92,6 +92,21 @@ describe('StorageService', () => {
         expect(seen).toEqual([RESULT, 503]);
     });
 
+    it('a dry run without an answer ends as an error after its deadline, never sent again', () => {
+        vi.useFakeTimers();
+        const seen: string[] = [];
+        svc.cleanupRun('J1', { preset: 'keep_last', dry_run: true })
+            .subscribe({ next: () => seen.push('answer'), error: (e: { message: string }) => seen.push(e.message) });
+        const sent = http.expectOne('/api/storage/runs/J1/cleanup');
+        vi.advanceTimersByTime(10 * 60_000 - 1);
+        expect(seen).toEqual([]);
+        vi.advanceTimersByTime(1);
+        expect(seen).toEqual(['no answer in 10 minutes']);
+        expect(sent.cancelled).toBe(true);
+        vi.advanceTimersByTime(3_600_000);
+        http.expectNone('/api/storage/runs/J1/cleanup');
+    });
+
     it("the list and a detail ask a busy server again through the app's interceptor", () => {
         vi.useFakeTimers();
         TestBed.resetTestingModule();
@@ -189,6 +204,31 @@ describe('StorageService', () => {
             expect(said).toContain('Deleted 1 item, freed 1000 B.');
             expect(said).toContain('/out/J1_dev: no answer; the delete may still be running or done');
             expect(said).not.toContain('Not deleted');
+        });
+
+        it('a stalled apply becomes unknown after its deadline and releases the batch', () => {
+            vi.useFakeTimers();
+            svc.applyBatch([step('J1'), step('J3')]);
+            http.expectOne(url('J1'));
+            vi.advanceTimersByTime(4 * 3_600_000 - 1);
+            http.expectNone(url('J3'));
+            vi.advanceTimersByTime(1);
+            http.expectNone(url('J1'));
+            http.expectOne(url('J3')).flush(RESULT);
+            expect(svc.batch()).toMatchObject({ running: false, done: 2 });
+            expect(svc.batch()!.outcomes[0]).toMatchObject({ deleted: 0, freed: 0, failed: [], error: null, lost: true });
+            expect(toast.error.mock.calls[0][0]).toContain('/out/J1_dev: no answer; the delete may still be running or done');
+            expect(svc.applyBatch([step('J1')])).toBe(true);
+            http.expectOne(url('J1')).flush(RESULT);
+        });
+
+        it('a batch ends even when no run answers', () => {
+            vi.useFakeTimers();
+            svc.applyBatch([step('J1'), step('J3')]);
+            vi.advanceTimersByTime(8 * 3_600_000);
+            http.match(() => true);
+            expect(svc.batch()).toMatchObject({ running: false, done: 2 });
+            expect(svc.batch()!.outcomes.map(o => o.lost)).toEqual([true, true]);
         });
 
         it('waits for another cleanup to end before the next run', () => {

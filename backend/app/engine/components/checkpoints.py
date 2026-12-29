@@ -429,6 +429,12 @@ def _checkpoint_rank(name: str) -> int:
     return int(m.group(1)) if m else 0
 
 
+def _resume_order(name: str) -> tuple[int, str]:
+    """The order a resume tries the folders in, the greatest first: the step,
+    then the name (``checkpoint-100`` before ``checkpoint-000100``)."""
+    return _checkpoint_rank(name), name
+
+
 def select_resumable_checkpoint(
     run_dir: str | os.PathLike[str],
 ) -> tuple[tuple[str, int] | None, list[tuple[str, str]]]:
@@ -446,7 +452,7 @@ def select_resumable_checkpoint(
     try:
         for entry in os.scandir(run_dir):
             if entry.is_dir() and _RESUMABLE_NAME_RE.match(entry.name):
-                candidates.append((_checkpoint_rank(entry.name), entry.name))
+                candidates.append(_resume_order(entry.name))
     except OSError:
         return None, []
     candidates.sort(reverse=True)
@@ -1283,7 +1289,7 @@ class CheckpointManager:
                 (e.name for e in os.scandir(run_dir)
                  if e.is_dir() and _RESUMABLE_NAME_RE.match(e.name)
                  and e.name != here),
-                key=_checkpoint_rank, reverse=True,
+                key=_resume_order, reverse=True,
             ):
                 if checkpoint_resumable(os.path.join(run_dir, entry))[0]:
                     return entry

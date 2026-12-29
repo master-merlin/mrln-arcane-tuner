@@ -270,6 +270,60 @@ def test_trainers_of_looks_at_the_given_pids_only():
         child.wait(30)
 
 
+class _AskedProc:
+    """A process that answers only what it is asked for and records it."""
+
+    def __init__(self, pid, asked, status="running", create_time=None):
+        self.pid, self._asked, self._status, self._create_time = pid, asked, status, create_time
+
+    def read(self, attrs, cmdline=None):
+        for name in attrs:
+            self._asked.append((self.pid, name))
+        known = {"pid": self.pid, "cmdline": cmdline, "status": self._status, "create_time": self._create_time}
+        self.info = {name: known[name] for name in attrs}
+        return self
+
+    def create_time(self):
+        self._asked.append((self.pid, "create_time"))
+        if self._create_time is None:
+            raise psutil.AccessDenied(self.pid)
+        return self._create_time
+
+
+def test_storage_trainer_scan_asks_no_status_on_windows(monkeypatch):
+    from app.core.run_storage import guards
+
+    asked: list[tuple[int, str]] = []
+    readable = _AskedProc(77, asked, create_time=1_500.0)
+    zombie = _AskedProc(4242, asked, status=psutil.STATUS_ZOMBIE)
+
+    def listing(attrs):
+        return iter([readable.read(attrs, ["python", "run_trainer.py", "J1"]), zombie.read(attrs)])
+
+    monkeypatch.setattr(guards, "ZOMBIES_EXIST", False)
+    assert live_trainer_reason(scan_trainers(listing), ["J1"], {77})
+    assert {name for _, name in asked} == {"pid", "cmdline"}
+    # A host that has zombies: one is shown gone, so it never counts.
+    monkeypatch.setattr(guards, "ZOMBIES_EXIST", True)
+    assert scan_trainers(listing).unreadable == frozenset()
+    assert "create_time" not in {name for _, name in asked}
+
+
+@pytest.mark.parametrize("started,blocked", [(1_500.0, True), (3_000.0, False), (None, True)])
+def test_storage_trainer_scan_reads_the_start_only_of_a_recorded_pid(tmp_path, rows, started, blocked):
+    asked: list[tuple[int, str]] = []
+    procs = [_AskedProc(pid, asked, create_time=started) for pid in (9, 4242, 11)]
+    mgr = JobManager()
+    job = mgr.create_job("flux/dev", _config(tmp_path))
+    job.status, job.created_at, job.finished_at, job.pid = JobStatus.STOPPED, CREATED, FINISHED, 4242
+    trainers = scan_trainers(lambda attrs: iter([p.read(attrs) for p in procs]))
+    run = _run_of(mgr, job.id)
+    reason = mgr.run_folder_block(run, trainers)
+    assert reason == ("process 4242 of this run cannot be inspected and may still be alive" if blocked else None)
+    assert mgr.run_folder_block(run, trainers) == reason
+    assert [a for a in asked if a[1] == "create_time"] == [(4242, "create_time")]
+
+
 def _held_setup(tmp_path):
     mgr = JobManager()
     job = mgr.create_job("flux/dev", _config(tmp_path))

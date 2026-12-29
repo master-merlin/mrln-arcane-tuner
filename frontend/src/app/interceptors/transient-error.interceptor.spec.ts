@@ -91,6 +91,28 @@ describe('transientErrorInterceptor', () => {
         expect(result).toEqual({ kind: 'project' });
     });
 
+    it("a busy storage server's own words survive, after the retries a read gets", async () => {
+        vi.useFakeTimers({ toFake: [...FAKE_TIMERS] });
+        const busy = { detail: 'Storage is busy; try again shortly', error_code: 'STORAGE_BUSY' };
+        const refuse = () => mock.expectOne('/api/thing').flush(busy, { status: 503, statusText: 'Busy' });
+        const seen: HttpErrorResponse[] = [];
+        http.post('/api/thing', {}).subscribe({ error: (e) => seen.push(e) });
+        refuse();
+        http.get('/api/thing').subscribe({ error: (e) => seen.push(e) });
+        for (const wait of [1000, 2000, 0]) {
+            refuse();
+            await vi.advanceTimersByTimeAsync(wait);
+        }
+        expect(seen.map((e) => [e.status, e.error])).toEqual([[503, busy], [503, busy]]);
+    });
+
+    it('any other 503 still reads as a server out of reach', () => {
+        let errored: HttpErrorResponse | undefined;
+        http.post('/api/thing', {}).subscribe({ error: (e) => (errored = e) });
+        mock.expectOne('/api/thing').flush('<html>', { status: 503, statusText: 'Unavailable' });
+        expect((errored!.error as { detail: string }).detail).toBe(SERVER_UNREACHABLE_MESSAGE);
+    });
+
     it('passes a non-transient error (400) through unchanged and never retries', () => {
         let errored: HttpErrorResponse | undefined;
         http.get('/api/thing').subscribe({ error: (e) => (errored = e) });

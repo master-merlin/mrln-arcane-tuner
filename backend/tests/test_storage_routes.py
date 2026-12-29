@@ -22,7 +22,7 @@ from app.api import storage_routes
 from app.core.db.repositories.job_repo import JobHistoryRepository
 from app.core.job import JobStatus
 from app.core.job_manager import JobManager
-from app.core.run_storage import guards, service
+from app.core.run_storage import cleanup, guards, inventory, service
 from app.core.run_storage.inventory import run_id_of, run_key
 from tests.support.links import make_link
 
@@ -331,17 +331,17 @@ def test_an_item_swapped_for_a_link_before_its_delete_is_skipped(client, mgr, tm
     outside.mkdir()
     (outside / "keep.bin").write_bytes(b"x" * 10)
     plan = _preview(client, _rid(job), "keep_last")
-    real_delete = service._delete_item
+    real_delete = service._remove_together
     swapped = []
 
-    def swap_first(run_dir, item, *args):
+    def swap_first(run_dir, items, *args):
         if not swapped:
-            swapped.append(item.name)
+            swapped.append(items[0].name)
             shutil.rmtree(run_dir / "checkpoint-000100")
             make_link(LINK_DIR, run_dir / "checkpoint-000100", outside)
-        return real_delete(run_dir, item, *args)
+        return real_delete(run_dir, items, *args)
 
-    monkeypatch.setattr(service, "_delete_item", swap_first)
+    monkeypatch.setattr(service, "_remove_together", swap_first)
     r = _apply(client, _rid(job), "keep_last", plan)
     assert r.status_code == 200, r.text
     res = {x["name"]: x for x in r.json()["results"]}
@@ -387,7 +387,7 @@ def test_a_locked_item_fails_alone(client, mgr, tmp_path, monkeypatch):
     real = service.remove_file_verified
 
     def locked(target):
-        if Path(target).name == "run1_000100.safetensors":
+        if "run1_000100.safetensors" in Path(target).name:  # moved aside by now
             return False, "locked by another process"
         return real(target)
 
@@ -445,7 +445,7 @@ def test_resume_still_selects_a_checkpoint_after_each_preset(client, mgr, tmp_pa
 
 def test_routes_run_on_the_storage_executor(client, mgr, monkeypatch):
     names = []
-    monkeypatch.setattr(service, "list_runs", lambda dataset=None, *, manager: names.append(
+    monkeypatch.setattr(service, "list_runs", lambda dataset=None, *, manager, sizes=False: names.append(
         threading.current_thread().name) or [])
     assert client.get("/api/storage/runs").status_code == 200
     assert names and names[0].startswith("run-storage")
@@ -463,6 +463,19 @@ def test_a_fifth_concurrent_scan_is_refused(client, mgr):
     finally:
         for _ in range(taken):
             storage_routes._in_flight.release()
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_storage_busy_refusal_has_its_own_error_code(client, mgr, tmp_path, monkeypatch, dry_run):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    before = _listing(run)
+    monkeypatch.setattr(storage_routes, "_in_flight", threading.BoundedSemaphore(1))
+    with storage_routes._in_flight:
+        r = client.post(f"/api/storage/runs/{_rid(job)}/cleanup", json={"preset": "delete_all", "dry_run": dry_run})
+    assert (r.status_code, r.json()["error_code"]) == (503, "STORAGE_BUSY")
+    assert r.json()["detail"] == "Storage is busy; try again shortly"
+    assert _listing(run) == before
 
 
 def test_a_cancelled_request_keeps_its_slot_until_its_work_ends():
@@ -533,6 +546,21 @@ def test_cancelled_requests_still_queued_give_their_slots_back():
     while storage_routes._in_flight._value < 4 and time.monotonic() < deadline:
         time.sleep(0.01)
     assert storage_routes._in_flight._value == 4, "a cancelled queued request kept its slot"
+
+
+def test_storage_apply_while_another_runs_has_its_own_error_code(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    plan = _preview(client, _rid(job), "delete_all")
+    before = _listing(run)
+    with storage_routes._apply_lock:
+        r = _apply(client, _rid(job), "delete_all", plan)
+    assert (r.status_code, r.json()["error_code"]) == (409, "STORAGE_CLEANUP_RUNNING")
+    assert "another storage cleanup is running" in r.json()["detail"]
+    assert _listing(run) == before
+    # Any other conflict keeps the general code.
+    r = _apply(client, _rid(job), "delete_all", {**plan, "plan_token": "x"})
+    assert (r.status_code, r.json()["error_code"]) == (409, "CONFLICT")
 
 
 def test_bad_requests_use_the_error_envelope(client, mgr, tmp_path):
@@ -1024,6 +1052,26 @@ def test_recorded_prefixes_reach_the_row_detail_and_apply(client, mgr, tmp_path,
     assert sorted(p.name for p in run.iterdir()) == []
 
 
+def test_storage_weights_outlive_the_last_state_that_named_them(client, mgr, tmp_path, monkeypatch):
+    """The job moved to another name: once the last state that recorded the
+    old one is deleted, the weights beside it are still listed and counted."""
+    job = _job(mgr, tmp_path, lora="run2")
+    run = tmp_path / RUN
+    _state(run, 100)
+    _trained(run / "checkpoint-000100", "run1")
+    for name in (HIGH, LOW):
+        (run / name).write_bytes(b"x" * 100)
+    (run / "other_000100.safetensors").write_bytes(b"x" * 100)
+    _rows(monkeypatch, _row_of(job, output_dir=str(run)))
+    rid = run_id_of(run_key(str(run)))
+    plan = _preview(client, rid, PICK, names=["checkpoint-000100"])
+    assert _apply(client, rid, PICK, plan, names=["checkpoint-000100"]).status_code == 200
+    detail = client.get(f"/api/storage/runs/{rid}").json()
+    assert ({i["name"] for i in detail["items"]}, detail["bytes"]) == ({HIGH, LOW}, 200)
+    rows = client.get("/api/storage/runs", params={"sizes": "true"}).json()
+    assert next(r for r in rows if r["run_id"] == rid)["bytes"] == 200
+
+
 TRAINER_FOLDERS = ("lora_sdxl_base_1.0", "untitled_sdxl_base_1.0")
 
 
@@ -1058,3 +1106,864 @@ def test_an_unreadable_active_config_blocks_every_surface(client, mgr, tmp_path,
     assert "broken-job" in _preview(client, _rid(job), "keep_last")["blocked"]
     r = _apply(client, _rid(job), "keep_last", plan)
     assert r.status_code == 409 and "broken-job" in r.json()["detail"]
+
+
+PICK = "delete_selected"
+
+
+def test_storage_selection_preview_and_apply_delete_only_the_named_items(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    names = ["checkpoint-000100", "run1_000300.safetensors"]
+    before = _listing(tmp_path)
+    plan = _preview(client, _rid(job), PICK, names=names)
+    assert {d["name"] for d in plan["delete"]} == set(names)
+    assert plan["bytes_freed"] == 1100
+    assert _listing(tmp_path) == before
+    r = _apply(client, _rid(job), PICK, plan, names=names)
+    assert r.status_code == 200, r.text
+    assert r.json()["bytes_freed"] == 1100
+    assert [res["deleted"] for res in r.json()["results"]] == [True, True]
+    assert {p.name for p in run.iterdir()} == {
+        "checkpoint-000200", "checkpoint-000300", "checkpoint-000400", "checkpoint-000500",
+        "run1_000100.safetensors", "run1_000200.safetensors", "run1_000400.safetensors", "run1_000500.safetensors",
+    }
+
+
+@pytest.mark.parametrize("folder", [True, False])
+def test_storage_selection_of_a_missing_item_is_refused(client, mgr, tmp_path, folder):
+    job = _job(mgr, tmp_path)
+    if folder:
+        _fixture(tmp_path, FIX_B)
+    before = _listing(tmp_path)
+    url = f"/api/storage/runs/{_rid(job)}/cleanup"
+    for names in (["checkpoint-000999"], ["../x"], ["checkpoint-000999", "checkpoint-000100"]):
+        r = client.post(url, json={"preset": PICK, "names": names})
+        assert r.status_code == 409, (names, r.text)
+        assert names[0] in r.json()["detail"]
+    assert _listing(tmp_path) == before
+
+
+def test_storage_selection_never_deletes_a_held_item(client, mgr, tmp_path):
+    root = tmp_path / "outputs"
+    job = _job(mgr, root)
+    run = _fixture(root, [100, 300])
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "big.bin").write_bytes(b"x" * 5000)
+    make_link(LINK_DIR, run / "checkpoint-000200", outside)
+    names = ["checkpoint-000200", "checkpoint-000300"]
+    plan = _preview(client, _rid(job), PICK, names=names)
+    assert [d["name"] for d in plan["delete"]] == ["checkpoint-000300"]
+    assert {"name": "checkpoint-000200", "reason": "link"} in plan["keep"]
+    r = _apply(client, _rid(job), PICK, plan, names=names)
+    assert r.status_code == 200, r.text
+    assert not (run / "checkpoint-000300").exists()
+    assert os.path.lexists(run / "checkpoint-000200")
+    assert _listing(outside) == [("big.bin", 5000)]
+
+
+def test_storage_selection_marks_and_deletes_the_resume_state(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    rid = _rid(job)
+    other = _preview(client, rid, PICK, names=["checkpoint-000100"])
+    assert [d["resume"] for d in other["delete"]] == [False]
+    whole = _preview(client, rid, "delete_all")
+    assert [d["name"] for d in whole["delete"] if d["resume"]] == ["checkpoint-000500"]
+    plan = _preview(client, rid, PICK, names=["checkpoint-000500"])
+    assert [(d["name"], d["resume"]) for d in plan["delete"]] == [("checkpoint-000500", True)]
+    assert _apply(client, rid, PICK, plan, names=["checkpoint-000500"]).status_code == 200
+    assert not (run / "checkpoint-000500").exists()
+
+
+def test_storage_selection_apply_refuses_a_resume_target_set_after_the_preview(client, mgr, tmp_path, monkeypatch):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    other = _job(mgr, tmp_path, lora="run2")
+    names = ["checkpoint-000100"]
+    plan = _preview(client, _rid(job), PICK, names=names)
+    real_hold = mgr.hold_run_folder
+
+    def hold_after_a_resume_is_set(*args, **kwargs):
+        other.config["resume_from_checkpoint"] = str(run / "checkpoint-000100")
+        return real_hold(*args, **kwargs)
+
+    monkeypatch.setattr(mgr, "hold_run_folder", hold_after_a_resume_is_set)
+    r = _apply(client, _rid(job), PICK, plan, names=names)
+    assert r.status_code == 409, r.text
+    assert (run / "checkpoint-000100").is_dir()
+
+
+def test_storage_selection_apply_refuses_an_item_changed_since_the_preview(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    names = ["run1_000300.safetensors"]
+    plan = _preview(client, _rid(job), PICK, names=names)
+    _weights(run, 300, size=200)
+    assert _apply(client, _rid(job), PICK, plan, names=names).status_code == 409
+    assert (run / names[0]).stat().st_size == 200
+    plan = _preview(client, _rid(job), PICK, names=names)
+    _weights(run, 600)  # not selected: the plan of the selection is the same
+    assert _apply(client, _rid(job), PICK, plan, names=names).status_code == 200
+    assert not (run / names[0]).exists()
+
+
+def _edit_in_place(path: Path, later_ns: int = 5_000_000_000) -> None:
+    """Rewrite a file at its old size, its folder untouched, as a save does in place."""
+    st = path.stat()
+    with open(path, "r+b") as f:
+        f.write(b"y" * st.st_size)
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + later_ns))
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_storage_apply_refuses_a_same_size_edit_inside_a_state(client, mgr, tmp_path, nested):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    state = run / "checkpoint-000100"
+    target = state / "adapter" / "deep.bin" if nested else state / "pad.bin"
+    if nested:
+        target.parent.mkdir()
+        target.write_bytes(b"x" * 50)
+    names = [state.name]
+    plan = _preview(client, _rid(job), PICK, names=names)
+    before, stamp = _listing(tmp_path), os.stat(state).st_mtime_ns
+    _edit_in_place(target)
+    assert (_listing(tmp_path), os.stat(state).st_mtime_ns) == (before, stamp)  # nothing else tells of it
+    r = _apply(client, _rid(job), PICK, plan, names=names)
+    assert r.status_code == 409, r.text
+    assert _listing(tmp_path) == before
+    again = _preview(client, _rid(job), PICK, names=names)
+    assert _apply(client, _rid(job), PICK, again, names=names).status_code == 200
+    assert not state.exists()
+
+
+def test_storage_state_edited_after_the_token_check_is_skipped(client, mgr, tmp_path, monkeypatch):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    plan = _preview(client, _rid(job), "keep_last")
+    real_remove, edited = service.remove_tree_verified, []
+
+    def remove_then_edit(target):
+        if not edited:
+            edited.append(True)
+            _edit_in_place(run / "checkpoint-000300" / "pad.bin")
+        return real_remove(target)
+
+    monkeypatch.setattr(service, "remove_tree_verified", remove_then_edit)
+    r = _apply(client, _rid(job), "keep_last", plan)
+    assert r.status_code == 200, r.text
+    res = {x["name"]: x for x in r.json()["results"]}
+    assert [n for n, x in res.items() if not x["deleted"]] == ["checkpoint-000300"]
+    assert "changed since the preview" in res["checkpoint-000300"]["error"]
+    assert (run / "checkpoint-000300" / "pad.bin").is_file()
+    assert r.json()["bytes_freed"] == 3 * 1000 + 4 * 100
+
+
+def test_storage_state_file_with_no_readable_stamp_keeps_its_state(client, mgr, tmp_path, monkeypatch):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    hidden = os.path.normcase(str(run / "checkpoint-000100" / "pad.bin"))
+    real = os.lstat
+
+    def lstat(path, *args, **kwargs):
+        if os.path.normcase(os.fspath(path)) == hidden:
+            raise PermissionError(13, "Access is denied", os.fspath(path))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    plan = _preview(client, _rid(job), "delete_all")
+    assert "checkpoint-000100" not in {d["name"] for d in plan["delete"]}
+    assert any(k["name"] == "checkpoint-000100" and "Access is denied" in k["reason"] for k in plan["keep"])
+
+
+HIGH, LOW = "run1_000100_high_noise.safetensors", "run1_000100_low_noise.safetensors"
+ASIDE = ".{}.removing-0123456789ab"
+
+
+def _pair_run(root: Path) -> Path:
+    """Weights of two experts at step 100 (100 and 60 bytes) and one later save."""
+    run = _fixture(root, [200])
+    (run / HIGH).write_bytes(b"h" * 100)
+    (run / LOW).write_bytes(b"l" * 60)
+    return run
+
+
+def _pair_delete(client, rid: str, preset: str):
+    """The preset's or the selection's apply, and its outcome per file of the pair."""
+    extra = {"names": [HIGH, LOW]} if preset == PICK else {}
+    plan = _preview(client, rid, preset, **extra)
+    assert {HIGH, LOW} <= {d["name"] for d in plan["delete"]}
+    return lambda: _apply(client, rid, preset, plan, **extra).json()
+
+
+@pytest.mark.parametrize("preset", [PICK, "keep_last"])
+@pytest.mark.parametrize("held", [HIGH, LOW, "the first removal"])
+def test_storage_pair_with_a_locked_file_stays_whole(client, mgr, tmp_path, monkeypatch, preset, held):
+    """One expert's file can't be moved aside, or the first removal fails: both stay as they were."""
+    job = _job(mgr, tmp_path)
+    run = _pair_run(tmp_path)
+    before = _listing(run)
+    apply = _pair_delete(client, _rid(job), preset)
+    real_rename, real_unlink, unlinked = os.rename, os.unlink, []
+
+    def unlink(path, **kwargs):
+        if "run1_000100" in Path(path).name and not unlinked:
+            unlinked.append(path)
+            raise PermissionError(13, "in use", os.fspath(path))
+        return real_unlink(path, **kwargs)
+
+    def rename(src, dst, **kwargs):
+        if Path(src).name == held:
+            raise PermissionError(13, "in use", os.fspath(src))
+        return real_rename(src, dst, **kwargs)
+
+    monkeypatch.setattr(os, "rename", rename)
+    if held == "the first removal":
+        monkeypatch.setattr(os, "unlink", unlink)
+    body = apply()
+    res = {x["name"]: x for x in body["results"]}
+    assert [res[n]["deleted"] for n in (HIGH, LOW)] == [False, False]
+    assert all("in use" in res[n]["error"] for n in (HIGH, LOW)), res
+    assert body["bytes_freed"] == 0
+    assert _listing(run) == before
+    assert (run / HIGH).read_bytes() == b"h" * 100 and (run / LOW).read_bytes() == b"l" * 60
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows refuses to delete an open or read-only file")
+@pytest.mark.parametrize("held", [HIGH, LOW])
+@pytest.mark.parametrize("how", ["open", "read-only"])
+def test_storage_pair_windows_wont_delete_stays_whole(client, mgr, tmp_path, held, how):
+    job = _job(mgr, tmp_path)
+    run = _pair_run(tmp_path)
+    before = _listing(run)
+    apply = _pair_delete(client, _rid(job), PICK)
+    if how == "open":
+        with open(run / held, "rb"):
+            body = apply()
+    else:
+        os.chmod(run / held, 0o400)
+        body = apply()
+        os.chmod(run / held, 0o600)
+    assert [x["deleted"] for x in body["results"]] == [False, False], body
+    assert body["bytes_freed"] == 0
+    assert _listing(run) == before
+
+
+def test_storage_pair_changed_since_the_token_check_stays_whole(client, mgr, tmp_path, monkeypatch):
+    job = _job(mgr, tmp_path)
+    run = _pair_run(tmp_path)
+    apply = _pair_delete(client, _rid(job), PICK)
+    real = service._token
+
+    def edited_after(*args):
+        out = real(*args)
+        _edit_in_place(run / LOW)
+        return out
+
+    monkeypatch.setattr(service, "_token", edited_after)
+    body = apply()
+    assert [x["deleted"] for x in body["results"]] == [False, False], body
+    assert (run / HIGH).is_file() and (run / LOW).is_file()
+
+
+def test_storage_pair_left_half_removed_is_reported_and_listed(client, mgr, tmp_path, monkeypatch):
+    """Both could be moved aside, yet the second removal failed: the first is
+    gone and counted, the second is named where it is now and can be deleted."""
+    job = _job(mgr, tmp_path)
+    run = _pair_run(tmp_path)
+    apply = _pair_delete(client, _rid(job), PICK)
+    real = service.remove_file_verified
+    monkeypatch.setattr(service, "remove_file_verified",
+                        lambda target: (False, "in use") if LOW in Path(target).name else real(target))
+    body = apply()
+    res = {x["name"]: x for x in body["results"]}
+    assert (res[HIGH]["deleted"], res[LOW]["deleted"], body["bytes_freed"]) == (True, False, 100)
+    left = next(p.name for p in run.iterdir() if LOW in p.name)
+    assert left in res[LOW]["error"] and (run / left).is_file()
+    monkeypatch.setattr(service, "remove_file_verified", real)
+    items = client.get(f"/api/storage/runs/{_rid(job)}").json()["items"]
+    assert [(i["kind"], i["step"], i["bytes"]) for i in items if i["name"] == left] == [("weights", 100, 60)]
+    plan = _preview(client, _rid(job), PICK, names=[left])
+    assert _apply(client, _rid(job), PICK, plan, names=[left]).json()["bytes_freed"] == 60
+    assert not (run / left).exists()
+
+
+def test_storage_pair_moved_aside_before_a_crash_is_still_a_pair(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path)
+    run = _pair_run(tmp_path)
+    names = [ASIDE.format(n) for n in (HIGH, LOW)]
+    for name in (HIGH, LOW):
+        (run / name).rename(run / ASIDE.format(name))
+    row = _mine(client.get("/api/storage/runs").json(), job)[0]
+    assert row["weights_count"] == 3
+    alone = _preview(client, _rid(job), PICK, names=names[1:])
+    assert alone["delete"] == [] and {"name": names[1], "reason": "its pair is not selected"} in alone["keep"]
+    plan = _preview(client, _rid(job), PICK, names=names)
+    assert plan["bytes_freed"] == 160
+    body = _apply(client, _rid(job), PICK, plan, names=names).json()
+    assert body["bytes_freed"] == 160 and all(x["deleted"] for x in body["results"]), body
+    assert {p.name for p in run.iterdir()} == {"checkpoint-000200", "run1_000200.safetensors"}
+
+
+def test_storage_pair_rollback_never_overwrites_a_newer_file(client, mgr, tmp_path, monkeypatch):
+    job = _job(mgr, tmp_path)
+    run = _pair_run(tmp_path)
+    apply = _pair_delete(client, _rid(job), PICK)
+
+    def fails_as_a_new_file_appears(target):
+        (run / HIGH).write_bytes(b"new")
+        return False, "in use"
+
+    monkeypatch.setattr(service, "remove_file_verified", fails_as_a_new_file_appears)
+    res = {x["name"]: x for x in apply()["results"]}
+    assert (run / HIGH).read_bytes() == b"new"
+    left = next(p for p in run.iterdir() if p.name.startswith(f".{HIGH}"))
+    assert left.name in res[HIGH]["error"] and left.read_bytes() == b"h" * 100
+    assert (run / LOW).read_bytes() == b"l" * 60
+
+
+@pytest.mark.parametrize("pair", [False, True], ids=["single", "pair"])
+def test_storage_leftover_can_be_deleted_without_its_replacement(client, mgr, tmp_path, pair):
+    """A save written again beside its own leftover: only the leftover goes."""
+    job = _job(mgr, tmp_path)
+    run = _pair_run(tmp_path) if pair else _fixture(tmp_path, [100, 200])
+    names = [HIGH, LOW] if pair else ["run1_000100.safetensors"]
+    left = [ASIDE.format(n) for n in names]
+    for name in left:
+        (run / name).write_bytes(b"old" * 10)
+    before = _listing(run)
+    plan = _preview(client, _rid(job), PICK, names=left)
+    assert {d["name"] for d in plan["delete"]} == set(left)
+    body = _apply(client, _rid(job), PICK, plan, names=left).json()
+    assert all(x["deleted"] for x in body["results"]) and body["bytes_freed"] == 30 * len(left)
+    assert _listing(run) == [(n, size) for n, size in before if n not in left]
+    presets = client.get(f"/api/storage/runs/{_rid(job)}").json()["presets"]
+    assert next(p for p in presets if p["id"] == "keep_last")["available"]
+    # The replacement goes alone just as well.
+    (run / left[0]).write_bytes(b"old")
+    plan = _preview(client, _rid(job), PICK, names=names)
+    assert {d["name"] for d in plan["delete"]} == set(names)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows refuses to delete a read-only file")
+@pytest.mark.parametrize("what", ["pad.bin", "adapter/deep.bin", "adapter", "."])
+def test_storage_state_with_read_only_nested_file_stays_whole(client, mgr, tmp_path, what):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    state = run / "checkpoint-000100"
+    held = state / what
+    (state / "adapter").mkdir()
+    (state / "adapter" / "deep.bin").write_bytes(b"x" * 50)
+    os.chmod(held, 0o400)
+    before = _listing(state)
+    plan = _preview(client, _rid(job), PICK, names=[state.name])
+    body = _apply(client, _rid(job), PICK, plan, names=[state.name]).json()
+    whole = _listing(state) if state.is_dir() else None
+    for p in run.rglob("*"):
+        os.chmod(p, 0o600)
+    assert body["results"][0]["deleted"] is False
+    assert held.name in body["results"][0]["error"] and "read-only" in body["results"][0]["error"]
+    assert whole == before and body["bytes_freed"] == 0
+
+
+FINAL_HIGH, FINAL_LOW = "run1_final_high_noise.safetensors", "run1_final_low_noise.safetensors"
+KEEPING = ("keep_last", "keep_weights_last_state", "keep_final", "keep_every_nth", "keep_best_validation")
+
+
+def _cut_short(root: Path) -> Path:
+    """A complete pair at step 100, and a final pair whose delete was cut
+    short: the high expert moved aside, the low one still in place."""
+    run = _pair_run(root)
+    (run / ASIDE.format(FINAL_HIGH)).write_bytes(b"h" * 100)
+    (run / FINAL_LOW).write_bytes(b"l" * 100)
+    (run / "validation_metrics.jsonl").write_text(json.dumps({"step": 100, "mean": 0.5}) + "\n")
+    return run
+
+
+def _refuses_every_keeping_preset(client, rid: str, named: str) -> None:
+    presets = {p["id"]: p for p in client.get(f"/api/storage/runs/{rid}").json()["presets"]}
+    assert set(presets) == {*KEEPING, "delete_all"} and presets["delete_all"]["available"]
+    for preset in KEEPING:
+        assert presets[preset]["available"] is False and named in presets[preset]["reason"]
+        body = {"preset": preset, **({"every_n": 2} if preset == "keep_every_nth" else {})}
+        for how in ({"dry_run": True}, {"dry_run": False, "confirm_delete": [], "plan_token": "x"}):
+            r = client.post(f"/api/storage/runs/{rid}/cleanup", json={**body, **how})
+            assert r.status_code == 400 and "an earlier delete was cut short" in r.json()["detail"], (preset, r.text)
+
+
+def test_storage_keep_last_preserves_recoverable_final_pair(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path)
+    run = _cut_short(tmp_path)
+    before = _listing(run)
+    _refuses_every_keeping_preset(client, _rid(job), ASIDE.format(FINAL_HIGH))
+    assert _listing(run) == before
+
+
+def test_storage_stranded_final_expert_with_link_at_original_name_keeps_last_complete_pair(client, mgr, tmp_path):
+    root = tmp_path / "outputs"
+    job = _job(mgr, root)
+    run = _cut_short(root)
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    make_link(LINK_DIR, run / FINAL_HIGH, gone)
+    gone.rmdir()
+    _refuses_every_keeping_preset(client, _rid(job), ASIDE.format(FINAL_HIGH))
+    assert (run / HIGH).is_file() and (run / LOW).is_file()
+
+
+@pytest.mark.parametrize("leftover", ["weights", "state"])
+def test_storage_presets_return_once_the_leftover_is_deleted(client, mgr, tmp_path, leftover):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B, records=[(100, 0.5)], final=True)
+    name = "run1_000300.safetensors" if leftover == "weights" else "checkpoint-000300"
+    left = ASIDE.format(name)
+    (run / name).rename(run / left)
+    rid = _rid(job)
+    _refuses_every_keeping_preset(client, rid, left)
+    items = {i["name"]: i for i in client.get(f"/api/storage/runs/{rid}").json()["items"]}
+    assert (items[left]["kind"], items[left]["step"], items[left]["problem"]) == (leftover, 300, None)
+    plan = _preview(client, rid, PICK, names=[left])
+    assert _apply(client, rid, PICK, plan, names=[left]).json()["results"][0]["deleted"] is True
+    detail = client.get(f"/api/storage/runs/{rid}").json()
+    assert all(p["available"] for p in detail["presets"]), detail["presets"]
+    assert "final" not in {d["name"] for d in _preview(client, rid, "keep_last")["delete"]}
+
+
+def test_storage_state_left_aside_is_never_the_resume_state(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, [100, 200])
+    left = ASIDE.format("checkpoint-000200")
+    (run / "checkpoint-000200").rename(run / left)
+    plan = _preview(client, _rid(job), "delete_all")
+    marks = {d["name"]: d["resume"] for d in plan["delete"]}
+    assert marks["checkpoint-000100"] is True and marks[left] is False
+
+
+def test_storage_single_weight_written_again_as_its_unlink_fails_stays(client, mgr, tmp_path, monkeypatch):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    name = "run1_000100.safetensors"
+    plan = _preview(client, _rid(job), PICK, names=[name])
+    real, refused = os.unlink, []
+
+    def unlink(path, **kwargs):
+        if name in Path(path).name and not refused:
+            refused.append(path)
+            (tmp_path / "new.bin").write_bytes(b"new")
+            os.replace(tmp_path / "new.bin", run / name)
+            raise PermissionError(13, "in use", os.fspath(path))
+        return real(path, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", unlink)
+    body = _apply(client, _rid(job), PICK, plan, names=[name]).json()
+    assert refused and (run / name).read_bytes() == b"new"
+    assert (body["results"][0]["deleted"], body["bytes_freed"]) == (False, 0)
+    left = next(p for p in run.iterdir() if p.name.startswith(f".{name}"))  # the previewed one
+    assert left.stat().st_size == 100 and left.name in body["results"][0]["error"]
+
+
+@pytest.mark.parametrize("record", ["manifest.json", "training_state.json"])
+@pytest.mark.parametrize("when", ["before the move", "after the move"])
+def test_storage_manifest_read_error_after_token_check_keeps_state(client, mgr, tmp_path, monkeypatch, record, when):
+    from app.engine.components.checkpoints import MANIFEST_NAME
+
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    state = run / "checkpoint-000100"
+    (state / MANIFEST_NAME).write_text(json.dumps({"files": {}}))
+    name = MANIFEST_NAME if record == "manifest.json" else record
+    before = _listing(state)
+    plan = _preview(client, _rid(job), PICK, names=[state.name])
+    real_token, real_read, armed = service._token, Path.read_text, []
+
+    def read_text(self, *args, **kwargs):
+        there = self.parent.name == state.name if when == "before the move" else "removing-" in self.parent.name
+        if armed and self.name == name and there:
+            raise OSError(5, "I/O error", str(self))
+        return real_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(service, "_token", lambda *args: (real_token(*args), armed.append(True))[0])
+    monkeypatch.setattr(Path, "read_text", read_text)
+    body = _apply(client, _rid(job), PICK, plan, names=[state.name]).json()
+    assert body["results"][0]["deleted"] is False and "I/O error" in body["results"][0]["error"]
+    assert _listing(state) == before
+
+
+def test_storage_damaged_save_that_reads_fine_is_deleted(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path)
+    run = _fixture_e(tmp_path)
+    plan = _preview(client, _rid(job), PICK, names=["checkpoint-000200"])
+    body = _apply(client, _rid(job), PICK, plan, names=["checkpoint-000200"]).json()
+    assert body["results"][0]["deleted"] is True, body
+    assert not (run / "checkpoint-000200").exists()
+
+
+def test_storage_single_weight_staged_replacement_during_unlink_retry_stays(client, mgr, tmp_path, monkeypatch):
+    """Another file takes the staged name as the unlink fails: it is not tried again."""
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    name = "run1_000100.safetensors"
+    plan = _preview(client, _rid(job), PICK, names=[name])
+    real, refused = os.unlink, []
+
+    def unlink(path, **kwargs):
+        if name in Path(path).name and not refused:
+            refused.append(path)
+            (tmp_path / "new.bin").write_bytes(b"new")
+            os.replace(tmp_path / "new.bin", path)
+            raise PermissionError(13, "in use", os.fspath(path))
+        return real(path, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", unlink)
+    body = _apply(client, _rid(job), PICK, plan, names=[name]).json()
+    assert (body["results"][0]["deleted"], body["bytes_freed"]) == (False, 0)
+    assert "in use" in body["results"][0]["error"]
+    assert (run / name).read_bytes() == b"new"
+
+
+def test_storage_pair_failed_unlink_and_denied_stat_keeps_both(client, mgr, tmp_path, monkeypatch):
+    """The first removal fails and nothing can be looked at after it: the second is not touched."""
+    job = _job(mgr, tmp_path)
+    run = _pair_run(tmp_path)
+    before = _listing(run)
+    apply = _pair_delete(client, _rid(job), PICK)
+    real_unlink, real_lstat, refused = os.unlink, os.lstat, []
+
+    def unlink(path, **kwargs):
+        if HIGH in Path(path).name:
+            refused.append(path)
+            raise PermissionError(13, "in use", os.fspath(path))
+        return real_unlink(path, **kwargs)
+
+    def lstat(path, **kwargs):
+        if refused and HIGH in Path(path).name:
+            raise PermissionError(13, "denied", os.fspath(path))
+        return real_lstat(path, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", unlink)
+    monkeypatch.setattr(os, "lstat", lstat)
+    monkeypatch.setattr(cleanup, "_lstat", lstat)
+    body = apply()
+    monkeypatch.undo()
+    assert [x["deleted"] for x in body["results"]] == [False, False], body
+    assert "removing-" not in json.dumps(body["results"])  # both have their names back
+    assert body["bytes_freed"] == 0
+    assert _listing(run) == before
+
+
+def test_storage_first_staged_expert_edited_during_second_move_keeps_pair(client, mgr, tmp_path, monkeypatch):
+    job = _job(mgr, tmp_path)
+    run = _pair_run(tmp_path)
+    apply = _pair_delete(client, _rid(job), PICK)
+    real = os.rename
+
+    def rename(src, dst, **kwargs):
+        if Path(src).name == LOW:
+            next(p for p in run.iterdir() if HIGH in p.name).write_bytes(b"edited")
+        return real(src, dst, **kwargs)
+
+    monkeypatch.setattr(os, "rename", rename)
+    body = apply()
+    assert [x["deleted"] for x in body["results"]] == [False, False], body
+    assert body["bytes_freed"] == 0
+    assert (run / HIGH).read_bytes() == b"edited" and (run / LOW).read_bytes() == b"l" * 60
+
+
+def test_storage_state_nested_link_added_during_lock_check_stays(client, mgr, tmp_path, monkeypatch):
+    root = tmp_path / "outputs"
+    job = _job(mgr, root)
+    run = _fixture(root, FIX_B)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.bin").write_bytes(b"x")
+    nested = run / "checkpoint-000100" / "adapter"
+    nested.mkdir()
+    plan = _preview(client, _rid(job), PICK, names=["checkpoint-000100"])
+    real = service._lock_problem
+
+    def linked(folder):
+        out = real(folder)
+        make_link(LINK_DIR, nested / "linked", outside)
+        return out
+
+    monkeypatch.setattr(service, "_lock_problem", linked)
+    body = _apply(client, _rid(job), PICK, plan, names=["checkpoint-000100"]).json()
+    assert body["results"][0]["deleted"] is False and "link" in body["results"][0]["error"]
+    assert os.path.lexists(nested / "linked") and (nested.parent / "pad.bin").is_file()
+    assert (outside / "keep.bin").is_file()
+
+
+def test_storage_pair_file_replaced_while_it_is_moved_stays(client, mgr, tmp_path, monkeypatch):
+    """Another program replaces the second file during the first move: a file
+    nobody previewed is never deleted, and both files keep their names."""
+    job = _job(mgr, tmp_path)
+    run = _pair_run(tmp_path)
+    apply = _pair_delete(client, _rid(job), PICK)
+    real, done = os.rename, []
+
+    def rename(src, dst, **kwargs):
+        if not done and Path(src).name == HIGH:
+            done.append(True)
+            (tmp_path / "new.bin").write_bytes(b"n" * 60)
+            os.replace(tmp_path / "new.bin", run / LOW)
+        return real(src, dst, **kwargs)
+
+    monkeypatch.setattr(os, "rename", rename)
+    body = apply()
+    assert [x["deleted"] for x in body["results"]] == [False, False], body
+    assert "changed since the preview" in {x["name"]: x for x in body["results"]}[LOW]["error"]
+    assert body["bytes_freed"] == 0
+    assert (run / HIGH).read_bytes() == b"h" * 100 and (run / LOW).read_bytes() == b"n" * 60
+
+
+def test_storage_state_edited_during_its_lock_check_stays(client, mgr, tmp_path, monkeypatch):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    state = run / "checkpoint-000100"
+    plan = _preview(client, _rid(job), PICK, names=[state.name])
+    real = service._lock_problem
+
+    def edited(folder):
+        out = real(folder)
+        _edit_in_place(state / "pad.bin")
+        return out
+
+    monkeypatch.setattr(service, "_lock_problem", edited)
+    body = _apply(client, _rid(job), PICK, plan, names=[state.name]).json()
+    assert body["results"][0]["deleted"] is False and "changed since the preview" in body["results"][0]["error"]
+    assert (state / "pad.bin").read_bytes() == b"y" * 998
+    assert not [p.name for p in run.iterdir() if p.name.startswith(".")]
+
+
+def test_storage_apply_refuses_a_replaced_file_that_kept_its_time(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    state = run / "checkpoint-000100"
+    deep = state / "adapter" / "deep.bin"
+    deep.parent.mkdir()
+    deep.write_bytes(b"x" * 50)
+    plan = _preview(client, _rid(job), PICK, names=[state.name])
+    old, outer = deep.stat(), state.stat().st_mtime_ns
+    other = tmp_path / "other.bin"
+    other.write_bytes(b"z" * 50)
+    os.utime(other, ns=(old.st_atime_ns, old.st_mtime_ns))
+    os.replace(other, deep)
+    assert (deep.stat().st_mtime_ns, state.stat().st_mtime_ns) == (old.st_mtime_ns, outer)
+    assert _apply(client, _rid(job), PICK, plan, names=[state.name]).status_code == 409
+    assert deep.read_bytes() == b"z" * 50
+
+
+def test_storage_putting_back_never_replaces_a_file(tmp_path):
+    """No look comes first: the operation itself fails when the name is taken."""
+    target, staged = tmp_path / HIGH, tmp_path / ASIDE.format(HIGH)
+    target.write_bytes(b"new")
+    staged.write_bytes(b"old")
+    assert f"it is now named {staged.name}" in cleanup.put_back(staged, target)
+    assert (target.read_bytes(), staged.read_bytes()) == (b"new", b"old")
+    target.unlink()
+    assert cleanup.put_back(staged, target) == ""
+    assert target.read_bytes() == b"old" and not staged.exists()
+    assert "now named" not in cleanup.put_back(staged, target)  # nothing is there to name
+
+
+def test_storage_pair_removal_that_cant_be_verified_names_no_place(client, mgr, tmp_path, monkeypatch):
+    """The first file is gone but the look afterwards failed: it says so,
+    names no place and counts nothing as freed; the second is not touched."""
+    job = _job(mgr, tmp_path)
+    run = _pair_run(tmp_path)
+    apply = _pair_delete(client, _rid(job), PICK)
+    monkeypatch.setattr(cleanup, "_lstat", lambda path: (_ for _ in ()).throw(PermissionError(13, "denied")))
+    body = apply()
+    assert "removing-" not in json.dumps(body["results"]), body
+    monkeypatch.undo()
+    assert [p.name for p in run.iterdir() if "run1_000100" in p.name] == [LOW]
+    assert all(not x["deleted"] and "not verified" in x["error"] for x in body["results"])
+    assert "its name could not be given back" in {x["name"]: x for x in body["results"]}[HIGH]["error"]
+    assert body["bytes_freed"] == 0
+
+
+def test_storage_selection_apply_checks_the_block(client, mgr, tmp_path):
+    done = _job(mgr, tmp_path)
+    _fixture(tmp_path, FIX_B)
+    names = ["checkpoint-000100"]
+    plan = _preview(client, _rid(done), PICK, names=names)
+    _job(mgr, tmp_path, status=JobStatus.PENDING)
+    before = _listing(tmp_path)
+    r = _apply(client, _rid(done), PICK, plan, names=names)
+    assert r.status_code == 409 and "pending" in r.json()["detail"]
+    assert _listing(tmp_path) == before
+
+
+def test_storage_selection_request_shape(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path)
+    _fixture(tmp_path, FIX_B)
+    url = f"/api/storage/runs/{_rid(job)}/cleanup"
+    for body in ({"preset": PICK}, {"preset": PICK, "names": []}, {"preset": "keep_last", "names": ["x"]},
+                 {"preset": PICK, "names": ["x"] * 10001}, {"preset": PICK, "names": ["x"], "every_n": 2}):
+        r = client.post(url, json=body)
+        assert r.status_code == 422 and r.json()["error_code"], (str(body)[:80], r.text[:200])
+    # Control: the same mode with a name of the run is accepted.
+    assert client.post(url, json={"preset": PICK, "names": ["checkpoint-000100"]}).status_code == 200
+
+
+def test_storage_detail_never_offers_the_selection_mode(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path)
+    _fixture(tmp_path, FIX_C, records=C_RECORDS)
+    ids = [p["id"] for p in client.get(f"/api/storage/runs/{_rid(job)}").json()["presets"]]
+    assert len(ids) == 6 and PICK not in ids
+
+
+def test_storage_selection_apply_refuses_other_names_than_previewed(client, mgr, tmp_path):
+    root = tmp_path / "outputs"
+    job = _job(mgr, root)
+    run = _fixture(root, [100, 300])
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    make_link(LINK_DIR, run / "checkpoint-000200", outside)
+    plan = _preview(client, _rid(job), PICK, names=["checkpoint-000200", "checkpoint-000300"])
+    assert [d["name"] for d in plan["delete"]] == ["checkpoint-000300"]
+    # The held item is planned for no delete, yet it was part of the request.
+    r = _apply(client, _rid(job), PICK, plan, names=["checkpoint-000300"])
+    assert r.status_code == 409, r.text
+    assert (run / "checkpoint-000300").is_dir()
+
+
+def test_storage_preview_marks_the_newest_state_and_another_jobs_target(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    other = _job(mgr, tmp_path, lora="run2")
+    other.config["resume_from_checkpoint"] = str(run / "checkpoint-000200")
+    names = ["checkpoint-000100", "checkpoint-000200", "checkpoint-000500"]
+    plan = _preview(client, _rid(job), PICK, names=names)
+    assert {d["name"]: d["resume"] for d in plan["delete"]} == {
+        "checkpoint-000100": False, "checkpoint-000200": True, "checkpoint-000500": True,
+    }
+
+
+def test_storage_resume_mark_matches_the_trainer_for_equal_ranks(client, mgr, tmp_path):
+    """``checkpoint-000100`` and ``checkpoint-100`` are the same step: the
+    warning goes with the one the trainer would take."""
+    from app.engine.components.checkpoints import select_resumable_checkpoint
+
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, [50, 100])
+    shutil.copytree(run / "checkpoint-000100", run / "checkpoint-100")
+    assert select_resumable_checkpoint(run)[0] == ("checkpoint-100", 100)
+    plan = _preview(client, _rid(job), PICK, names=["checkpoint-000100", "checkpoint-100"])
+    assert {d["name"]: d["resume"] for d in plan["delete"]} == {"checkpoint-000100": False, "checkpoint-100": True}
+    kept = {k["name"] for k in _preview(client, _rid(job), "keep_last")["keep"]}
+    assert "checkpoint-100" in kept
+
+
+def _sized(client, job) -> dict:
+    return _mine(client.get("/api/storage/runs", params={"sizes": "true"}).json(), job)[0]
+
+
+def _deny_scandir(monkeypatch, folder: Path) -> None:
+    real, denied = os.scandir, os.path.normcase(str(folder))
+
+    def scandir(path="."):
+        if os.path.normcase(os.fspath(path)) == denied:
+            raise PermissionError(13, "Access is denied", os.fspath(path))
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+
+
+def test_storage_list_sizes_equal_the_detail(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path)
+    _fixture(tmp_path, FIX_C)
+    row = _sized(client, job)
+    assert row["bytes"] == 4400
+    assert client.get(f"/api/storage/runs/{_rid(job)}").json()["bytes"] == 4400
+    plain = _mine(client.get("/api/storage/runs").json(), job)[0]
+    assert plain == {**row, "bytes": None}
+    assert (plain["state_count"], plain["weights_count"]) == (4, 4)
+
+
+def test_storage_list_sizes_of_an_unreadable_or_missing_folder_are_unknown(client, mgr, tmp_path, monkeypatch):
+    job = _job(mgr, tmp_path)
+    gone = _job(mgr, tmp_path, lora="run2")
+    run = _fixture(tmp_path, FIX_B)
+    assert _sized(client, job)["bytes"] == 5500  # control: the same folder, readable
+    _deny_scandir(monkeypatch, run)
+    row = _sized(client, job)
+    assert row["bytes"] is None and "Access is denied" in row["blocked"]
+    missing = _sized(client, gone)
+    assert (missing["bytes"], missing["exists"]) == (None, False)
+
+
+def test_storage_list_sizes_of_an_unreadable_item_are_unknown(client, mgr, tmp_path, monkeypatch):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    assert _sized(client, job)["bytes"] == 5500
+    nested = run / "checkpoint-000200" / "adapter"
+    nested.mkdir()
+    _deny_scandir(monkeypatch, nested)
+    row = _sized(client, job)
+    assert row["bytes"] is None
+    assert (row["state_count"], row["blocked"]) == (5, None)
+
+
+def test_storage_list_sizes_only_the_runs_the_dataset_filter_keeps(client, mgr, tmp_path, monkeypatch):
+    kept = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_C)
+    _job(mgr, tmp_path, lora="run2", datasets=("ds2",))
+    _state(tmp_path / "run2_dev", 100)
+    sized: list[str] = []
+    real = inventory.tree_bytes
+    monkeypatch.setattr(inventory, "tree_bytes", lambda path: (sized.append(Path(path).parent.name), real(path))[1])
+
+    def rows() -> list[tuple[str, int | None]]:
+        answer = client.get("/api/storage/runs", params={"sizes": "true", "dataset": "ds1"}).json()
+        return [(r["run_id"], r["bytes"]) for r in answer]
+
+    assert rows() == [(_rid(kept), 4400)]
+    assert set(sized) == {RUN}
+    nested = run / "checkpoint-000500" / "adapter"
+    nested.mkdir()
+    _deny_scandir(monkeypatch, nested)
+    assert rows() == [(_rid(kept), None)]
+
+
+def test_storage_list_sizes_leave_a_linked_item_out(client, mgr, tmp_path):
+    root = tmp_path / "outputs"
+    job = _job(mgr, root)
+    run = _fixture(root, [100])
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "big.bin").write_bytes(b"x" * 5000)
+    make_link(LINK_DIR, run / "checkpoint-000200", outside)
+    assert _sized(client, job)["bytes"] == 1100
+
+
+def test_storage_list_sizes_scan_each_run_folder_once(client, mgr, tmp_path, monkeypatch):
+    """Counts and size come from one listing, so they can't tell of two moments."""
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_C)
+    real, scans, wanted = os.scandir, [], os.path.normcase(str(run))
+
+    def scandir(path="."):
+        if os.path.normcase(os.fspath(path)) == wanted:
+            scans.append(path)
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    row = _sized(client, job)
+    assert (row["bytes"], row["state_count"], row["weights_count"]) == (4400, 4, 4)
+    assert len(scans) == 1
+
+
+def test_storage_list_sizes_read_no_payload(client, mgr, tmp_path, monkeypatch):
+    from app.engine.components import checkpoints
+
+    job = _job(mgr, tmp_path)
+    _fixture(tmp_path, FIX_C)
+
+    def never(folder):
+        raise AssertionError(f"the list read a payload: {folder}")
+
+    monkeypatch.setattr(checkpoints, "_checkpoint_content_intact", never)
+    assert _sized(client, job)["bytes"] == 4400

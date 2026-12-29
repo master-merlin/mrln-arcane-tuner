@@ -12,10 +12,13 @@ never rename one once shipped.
 """
 from __future__ import annotations
 
+import re
 from bisect import bisect_right
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
+
+from app.core.run_storage.cleanup import original_name
 
 PRESETS = (
     "keep_last",
@@ -25,6 +28,16 @@ PRESETS = (
     "keep_every_nth",
     "keep_best_validation",
 )
+
+# A request mode beside the presets, never one of them: the caller names the items.
+SELECTED = "delete_selected"
+
+# Why a selected weights file stays when another of its step was not selected.
+UNPAIRED = "its pair is not selected"
+
+# What a two-expert saver adds to a weights file's name, one file per expert.
+EXPERTS = ("_high_noise", "_low_noise")
+_EXPERT_RE = re.compile(rf"^(.+)_(?:final|\d{{6,}})({'|'.join(EXPERTS)})\.safetensors$")
 
 EVERY_N_MIN = 2
 EVERY_N_MAX = 1000
@@ -39,6 +52,7 @@ class RunItem:
     bytes: int
     link: bool = False
     problem: str | None = None
+    digest: str | None = None  # of the files in a sized state folder (``tree_bytes``)
 
 
 @dataclass(frozen=True)
@@ -57,7 +71,7 @@ class CleanupPlan:
 
 
 class PresetUnavailable(ValueError):
-    """The preset cannot apply to this run (no final, no validation score)."""
+    """The preset cannot apply to this run (no final, no validation score, an incomplete save)."""
 
 
 def nearest_scores(
@@ -79,6 +93,27 @@ def nearest_scores(
             best = ordered[pos - 1]
             out[step] = Score(by_step[best], best)
     return out
+
+
+def _incomplete(items: Sequence[RunItem]) -> str | None:
+    """Why no preset may choose what to keep: the run holds a leftover of an
+    interrupted removal or half a pair, and what that step is still worth is
+    for the user to say.
+
+    Half a pair is one expert alone where another save of the same LoRA name
+    has both: a run of one expert only has none.
+    """
+    for i in items:
+        if is_leftover(i):
+            return (f"an earlier delete was cut short: {i.name}; delete it, or rename it back only if every file "
+                    "of that save is still there")
+    saves: dict[tuple, dict[str, str]] = {}
+    for i in items:
+        if not i.link and (m := _EXPERT_RE.match(i.name)):
+            saves.setdefault((m[1], i.step, i.is_final), {})[m[2]] = i.name
+    paired = {key[0] for key, files in saves.items() if len(files) == len(EXPERTS)}
+    half = next((n for key, files in saves.items() if key[0] in paired and len(files) == 1 for n in files.values()), None)
+    return f"{half} misses the other file of its pair; delete it, or put the other file back" if half else None
 
 
 def _has_final(items: Sequence[RunItem]) -> bool:
@@ -103,22 +138,15 @@ def preset_availability(
         out["keep_final"] = "this run has no final save"
     if _best_step(items, scores) is None:
         out["keep_best_validation"] = "no checkpoint has a validation score at or before its step"
+    if problem := _incomplete(items):
+        out.update({p: problem for p in PRESETS if p != "delete_all"})
     return out
 
 
-def _last_marker(items: Sequence[RunItem]) -> tuple[str, int | None]:
-    """The newest save: ("final", None) when one exists, else ("step", max step)."""
-    if _has_final(items):
-        return ("final", None)
-    steps = _numbered_steps(items)
-    return ("step", steps[-1] if steps else None)
-
-
-def _is_last(item: RunItem, marker: tuple[str, int | None]) -> bool:
-    kind, step = marker
-    if kind == "final":
-        return item.is_final
-    return item.step is not None and item.step == step
+def _last_step(items: Sequence[RunItem]) -> int | None:
+    """The step of the newest save; None when that is the final one (or there is none)."""
+    steps = [] if _has_final(items) else _numbered_steps(items)
+    return steps[-1] if steps else None
 
 
 def _every_nth_steps(items: Sequence[RunItem], every_n: int | None) -> set[int]:
@@ -142,12 +170,14 @@ def _preset_keeps(
     """A predicate: does the preset itself keep this item?"""
     if preset == "delete_all":
         return lambda i: False
+    if problem := _incomplete(items):
+        raise PresetUnavailable(problem)
     if preset == "keep_last":
-        marker = _last_marker(items)
-        return lambda i: _is_last(i, marker)
+        last = _last_step(items)
+        return lambda i: i.is_final or i.step == last
     if preset == "keep_weights_last_state":
-        marker = _last_marker(items)
-        return lambda i: i.kind == "weights" or _is_last(i, marker)
+        last = _last_step(items)
+        return lambda i: i.kind == "weights" or i.is_final or i.step == last
     if preset == "keep_final":
         if not _has_final(items):
             raise PresetUnavailable("this run has no final save")
@@ -163,24 +193,48 @@ def _preset_keeps(
     raise ValueError(f"unknown preset: {preset}")
 
 
+def _selection_keeps(names: Collection[str] | None):
+    """A predicate: is this item outside the selection?"""
+    if not names:
+        raise ValueError(f"names is required for {SELECTED}")
+    chosen = frozenset(names)
+    return lambda i: i.name not in chosen
+
+
+def is_leftover(item: RunItem) -> bool:
+    return original_name(item.name) != item.name
+
+
+def weights_group(item: RunItem) -> tuple[int | None, bool, bool]:
+    """What goes or stays together: the weights of one step. Its leftovers are
+    a group of their own: a file written since at the old name is another save."""
+    return item.step, item.is_final, is_leftover(item)
+
+
 def _held(item: RunItem) -> str | None:
     return "link" if item.link else item.problem
 
 
-def _group_holds(items: Sequence[RunItem]) -> dict[tuple[int | None, bool], str]:
-    """Weights of one step go or stay together: a held member keeps the group."""
-    holds: dict[tuple[int | None, bool], str] = {}
+def _group_holds(
+    items: Sequence[RunItem], chosen: Collection[str] | None
+) -> dict[tuple, str]:
+    """Weights of one group go or stay together: a held member keeps the group,
+    and so does one left out of the selection ``chosen``."""
+    holds: dict[tuple, str] = {}
     for item in items:
         reason = _held(item)
         if item.kind == "weights" and reason:
-            holds.setdefault((item.step, item.is_final), reason)
+            holds.setdefault(weights_group(item), reason)
+    for item in items:
+        if chosen is not None and item.kind == "weights" and item.name not in chosen:
+            holds.setdefault(weights_group(item), UNPAIRED)
     return holds
 
 
-def _hold(item: RunItem, groups: Mapping[tuple[int | None, bool], str]) -> str | None:
+def _hold(item: RunItem, groups: Mapping[tuple, str]) -> str | None:
     if reason := _held(item):
         return reason
-    return groups.get((item.step, item.is_final)) if item.kind == "weights" else None
+    return groups.get(weights_group(item)) if item.kind == "weights" else None
 
 
 def plan_cleanup(
@@ -190,6 +244,7 @@ def plan_cleanup(
     every_n: int | None = None,
     protected: Mapping[str, str] | None = None,
     scores: Mapping[int, Score] | None = None,
+    names: Collection[str] | None = None,
 ) -> CleanupPlan:
     """Split ``items`` into what ``preset`` deletes and what stays, with why.
 
@@ -197,16 +252,23 @@ def plan_cleanup(
     (reason the problem); either keeps every weights file of its step. A
     ``protected`` name keeps its given reason under every preset except
     ``delete_all``. ``final`` (folder and file) goes only under ``delete_all``.
+
+    ``SELECTED`` deletes the items in ``names`` and, like ``delete_all``,
+    takes a protected or final one too: the user named it. A weights file
+    named without the others of its step stays (``UNPAIRED``).
     """
-    protected = protected or {}
-    keeps = _preset_keeps(items, preset, every_n, scores or {})
-    groups = _group_holds(items)
+    protected = {} if preset in ("delete_all", SELECTED) else protected or {}
+    keeps = _selection_keeps(names) if preset == SELECTED else _preset_keeps(items, preset, every_n, scores or {})
+    groups = _group_holds(items, names if preset == SELECTED else None)
     delete: list[RunItem] = []
     keep: list[tuple[RunItem, str]] = []
     for item in items:
-        if reason := _hold(item, groups):
+        reason = _hold(item, groups)
+        if reason == UNPAIRED and keeps(item):
+            reason = "preset"  # the one not selected: nobody asked for it
+        if reason:
             keep.append((item, reason))
-        elif preset != "delete_all" and item.name in protected:
+        elif item.name in protected:
             keep.append((item, protected[item.name]))
         elif keeps(item):
             keep.append((item, "preset"))

@@ -28,6 +28,13 @@ const MAX_RETRIES = 2;
 export const SERVER_UNREACHABLE_MESSAGE =
     "Can't reach the server — it may be restarting. Wait a few seconds and try again.";
 
+/** A storage request refused while every storage slot is taken: the server answered. */
+export const STORAGE_BUSY = 'STORAGE_BUSY';
+
+function isStorageBusy(err: HttpErrorResponse): boolean {
+    return (err.error as { error_code?: unknown } | null)?.error_code === STORAGE_BUSY;
+}
+
 function isTransient(err: unknown): err is HttpErrorResponse {
     return err instanceof HttpErrorResponse && TRANSIENT_STATUSES.has(err.status);
 }
@@ -38,7 +45,8 @@ function isTransient(err: unknown): err is HttpErrorResponse {
  * a friendly, envelope-shaped message ({@link SERVER_UNREACHABLE_MESSAGE} under
  * `error.detail`) so callers show useful text instead of Angular's raw
  * "Http failure response for …: 0 undefined". Non-transient errors (4xx, real
- * 500s) pass through untouched.
+ * 500s) pass through untouched, and so do the words of a server that answered
+ * it is busy ({@link STORAGE_BUSY}).
  */
 export const transientErrorInterceptor: HttpInterceptorFn = (req, next) => {
     const retryable = SAFE_METHODS.has(req.method) || req.context.get(RETRY_ON_TRANSIENT);
@@ -51,7 +59,7 @@ export const transientErrorInterceptor: HttpInterceptorFn = (req, next) => {
                 isTransient(err) ? timer(attempt * 1000) : throwError(() => err),
         }),
         catchError((err: unknown) =>
-            isTransient(err)
+            isTransient(err) && !isStorageBusy(err)
                 ? throwError(
                       () =>
                           new HttpErrorResponse({

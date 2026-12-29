@@ -86,6 +86,7 @@ export interface ConfirmModalData {
             font-size: 13px;
             line-height: 1.6;
             margin: 0;
+            white-space: pre-line;
         }
         .cf-check {
             display: flex;

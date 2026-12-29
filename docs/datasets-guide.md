@@ -553,52 +553,97 @@ from the header, it first asks which cached dataset to show.
 
 **Checkpoints**
 
-Lists the training run folders (`{output folder}/{LoRA name}_{model}`; several
-jobs that use the same name share one folder), each with its full path and the
-ids of its jobs, so two runs of one name under different output folders stay
-apart. Opened from a card, it shows the runs trained on that dataset: the
+Shows how much space each training run's checkpoints take, and deletes the
+ones you no longer need. The bar at the top splits the space per run; below it
+is one card per run folder (`{output folder}/{LoRA name}_{model}`; several jobs
+that use the same name share one folder), with its model, its full path, the
+ids of its jobs and its size. The path tells two runs of one name apart. A
+size that can't be read shows as `—` and is left out of the total. Opened from
+a dataset card, the section shows the runs trained on that dataset: the
 datasets each run's saved resume states recorded, or, where none can be read,
-the datasets its jobs were created with. Open a run to see its resume states
-(`checkpoint-NNNNNN`, `final`) and the LoRA weights saved at each step
-(`{name}_NNNNNN.safetensors`; a two-expert model such as Wan 2.2 saves a
-`{name}_NNNNNN_high_noise.safetensors` and a `…_low_noise.safetensors` pair,
-which go or stay together), with sizes, the validation score nearest each step
-where the run measured one, and a **resume** mark on the state a resume would
-use. An entry that can't be read shows why; it is never deleted.
+the datasets its jobs were created with.
 
-Pick a preset and press **Preview** to see what it would delete and how much
-it frees; nothing is touched until you press **Delete** and confirm:
+Press a card's arrow (or Enter or Space on it) to open its checkpoints,
+grouped by step: `final` first, then the newest step. A step holds up to two
+rows, each with its size:
+
+- **Resume state** — the `checkpoint-NNNNNN` or `final` folder training
+  continues from. A **resume** mark shows the state a resume would use, and
+  any state a job was resumed from.
+- **Weights** — the LoRA saved at that step, `{name}_NNNNNN.safetensors`. A
+  two-expert model such as Wan 2.2 saves a
+  `{name}_NNNNNN_high_noise.safetensors` and a `…_low_noise.safetensors` pair;
+  the pair is one row, because one file is no use without the other. The two
+  are always deleted or kept together.
+
+Where the run measured validation, the step also shows the score nearest to
+it. A row that is a link or can't be read shows why and has no checkbox and no
+delete button: it is never deleted.
+
+There are five ways to delete, and each asks the server first what would go,
+then shows it in a confirm:
+
+- **Delete** on a row removes that resume state or those weights.
+- **Delete selected** removes every ticked row, also across several runs. The
+  number of ticked rows and their size are beside the button.
+- **Delete all** on a card removes every checkpoint of that run.
+- **A preset** on an open card keeps what its name says and removes the rest. It
+  first strikes through the rows that would go and shows the space it frees;
+  press **Delete** beside that line to go on, or **Cancel**.
+- **Clear all checkpoints** removes the checkpoints of every run in the list.
+  A run in use is skipped, and the confirm names it with the reason.
 
 | Preset | Keeps |
 | --- | --- |
 | Keep only the last checkpoint | The newest save (its state and its weights): `final` when the run finished. |
 | Keep all weights, only the last resume state | Every step's weights; only the newest resume state. |
-| Keep final only | `final` and the final weights; the `checkpoint-NNNNNN` copy of the last step goes too. Offered only when the run finished. |
-| Delete all checkpoints | Nothing: every resume state and every step's weights go. |
+| Keep final only | `final` and the final weights; the `checkpoint-NNNNNN` copy of the last step goes too. Available only when the run finished. |
 | Keep every Nth checkpoint | Every Nth save (N from 2 to 1000) and the newest one. |
 | Keep the best by validation score | The save with the lowest validation loss at or before its step. Shown only for runs that measured validation. |
 
-Every preset except **Delete all** also keeps `final`, the newest state a
-resume can use, and any state a job was resumed from. Samples, logs, the
-validation history and the job records are never deleted here.
+Every preset also keeps `final`, the newest state a resume can use, and any
+state a job was resumed from. The other four ways delete those too, because
+you asked for them by name or for everything: the confirm then warns you and
+names each state training would resume from. Once it is gone, training can't
+continue from that point.
+Samples, logs, the validation history and the job records are never deleted
+here.
 
-A run folder can't be cleaned while one of its jobs is pending, running or
-paused, while a trainer process of one of its jobs may still be alive, or
-while an active job's settings can't be read; the run shows why. A job whose
-settings leave out the LoRA name or the model counts for every folder the
-trainer may fill them in with (`lora_…`, `untitled_…`, `…_sdxl_base_1.0`). While a
-cleanup runs on a folder, no job can start on it, be created or edited onto
-it, resume from it or delete its files.
+A run is in use while one of its jobs is pending, running or paused, while a
+trainer process of one of its jobs may still be alive, or while an active
+job's settings can't be read. Its card shows the reason and its buttons are
+off. A job whose settings leave out the LoRA name or the model counts for
+every folder the trainer may fill them in with (`lora_…`, `untitled_…`,
+`…_sdxl_base_1.0`). While a delete runs on a folder, no job can start on it,
+be created or edited onto it, resume from it or delete its files.
 
-The confirm names the folder, the number of items and the space freed. On
-**Delete** the server reads the jobs and the folder again and recomputes the
-plan: if the items it would delete differ from the preview (a new checkpoint
-was saved, a job now resumes from one of them, a job moved away), or any of
-them is no longer the same file (its identity or change time differs), the
-delete is refused or that item is skipped: preview again. A change to an item
-the preview keeps does not refuse the delete. A file that is locked (for
-example by an antivirus scan) is reported by name and the rest still go.
-Links inside a run folder are never followed, sized or deleted.
+The confirm names each folder, the number of items, the space freed, and what
+is skipped or kept and why. On **Delete** the server reads the jobs and the
+folder again and recomputes the plan: if the items it would delete differ from
+the ones you confirmed (a new checkpoint was saved, a job now resumes from one
+of them, a job moved away), or any of them is no longer the same file (its
+identity or change time differs), the delete is refused or that item is
+skipped. A change to an item that stays does not refuse the delete. Several
+runs are deleted one after the other; closing the window does not stop them. A
+run that is refused, or a file that is locked (for example by an antivirus
+scan), is listed with its reason and the rest still go; when it is one of a
+two-expert pair, both files stay. A delete cut short (the server stops, or a
+pair's second file can't be removed after the first is gone) leaves weights
+or a resume state under a name that starts with a dot and ends in
+`.removing-…`. It is still listed, in a row of its own, and every preset of
+that run is off until you delete it. Give it its old name back in your file
+manager only when every file of that save is still there: both files of a
+two-expert pair, or the whole resume state folder. Otherwise delete it, and
+what is left of its pair: half a pair, in a run whose other saves are pairs,
+turns the presets off too, until you delete it or put the other file back.
+**Delete**, **Delete selected** and **Delete all** always work. When the server's
+answer to a delete is lost, that run is listed as **Not known**: its delete may
+still be running or be done, so look at its card again a little later. Links inside a run
+folder are never followed, sized or deleted.
+
+Only folders a job record points to are listed. A run folder whose jobs were
+all removed from the job list is not shown yet; delete it in your file
+manager.
 
 ### Mass caption
 

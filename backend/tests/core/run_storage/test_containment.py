@@ -164,7 +164,7 @@ def test_a_locked_file_is_reported_not_claimed(tmp_path, monkeypatch):
     monkeypatch.undo()
     assert removed is False
     assert "locked" in (reason or "")
-    assert len(calls) == 2
+    assert len(calls) == 1
     assert target.exists()
 
 

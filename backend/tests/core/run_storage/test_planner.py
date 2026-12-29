@@ -5,10 +5,13 @@ computed by the planner under test.
 """
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from app.core.run_storage.planner import (
     PRESETS,
+    SELECTED,
     CleanupPlan,
     PresetUnavailable,
     RunItem,
@@ -215,28 +218,110 @@ def _expert(stem: str, expert: str, size: int = 100) -> RunItem:
     return RunItem(f"run1_{stem}_{expert}_noise.safetensors", "weights", step, stem == "final", size)
 
 
-# Fixture W: a dual-expert run; step 200 saved only its high-noise expert. 8 items, 3500 bytes.
+# Fixture W: a dual-expert run. 9 items, 3600 bytes.
 W = [
     _state(100), _state(200), FINAL_STATE,
-    _expert("000100", "high"), _expert("000100", "low"), _expert("000200", "high"),
-    _expert("final", "high"), _expert("final", "low"),
+    _expert("000100", "high"), _expert("000100", "low"),
+    _expert("000200", "high"), _expert("000200", "low"), _expert("final", "high"), _expert("final", "low"),
 ]
 W_PAIR_100 = {"run1_000100_high_noise.safetensors", "run1_000100_low_noise.safetensors"}
+W_PAIR_200 = {"run1_000200_high_noise.safetensors", "run1_000200_low_noise.safetensors"}
 W_STATES = {"checkpoint-000100", "checkpoint-000200"}
 
 
+def _left(item: RunItem) -> RunItem:
+    """The item under the name an interrupted removal left it."""
+    return replace(item, name=f".{item.name}.removing-0123456789ab")
+
+
+PAIR_FINAL = [_expert("final", "high"), _expert("final", "low")]
+
+
+def _weights_pair(step: int) -> list[RunItem]:
+    return [_expert(f"{step:06d}", "high"), _expert(f"{step:06d}", "low")]
+
+
+@pytest.mark.parametrize("left", [
+    pytest.param(_left(PAIR_FINAL[1]), id="weights"),
+    pytest.param(_left(FINAL_STATE), id="state"),
+    pytest.param(replace(_left(PAIR_FINAL[1]), link=True), id="link"),
+])
+@pytest.mark.parametrize("beside", [[], PAIR_FINAL], ids=["alone", "saved-again"])
+def test_storage_plan_leftover_makes_every_keeping_preset_unavailable(left, beside):
+    """By its name alone, whatever lies beside it: no preset guesses what its step still holds."""
+    items = [_expert("000100", "high"), _expert("000100", "low"), *beside, left]
+    scores = {100: Score(0.2, 100)}
+    reasons = preset_availability(items, scores)
+    assert reasons.pop("delete_all") is None
+    assert set(reasons) == {p for p in PRESETS if p != "delete_all"}
+    for preset, reason in reasons.items():
+        assert left.name in reason and "cut short" in reason
+        with pytest.raises(PresetUnavailable, match="cut short"):
+            plan_cleanup(items, preset, every_n=2, scores=scores)
+    assert W_PAIR_100 <= _names(plan_cleanup(items, "delete_all").delete)
+    assert _names(plan_cleanup(items, SELECTED, names=W_PAIR_100).delete) == W_PAIR_100
+    alone = _names(plan_cleanup(items, SELECTED, names={left.name}).delete)
+    assert alone == (set() if left.link else {left.name})  # whatever has its old name stays
+
+
+@pytest.mark.parametrize("half", [*PAIR_FINAL, _expert("000200", "low")], ids=["high", "low", "numbered"])
+@pytest.mark.parametrize("states", [[], [FINAL_STATE], [FINAL_STATE, _state(200)]], ids=["none", "final", "and-its-copy"])
+def test_storage_restored_lone_final_expert_preserves_last_complete_pair(half, states):
+    """Half of a pair, in a run whose other save is a pair, turns every keeping preset off."""
+    whole = [*_weights_pair(100), *states]
+    items = [*whole, half]
+    scores = {100: Score(0.2, 100)}
+    reasons = preset_availability(items, scores)
+    assert reasons.pop("delete_all") is None
+    for preset, reason in reasons.items():
+        assert reason == f"{half.name} misses the other file of its pair; delete it, or put the other file back"
+        with pytest.raises(PresetUnavailable, match="misses the other file"):
+            plan_cleanup(items, preset, every_n=2, scores=scores)
+    assert half.name in _names(plan_cleanup(items, "delete_all").delete)
+    assert _names(plan_cleanup(items, SELECTED, names={half.name}).delete) == {half.name}
+    assert preset_availability(whole, scores)["keep_last"] is None  # back once it is deleted
+
+
+def test_storage_plan_linked_expert_leaves_half_a_pair():
+    linked = replace(PAIR_FINAL[1], link=True)
+    assert PAIR_FINAL[0].name in (preset_availability([*_weights_pair(100), PAIR_FINAL[0], linked], {})["keep_last"] or "")
+
+
+def test_storage_plan_run_of_one_expert_has_no_half_pairs():
+    items = [_expert("000100", "high"), _expert("000200", "high"), _expert("final", "high")]
+    numbered = {"run1_000100_high_noise.safetensors", "run1_000200_high_noise.safetensors"}
+    assert _names(plan_cleanup(items, "keep_last").delete) == numbered
+    assert _names(plan_cleanup(items, "keep_final").delete) == numbered
+    assert _names(plan_cleanup(items[:2], "keep_last").delete) == {"run1_000100_high_noise.safetensors"}
+
+
+def test_storage_plan_single_final_counts_beside_another_names_pairs():
+    single = RunItem("other_final.safetensors", "weights", None, True, 100)
+    items = [*_weights_pair(100), RunItem("other_000100.safetensors", "weights", 100, False, 100), single]
+    for preset in ("keep_last", "keep_final"):
+        assert single.name not in _names(plan_cleanup(items, preset).delete)
+        assert W_PAIR_100 <= _names(plan_cleanup(items, preset).delete)
+
+
+def test_storage_plan_leftover_reason_advises_a_rename_only_for_a_whole_save():
+    left = _left(PAIR_FINAL[1])
+    assert preset_availability([left], {})["keep_last"] == (
+        f"an earlier delete was cut short: {left.name}; delete it, "
+        "or rename it back only if every file of that save is still there")
+
+
 @pytest.mark.parametrize("preset,every_n,names,freed", [
-    ("keep_last", None, W_STATES | W_PAIR_100 | {"run1_000200_high_noise.safetensors"}, 2300),
-    ("keep_final", None, W_STATES | W_PAIR_100 | {"run1_000200_high_noise.safetensors"}, 2300),
+    ("keep_last", None, W_STATES | W_PAIR_100 | W_PAIR_200, 2400),
+    ("keep_final", None, W_STATES | W_PAIR_100 | W_PAIR_200, 2400),
     ("keep_weights_last_state", None, W_STATES, 2000),
     ("keep_every_nth", 2, {"checkpoint-000100"} | W_PAIR_100, 1200),
 ])
 def test_expert_files_of_a_step_go_together(preset, every_n, names, freed):
-    assert (len(W), sum(i.bytes for i in W)) == (8, 3500)
+    assert (len(W), sum(i.bytes for i in W)) == (9, 3600)
     plan = plan_cleanup(W, preset, every_n=every_n, protected={"final": "resume"})
     assert (_names(plan.delete), plan.bytes_freed) == (names, freed)
     plan = plan_cleanup(W, "delete_all", protected={"final": "resume"})
-    assert (len(plan.delete), plan.bytes_freed) == (8, 3500)
+    assert (len(plan.delete), plan.bytes_freed) == (9, 3600)
 
 
 def _replaced(items, name: str, **changes) -> list[RunItem]:
@@ -245,7 +330,7 @@ def _replaced(items, name: str, **changes) -> list[RunItem]:
 
 def test_a_link_or_problem_in_a_step_keeps_its_group():
     linked = _replaced(W, "run1_000100_low_noise.safetensors", link=True)
-    plan = plan_cleanup(linked, "keep_last")
+    plan = plan_cleanup(linked, "delete_all")
     kept = {i.name: why for i, why in plan.keep}
     assert {n: kept.get(n) for n in W_PAIR_100} == {n: "link" for n in W_PAIR_100}
     assert not W_PAIR_100 & _names(plan.delete)
@@ -290,3 +375,56 @@ def test_delete_and_keep_partition_the_items(preset, fixture, items, scores):
 def test_an_unknown_preset_is_refused():
     with pytest.raises(ValueError):
         plan_cleanup(A, "keep_everything")
+
+
+def test_storage_plan_selection_deletes_exactly_the_named_items():
+    names = {"checkpoint-000100", "run1_000300.safetensors"}
+    plan = plan_cleanup(B, "delete_selected", names=names)
+    assert _names(plan.delete) == names
+    assert plan.bytes_freed == 1100
+    assert [why for _, why in plan.keep] == ["preset"] * 8
+
+
+def test_storage_plan_selection_keeps_a_held_item():
+    linked = _replaced(B, "checkpoint-000200", link=True)
+    plan = plan_cleanup(linked, "delete_selected", names={"checkpoint-000200", "checkpoint-000300"})
+    assert _names(plan.delete) == {"checkpoint-000300"}
+    assert {i.name: why for i, why in plan.keep}["checkpoint-000200"] == "link"
+    broken = _replaced(B, "run1_000200.safetensors", problem="unreadable: x")
+    plan = plan_cleanup(broken, "delete_selected", names={"run1_000200.safetensors"})
+    assert plan.delete == ()
+    assert {i.name: why for i, why in plan.keep}["run1_000200.safetensors"] == "unreadable: x"
+
+
+def test_storage_plan_selection_keeps_the_weights_of_a_held_step():
+    linked = _replaced(W, "run1_000100_low_noise.safetensors", link=True)
+    plan = plan_cleanup(linked, "delete_selected", names={"run1_000100_high_noise.safetensors"})
+    assert plan.delete == ()
+    assert {i.name: why for i, why in plan.keep}["run1_000100_high_noise.safetensors"] == "link"
+
+
+def test_storage_plan_selection_keeps_part_of_a_pair():
+    high, low = "run1_000100_high_noise.safetensors", "run1_000100_low_noise.safetensors"
+    plan = plan_cleanup(W, "delete_selected", names={high, "checkpoint-000100"})
+    assert _names(plan.delete) == {"checkpoint-000100"}
+    why = {i.name: reason for i, reason in plan.keep}
+    assert (why[high], why[low]) == ("its pair is not selected", "preset")
+    plan = plan_cleanup(W, "delete_selected", names={high, low})
+    assert (_names(plan.delete), plan.bytes_freed) == (W_PAIR_100, 200)
+
+
+def test_storage_plan_selection_ignores_protection_like_delete_all():
+    # An older state keep_last deletes unless it is protected.
+    protected = {"checkpoint-000100": "resume"}
+    plan = plan_cleanup(B, "delete_selected", names={"checkpoint-000100"}, protected=protected)
+    assert (_names(plan.delete), plan.bytes_freed) == ({"checkpoint-000100"}, 1000)
+    assert "checkpoint-000100" in _names(plan_cleanup(B, "keep_last").delete)
+    control = plan_cleanup(B, "keep_last", protected=protected)
+    assert "checkpoint-000100" not in _names(control.delete)
+
+
+def test_storage_plan_selection_needs_names():
+    with pytest.raises(ValueError, match="names"):
+        plan_cleanup(B, "delete_selected")
+    assert "delete_selected" not in PRESETS
+    assert len(PRESETS) == 6

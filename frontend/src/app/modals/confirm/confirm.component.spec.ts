@@ -30,6 +30,14 @@ function setup(over: Partial<ConfirmModalData> = {}): {
 describe('ConfirmModalComponent', () => {
     beforeEach(() => TestBed.resetTestingModule());
 
+    it("keeps the message's own lines", () => {
+        const { fixture } = setup({ message: 'first\nsecond' });
+        document.body.append(fixture.nativeElement);
+        const message = (fixture.nativeElement as HTMLElement).querySelector('.cf-message')!;
+        expect(message.textContent).toBe('first\nsecond');
+        expect(getComputedStyle(message).whiteSpace).toBe('pre-line');
+    });
+
     it('confirm button fires onConfirm (not onCancel) and closes', () => {
         const { fixture, overlay, onConfirm, onCancel } = setup();
         const buttons = (fixture.nativeElement as HTMLElement).querySelectorAll('.modal-foot button');

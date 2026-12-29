@@ -22,7 +22,9 @@ from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-from app.core.run_storage.planner import RunItem
+from app.core.naming import model_part_from_definition_id
+from app.core.run_storage.cleanup import original_name
+from app.core.run_storage.planner import EXPERTS, RunItem, is_leftover
 from app.engine.components import run_history
 from app.engine.components.run_history import is_step
 from app.engine.core.validation_compare import METRICS_FILE
@@ -141,6 +143,7 @@ class TreeSize:
     bytes: int
     linked: bool
     error: str | None
+    digest: str | None = None  # of every file's path, identity, size and times; None with an error
 
 
 @dataclass(frozen=True)
@@ -195,7 +198,8 @@ def group_runs(
     return runs
 
 
-_LORA_FILE_RE = re.compile(r"^(.+)_(?:final|\d{6,})(?:_high_noise|_low_noise)?\.safetensors$")
+_EXPERT = f"(?:{'|'.join(EXPERTS)})?"
+_LORA_FILE_RE = re.compile(rf"^(.+)_(?:final|\d{{6,}}){_EXPERT}\.safetensors$")
 
 
 def run_prefixes(run: RunFolder, recorded: Collection[str] = ()) -> set[str]:
@@ -216,6 +220,19 @@ def run_prefixes(run: RunFolder, recorded: Collection[str] = ()) -> set[str]:
             m = _LORA_FILE_RE.match(os.path.basename(path))
             if m and run_key(os.path.dirname(anchored(path))) == here:
                 out.add(m.group(1))
+    return out
+
+
+def folder_prefixes(run: RunFolder) -> set[str]:
+    """The LoRA name in the folder's own name, ``{lora_name}_{model}``, for each
+    model of its jobs: a job renamed since keeps its old weights even when no
+    save that recorded the old name is left."""
+    out = set()
+    for job in run.jobs:
+        model = model_part_from_definition_id(str(job.config.get("definition_id") or ""))
+        lora = run.run_name.removesuffix(f"_{model}") if model else ""
+        if lora and lora != run.run_name:
+            out.add(lora)
     return out
 
 
@@ -314,11 +331,17 @@ def is_link(path: Path) -> bool:
 
 
 def tree_bytes(path: Path) -> TreeSize:
-    """The bytes of the files under ``path``, whether it holds a link, and the
-    first entry that could not be read; links are never followed."""
+    """The bytes of the files under ``path``, whether it holds a link, the
+    first entry that could not be read, and a digest that changes with any
+    file's path, identity, size or change time; links are never followed.
+
+    Sizes and times come from ``os.lstat``: on Windows a directory listing can
+    still give the old ones for a file rewritten in place.
+    """
     total, linked = 0, False
+    seen: list[tuple] = []
     try:
-        entries = list(os.scandir(path))
+        entries = sorted(os.scandir(path), key=lambda e: e.name)
     except OSError as exc:
         return TreeSize(0, False, str(exc))
     for entry in entries:
@@ -330,11 +353,17 @@ def tree_bytes(path: Path) -> TreeSize:
                 if inner.error:
                     return TreeSize(0, linked or inner.linked, inner.error)
                 total, linked = total + inner.bytes, linked or inner.linked
+                seen.append((entry.name, inner.digest))
             elif entry.is_file(follow_symlinks=False):
-                total += entry.stat(follow_symlinks=False).st_size
+                st = os.lstat(entry.path)
+                total += st.st_size
+                # A file put in its place can carry the old time; only on
+                # Windows is ``st_ctime`` the creation, not the last change.
+                changed = None if os.name == "nt" else st.st_ctime_ns
+                seen.append((entry.name, st.st_ino, st.st_size, st.st_mtime_ns, changed))
         except OSError as exc:
             return TreeSize(0, linked, str(exc))
-    return TreeSize(total, linked, None)
+    return TreeSize(total, linked, None, hashlib.sha256(json.dumps(seen).encode()).hexdigest())
 
 
 def _name_leaves(rel: object) -> bool:
@@ -383,11 +412,15 @@ def weights_pattern(prefixes: Collection[str]) -> Weights:
     if not prefixes:
         return None
     alts = "|".join(re.escape(p) for p in sorted(prefixes, key=len, reverse=True))
-    return re.compile(rf"^(?:{alts})_(final|\d{{6,}})(?:_high_noise|_low_noise)?\.safetensors$")
+    return re.compile(rf"^(?:{alts})_(final|\d{{6,}}){_EXPERT}\.safetensors$")
 
 
 def classify(name: str, is_dir: bool, weights: Weights) -> tuple[str, int | None, bool] | None:
-    """``(kind, step, is_final)`` for an item name, or None when it is not one."""
+    """``(kind, step, is_final)`` for an item name, or None when it is not one.
+
+    One a cleanup moved aside and never removed (a crash) is still an item of its step.
+    """
+    name = original_name(name)
     if is_dir:
         from app.engine.components.checkpoints import _RESUMABLE_NAME_RE, _checkpoint_rank
 
@@ -436,7 +469,7 @@ def _item(entry: os.DirEntry, weights: Weights, sizes: bool) -> RunItem | None:
         linked = tree.linked or leaves
         if problem and not linked:
             return RunItem(entry.name, kind, step, is_final, 0, problem=problem)
-        return RunItem(entry.name, kind, step, is_final, 0 if linked else tree.bytes, linked)
+        return RunItem(entry.name, kind, step, is_final, 0 if linked else tree.bytes, linked, digest=tree.digest)
     try:
         size = entry.stat(follow_symlinks=False).st_size
     except OSError as exc:
@@ -545,12 +578,12 @@ def protected_folders(run_dir: Path, items: Sequence[RunItem], all_jobs: Sequenc
     ``all_jobs`` is every job record, not only this run's: a job on another
     folder may resume from a checkpoint in this one.
     """
-    from app.engine.components.checkpoints import _checkpoint_content_intact, _checkpoint_rank
+    from app.engine.components.checkpoints import _checkpoint_content_intact, _resume_order
 
     out: dict[str, str] = {}
     states = sorted(
-        (i for i in items if i.kind == "state" and not (i.link or i.problem)),
-        key=lambda i: _checkpoint_rank(i.name), reverse=True,
+        (i for i in items if i.kind == "state" and not (i.link or i.problem) and not is_leftover(i)),
+        key=lambda i: _resume_order(i.name), reverse=True,
     )
     for item in states:
         try:

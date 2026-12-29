@@ -34,6 +34,24 @@ _in_flight = threading.BoundedSemaphore(4)
 _apply_lock = threading.Lock()
 
 
+class StorageBusy(HTTPException):
+    """Every slot is taken: refused before any work, so the client may ask again."""
+
+    error_code = "STORAGE_BUSY"
+
+    def __init__(self) -> None:
+        super().__init__(status_code=503, detail="Storage is busy; try again shortly")
+
+
+class CleanupRunning(HTTPException):
+    """A second apply: refused before it starts, so the client may ask again."""
+
+    error_code = "STORAGE_CLEANUP_RUNNING"
+
+    def __init__(self) -> None:
+        super().__init__(status_code=409, detail="another storage cleanup is running; try again when it ends")
+
+
 def get_job_manager():
     """The job manager the routes act on (a seam for tests)."""
     from app.core.job_manager import job_manager
@@ -50,7 +68,7 @@ async def _run(fn, *args, **kwargs) -> Any:  # noqa: ANN001
     running.
     """
     if not _in_flight.acquire(blocking=False):
-        raise HTTPException(status_code=503, detail="Storage is busy; try again shortly")
+        raise StorageBusy
     try:
         work = _storage_executor.submit(partial(fn, *args, **kwargs))
     except BaseException:
@@ -61,9 +79,10 @@ async def _run(fn, *args, **kwargs) -> Any:  # noqa: ANN001
 
 
 @router.get("/storage/runs", response_model=StorageRunList)
-async def list_runs(dataset: str | None = None):
-    """Every run folder a job resolves to; ``dataset`` keeps runs trained on it."""
-    return await _run(service.list_runs, dataset, manager=get_job_manager())
+async def list_runs(dataset: str | None = None, sizes: bool = False):
+    """Every run folder a job resolves to; ``dataset`` keeps runs trained on it,
+    ``sizes`` measures each run's checkpoints."""
+    return await _run(service.list_runs, dataset, manager=get_job_manager(), sizes=sizes)
 
 
 @router.get("/storage/runs/{run_id}", response_model=StorageRunDetail)
@@ -79,7 +98,7 @@ async def run_detail(run_id: str):
 
 def _locked_apply(**kwargs) -> dict:
     if not _apply_lock.acquire(blocking=False):
-        raise service.PlanChanged("another storage cleanup is running; try again when it ends")
+        raise CleanupRunning
     try:
         return service.cleanup_run(**kwargs)
     finally:
@@ -88,7 +107,7 @@ def _locked_apply(**kwargs) -> dict:
 
 @router.post("/storage/runs/{run_id}/cleanup", response_model=CleanupResult)
 async def cleanup_run(run_id: str, request: CleanupRequest):
-    """Preview (``dry_run``) or apply a retention preset to a run folder."""
+    """Preview (``dry_run``) or apply a retention preset, or a named selection, to a run folder."""
     fn = service.cleanup_run if request.dry_run else _locked_apply
     try:
         return await _run(
@@ -100,6 +119,7 @@ async def cleanup_run(run_id: str, request: CleanupRequest):
             dry_run=request.dry_run,
             confirm_delete=request.confirm_delete,
             plan_token=request.plan_token,
+            names=request.names,
         )
     except KeyError:
         raise HTTPException(status_code=404, detail="Run not found")

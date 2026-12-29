@@ -630,12 +630,13 @@ scan), is listed with its reason and the rest still go; when it is one of a
 two-expert pair, both files stay. A delete cut short (the server stops, or a
 pair's second file can't be removed after the first is gone) leaves weights
 or a resume state under a name that starts with a dot and ends in
-`.removing-…`. It is still listed, and every preset of that run is off until
-you delete it. Give it its old name back in your file manager only when every
-file of that save is still there: both files of a two-expert pair, or the
-whole resume state folder. Otherwise delete it, and what is left of its pair:
-half a pair never decides what a preset keeps, and half of a final pair stays
-until you delete it by hand or with **Delete all**. When the server's
+`.removing-…`. It is still listed, in a row of its own, and every preset of
+that run is off until you delete it. Give it its old name back in your file
+manager only when every file of that save is still there: both files of a
+two-expert pair, or the whole resume state folder. Otherwise delete it, and
+what is left of its pair: half a pair, in a run whose other saves are pairs,
+turns the presets off too, until you delete it or put the other file back.
+**Delete**, **Delete selected** and **Delete all** always work. When the server's
 answer to a delete is lost, that run is listed as **Not known**: its delete may
 still be running or be done, so look at its card again a little later. Links inside a run
 folder are never followed, sized or deleted.

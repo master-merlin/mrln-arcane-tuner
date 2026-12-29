@@ -71,7 +71,7 @@ class CleanupPlan:
 
 
 class PresetUnavailable(ValueError):
-    """The preset cannot apply to this run (no final, no validation score, a leftover)."""
+    """The preset cannot apply to this run (no final, no validation score, an incomplete save)."""
 
 
 def nearest_scores(
@@ -95,40 +95,33 @@ def nearest_scores(
     return out
 
 
-def _leftover_problem(items: Sequence[RunItem]) -> str | None:
-    """Why no preset may choose what to keep: an interrupted removal left
-    something, so what its step still holds is for the user to say."""
-    left = next((i.name for i in items if original_name(i.name) != i.name), None)
-    return (f"an earlier delete was cut short: {left}; delete it, or rename it back only if every file "
-            "of that save is still there") if left else None
+def _incomplete(items: Sequence[RunItem]) -> str | None:
+    """Why no preset may choose what to keep: the run holds a leftover of an
+    interrupted removal or half a pair, and what that step is still worth is
+    for the user to say.
 
-
-def _half_pairs(items: Sequence[RunItem]) -> set[str]:
-    """The weights that miss their pair: one expert alone, where another save
-    of the same LoRA name has both. A run of one expert only has no pairs."""
+    Half a pair is one expert alone where another save of the same LoRA name
+    has both: a run of one expert only has none.
+    """
+    for i in items:
+        if is_leftover(i):
+            return (f"an earlier delete was cut short: {i.name}; delete it, or rename it back only if every file "
+                    "of that save is still there")
     saves: dict[tuple, dict[str, str]] = {}
     for i in items:
         if not i.link and (m := _EXPERT_RE.match(i.name)):
             saves.setdefault((m[1], i.step, i.is_final), {})[m[2]] = i.name
     paired = {key[0] for key, files in saves.items() if len(files) == len(EXPERTS)}
-    return {n for key, files in saves.items() if key[0] in paired and len(files) == 1 for n in files.values()}
-
-
-def _saves(items: Sequence[RunItem]) -> list[RunItem]:
-    """The items a preset may choose by: no link, no half pair, nor the state
-    of a step whose only weights are one."""
-    half = _half_pairs(items)
-    whole = {(i.step, i.is_final) for i in items if i.kind == "weights" and not i.link and i.name not in half}
-    halved = {(i.step, i.is_final) for i in items if i.name in half} - whole
-    return [i for i in items if not i.link and i.name not in half and (i.step, i.is_final) not in halved]
+    half = next((n for key, files in saves.items() if key[0] in paired and len(files) == 1 for n in files.values()), None)
+    return f"{half} misses the other file of its pair; delete it, or put the other file back" if half else None
 
 
 def _has_final(items: Sequence[RunItem]) -> bool:
-    return any(i.is_final for i in _saves(items))
+    return any(i.is_final and not i.link for i in items)
 
 
 def _numbered_steps(items: Sequence[RunItem]) -> list[int]:
-    return sorted({i.step for i in _saves(items) if i.step is not None})
+    return sorted({i.step for i in items if i.step is not None and not i.link})
 
 
 def _best_step(items: Sequence[RunItem], scores: Mapping[int, Score]) -> int | None:
@@ -142,10 +135,10 @@ def preset_availability(
     """Each preset id mapped to None (available) or the reason it is not."""
     out: dict[str, str | None] = {p: None for p in PRESETS}
     if not _has_final(items):
-        out["keep_final"] = "this run has no complete final save"
+        out["keep_final"] = "this run has no final save"
     if _best_step(items, scores) is None:
         out["keep_best_validation"] = "no checkpoint has a validation score at or before its step"
-    if problem := _leftover_problem(items):
+    if problem := _incomplete(items):
         out.update({p: problem for p in PRESETS if p != "delete_all"})
     return out
 
@@ -177,7 +170,7 @@ def _preset_keeps(
     """A predicate: does the preset itself keep this item?"""
     if preset == "delete_all":
         return lambda i: False
-    if problem := _leftover_problem(items):
+    if problem := _incomplete(items):
         raise PresetUnavailable(problem)
     if preset == "keep_last":
         last = _last_step(items)
@@ -187,7 +180,7 @@ def _preset_keeps(
         return lambda i: i.kind == "weights" or i.is_final or i.step == last
     if preset == "keep_final":
         if not _has_final(items):
-            raise PresetUnavailable("this run has no complete final save")
+            raise PresetUnavailable("this run has no final save")
         return lambda i: i.is_final
     if preset == "keep_every_nth":
         kept = _every_nth_steps(items, every_n)
@@ -208,30 +201,40 @@ def _selection_keeps(names: Collection[str] | None):
     return lambda i: i.name not in chosen
 
 
+def is_leftover(item: RunItem) -> bool:
+    return original_name(item.name) != item.name
+
+
+def weights_group(item: RunItem) -> tuple[int | None, bool, bool]:
+    """What goes or stays together: the weights of one step. Its leftovers are
+    a group of their own: a file written since at the old name is another save."""
+    return item.step, item.is_final, is_leftover(item)
+
+
 def _held(item: RunItem) -> str | None:
     return "link" if item.link else item.problem
 
 
 def _group_holds(
     items: Sequence[RunItem], chosen: Collection[str] | None
-) -> dict[tuple[int | None, bool], str]:
-    """Weights of one step go or stay together: a held member keeps the group,
+) -> dict[tuple, str]:
+    """Weights of one group go or stay together: a held member keeps the group,
     and so does one left out of the selection ``chosen``."""
-    holds: dict[tuple[int | None, bool], str] = {}
+    holds: dict[tuple, str] = {}
     for item in items:
         reason = _held(item)
         if item.kind == "weights" and reason:
-            holds.setdefault((item.step, item.is_final), reason)
+            holds.setdefault(weights_group(item), reason)
     for item in items:
         if chosen is not None and item.kind == "weights" and item.name not in chosen:
-            holds.setdefault((item.step, item.is_final), UNPAIRED)
+            holds.setdefault(weights_group(item), UNPAIRED)
     return holds
 
 
-def _hold(item: RunItem, groups: Mapping[tuple[int | None, bool], str]) -> str | None:
+def _hold(item: RunItem, groups: Mapping[tuple, str]) -> str | None:
     if reason := _held(item):
         return reason
-    return groups.get((item.step, item.is_final)) if item.kind == "weights" else None
+    return groups.get(weights_group(item)) if item.kind == "weights" else None
 
 
 def plan_cleanup(

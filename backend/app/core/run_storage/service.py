@@ -62,6 +62,7 @@ from app.core.run_storage.planner import (
     nearest_scores,
     plan_cleanup,
     preset_availability,
+    weights_group,
 )
 
 __all__ = ["InventoryError", "PlanChanged", "list_runs", "run_detail", "cleanup_run", "scan_trainers"]
@@ -352,10 +353,10 @@ def _changed(path: Path, item: RunItem, stamp) -> str | None:  # noqa: ANN001
 
 
 def _groups(doomed: Collection[RunItem]) -> list[list[RunItem]]:
-    """What is deleted as one: each state folder, and all the weights of a step."""
+    """What is deleted as one: each state folder, and each ``weights_group``."""
     groups: dict[Any, list[RunItem]] = {}
     for item in doomed:
-        key = (item.step, item.is_final) if item.kind == "weights" else item.name
+        key = weights_group(item) if item.kind == "weights" else item.name
         groups.setdefault(key, []).append(item)
     return list(groups.values())
 

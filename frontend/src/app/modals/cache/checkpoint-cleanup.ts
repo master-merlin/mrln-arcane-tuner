@@ -50,6 +50,9 @@ function rowOf(kind: StepRow['kind'], items: StorageItem[]): StepRow {
     };
 }
 
+/** The name of what an interrupted delete left: a file under the old name is another save. */
+const LEFTOVER = /^\..+\.removing-[0-9a-f]{12}$/;
+
 /** The run's items by step: `final` first, then the newest step; the state before the weights. */
 export function groupItems(items: StorageItem[]): StepGroup[] {
     const order = (i: StorageItem) => (i.is_final ? Infinity : i.step ?? -1);
@@ -59,12 +62,13 @@ export function groupItems(items: StorageItem[]): StepGroup[] {
     }
     return [...steps].sort(([a], [b]) => (a === b ? 0 : b > a ? 1 : -1)).map(([step, members]) => {
         const weights = members.filter(i => i.kind === 'weights');
+        const pairs = [weights.filter(i => !LEFTOVER.test(i.name)), weights.filter(i => LEFTOVER.test(i.name))];
         const scored = members.find(i => i.score !== null);
         return {
             label: step === Infinity ? 'final' : `step ${step}`,
             rows: [
                 ...members.filter(i => i.kind === 'state').map(i => rowOf('state', [i])),
-                ...(weights.length ? [rowOf('weights', weights)] : []),
+                ...pairs.filter(files => files.length).map(files => rowOf('weights', files)),
             ],
             score: scored ? { value: scored.score!, step: scored.score_step ?? step } : null,
         };

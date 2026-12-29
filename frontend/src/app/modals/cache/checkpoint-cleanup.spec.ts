@@ -29,6 +29,14 @@ describe('groupItems', () => {
         expect(linked.rows[0].held).toBe('link');
     });
 
+    it('what an interrupted delete left is a row of its own beside the file under its old name', () => {
+        const aside = (name: string) => `.${name}.removing-0123456789ab`;
+        const [group] = groupItems([HIGH, aside(HIGH), LOW, aside(LOW)].map(name =>
+            ({ ...item(HIGH, { bytes: 100 }), name })));
+        expect(group.rows.map(r => r.names)).toEqual([[HIGH, LOW], [aside(HIGH), aside(LOW)]]);
+        expect(new Set(group.rows.map(r => r.key)).size).toBe(2);
+    });
+
     it('a size that could not be read is null, never 0', () => {
         const [group] = groupItems([
             item('checkpoint-000100', { bytes: 0, problem: 'unreadable: denied' }),

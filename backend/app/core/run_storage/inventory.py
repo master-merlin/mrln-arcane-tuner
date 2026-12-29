@@ -24,7 +24,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from app.core.naming import model_part_from_definition_id
 from app.core.run_storage.cleanup import original_name
-from app.core.run_storage.planner import EXPERTS, RunItem
+from app.core.run_storage.planner import EXPERTS, RunItem, is_leftover
 from app.engine.components import run_history
 from app.engine.components.run_history import is_step
 from app.engine.core.validation_compare import METRICS_FILE
@@ -582,7 +582,7 @@ def protected_folders(run_dir: Path, items: Sequence[RunItem], all_jobs: Sequenc
 
     out: dict[str, str] = {}
     states = sorted(
-        (i for i in items if i.kind == "state" and not (i.link or i.problem) and original_name(i.name) == i.name),
+        (i for i in items if i.kind == "state" and not (i.link or i.problem) and not is_leftover(i)),
         key=lambda i: _resume_order(i.name), reverse=True,
     )
     for item in states:

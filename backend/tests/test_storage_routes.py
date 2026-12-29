@@ -1390,13 +1390,12 @@ def test_storage_pair_left_half_removed_is_reported_and_listed(client, mgr, tmp_
     assert not (run / left).exists()
 
 
-@pytest.mark.parametrize("aside", [(HIGH,), (HIGH, LOW)])
-def test_storage_pair_moved_aside_before_a_crash_is_still_a_pair(client, mgr, tmp_path, aside):
+def test_storage_pair_moved_aside_before_a_crash_is_still_a_pair(client, mgr, tmp_path):
     job = _job(mgr, tmp_path)
     run = _pair_run(tmp_path)
-    for name in aside:
+    names = [ASIDE.format(n) for n in (HIGH, LOW)]
+    for name in (HIGH, LOW):
         (run / name).rename(run / ASIDE.format(name))
-    names = [ASIDE.format(n) if n in aside else n for n in (HIGH, LOW)]
     row = _mine(client.get("/api/storage/runs").json(), job)[0]
     assert row["weights_count"] == 3
     alone = _preview(client, _rid(job), PICK, names=names[1:])
@@ -1423,6 +1422,29 @@ def test_storage_pair_rollback_never_overwrites_a_newer_file(client, mgr, tmp_pa
     left = next(p for p in run.iterdir() if p.name.startswith(f".{HIGH}"))
     assert left.name in res[HIGH]["error"] and left.read_bytes() == b"h" * 100
     assert (run / LOW).read_bytes() == b"l" * 60
+
+
+@pytest.mark.parametrize("pair", [False, True], ids=["single", "pair"])
+def test_storage_leftover_can_be_deleted_without_its_replacement(client, mgr, tmp_path, pair):
+    """A save written again beside its own leftover: only the leftover goes."""
+    job = _job(mgr, tmp_path)
+    run = _pair_run(tmp_path) if pair else _fixture(tmp_path, [100, 200])
+    names = [HIGH, LOW] if pair else ["run1_000100.safetensors"]
+    left = [ASIDE.format(n) for n in names]
+    for name in left:
+        (run / name).write_bytes(b"old" * 10)
+    before = _listing(run)
+    plan = _preview(client, _rid(job), PICK, names=left)
+    assert {d["name"] for d in plan["delete"]} == set(left)
+    body = _apply(client, _rid(job), PICK, plan, names=left).json()
+    assert all(x["deleted"] for x in body["results"]) and body["bytes_freed"] == 30 * len(left)
+    assert _listing(run) == [(n, size) for n, size in before if n not in left]
+    presets = client.get(f"/api/storage/runs/{_rid(job)}").json()["presets"]
+    assert next(p for p in presets if p["id"] == "keep_last")["available"]
+    # The replacement goes alone just as well.
+    (run / left[0]).write_bytes(b"old")
+    plan = _preview(client, _rid(job), PICK, names=names)
+    assert {d["name"] for d in plan["delete"]} == set(names)
 
 
 FINAL_HIGH, FINAL_LOW = "run1_final_high_noise.safetensors", "run1_final_low_noise.safetensors"

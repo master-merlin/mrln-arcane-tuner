@@ -1234,6 +1234,21 @@ def test_storage_preview_marks_the_newest_state_and_another_jobs_target(client, 
     }
 
 
+def test_storage_resume_mark_matches_the_trainer_for_equal_ranks(client, mgr, tmp_path):
+    """``checkpoint-000100`` and ``checkpoint-100`` are the same step: the
+    warning goes with the one the trainer would take."""
+    from app.engine.components.checkpoints import select_resumable_checkpoint
+
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, [50, 100])
+    shutil.copytree(run / "checkpoint-000100", run / "checkpoint-100")
+    assert select_resumable_checkpoint(run)[0] == ("checkpoint-100", 100)
+    plan = _preview(client, _rid(job), PICK, names=["checkpoint-000100", "checkpoint-100"])
+    assert {d["name"]: d["resume"] for d in plan["delete"]} == {"checkpoint-000100": False, "checkpoint-100": True}
+    kept = {k["name"] for k in _preview(client, _rid(job), "keep_last")["keep"]}
+    assert "checkpoint-100" in kept
+
+
 def _sized(client, job) -> dict:
     return _mine(client.get("/api/storage/runs", params={"sizes": "true"}).json(), job)[0]
 

@@ -545,12 +545,12 @@ def protected_folders(run_dir: Path, items: Sequence[RunItem], all_jobs: Sequenc
     ``all_jobs`` is every job record, not only this run's: a job on another
     folder may resume from a checkpoint in this one.
     """
-    from app.engine.components.checkpoints import _checkpoint_content_intact, _checkpoint_rank
+    from app.engine.components.checkpoints import _checkpoint_content_intact, _resume_order
 
     out: dict[str, str] = {}
     states = sorted(
         (i for i in items if i.kind == "state" and not (i.link or i.problem)),
-        key=lambda i: _checkpoint_rank(i.name), reverse=True,
+        key=lambda i: _resume_order(i.name), reverse=True,
     )
     for item in states:
         try:

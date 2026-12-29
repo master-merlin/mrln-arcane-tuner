@@ -31,7 +31,7 @@ const J2 = run('J2', { blocked: 'job J2 is pending', bytes: 3000 });
 const J3 = run('J3', { bytes: 1100 });
 
 let storage: {
-    listRuns: ReturnType<typeof vi.fn>; getRun: ReturnType<typeof vi.fn>; cleanupRun: ReturnType<typeof vi.fn>;
+    listRuns: ReturnType<typeof vi.fn>; keptRuns: ReturnType<typeof vi.fn>; getRun: ReturnType<typeof vi.fn>; cleanupRun: ReturnType<typeof vi.fn>;
     applyBatch: ReturnType<typeof vi.fn>; dismissBatch: ReturnType<typeof vi.fn>;
     batch: ReturnType<typeof signal<StorageBatch | null>>;
 };
@@ -104,6 +104,7 @@ const refusal = (detailText: string, status = 409) =>
 beforeEach(() => {
     storage = {
         listRuns: vi.fn().mockReturnValue(of([run('J1'), J2])),
+        keptRuns: vi.fn().mockReturnValue(null),
         getRun: vi.fn((id: string) => of(detail(id))),
         cleanupRun: vi.fn((id: string, body: CleanupRequest) => of(plan(id, body))),
         applyBatch: vi.fn().mockReturnValue(true),
@@ -551,6 +552,52 @@ describe('CheckpointsSectionComponent — across the confirm', () => {
         expect(text(card(second, 'J1_dev'))).toContain(OLD);
         expect((row(card(second, 'J1_dev'), NEW).querySelector('input') as HTMLInputElement).checked).toBe(true);
         expect(text(second.nativeElement.querySelector('.modal-foot'))).toContain('1 selected · 1000 B');
+    });
+
+    const titles = (fixture: Fixture) => cards(fixture).map(c => text(c.querySelector('.cp-title')));
+
+    it('shows the kept list of its dataset at once, then the newer answer', () => {
+        const list = new Subject<StorageRun[]>();
+        storage.keptRuns.mockReturnValue([run('J1')]);
+        storage.listRuns.mockReturnValue(list);
+        const fixture = setup({ datasetName: 'ds1' });
+        expect(storage.keptRuns).toHaveBeenCalledWith('ds1');
+        expect(titles(fixture)).toEqual(['J1_dev']);
+        expect(storage.listRuns).toHaveBeenCalledTimes(1);
+        list.next([J3]);
+        fixture.detectChanges();
+        expect(titles(fixture)).toEqual(['J3_dev']);
+    });
+
+    it('with a kept list nothing is fetched while the batch runs, and everything once at its end', () => {
+        storage.keptRuns.mockReturnValue([run('J1'), J2]);
+        storage.batch.set({ running: true, total: 1, done: 0, outcomes: [] });
+        const fixture = setup({ expandedRuns: ['J1'], selectedItems: [`J1/${OLD}`, `J1/${NEW}`] });
+        expect(titles(fixture)).toEqual(['J1_dev', 'J2_dev']);
+        expect(storage.listRuns).not.toHaveBeenCalled();
+        expect(storage.getRun).not.toHaveBeenCalled();
+        storage.getRun.mockReturnValue(of(detail('J1', { items: [item(NEW)] })));
+        reload(fixture);
+        expect(storage.listRuns).toHaveBeenCalledTimes(1);
+        expect(storage.getRun.mock.calls).toEqual([['J1']]);
+        expect(modalData()['selectedItems']).toEqual([`J1/${NEW}`]);
+    });
+
+    it('a card opened while the batch runs leaves the other selections alone', () => {
+        storage.keptRuns.mockReturnValue([run('J1'), J3]);
+        storage.batch.set({ running: true, total: 1, done: 0, outcomes: [] });
+        const fixture = setup({ selectedItems: [`J1/${OLD}`] });
+        toggle(fixture, 'J3_dev');
+        expect(text(card(fixture, 'J3_dev'))).toContain(OLD);
+        storage.listRuns.mockReturnValue(of([run('J1'), J3]));
+        reload(fixture);
+        expect(text(fixture.nativeElement.querySelector('.modal-foot'))).toContain('1 selected · 1000 B');
+    });
+
+    it('without a kept list the runs are loaded though a batch runs', () => {
+        storage.batch.set({ running: true, total: 1, done: 0, outcomes: [] });
+        expect(titles(setup())).toEqual(['J1_dev', 'J2_dev']);
+        expect(storage.listRuns).toHaveBeenCalledTimes(1);
     });
 
     it('a restored selection waits for its detail before it is dropped or counted', () => {

@@ -43,8 +43,8 @@ type Answer = { planned: PlannedRun } | { skipped: SkippedRun; stale: boolean };
  * Every delete asks the server for a dry run first and applies only from the
  * confirm, with that dry run's names and token. The confirm modal destroys
  * this component and builds a new one when it closes: the expanded cards and
- * the selection are kept in the modal data, and the confirmed deletes run in
- * `StorageService.batch`.
+ * the selection are kept in the modal data, the list and the confirmed
+ * deletes in `StorageService` (`keptRuns`, `batch`).
  *
  * An answer changes the screen only while it is the newest of its kind: the
  * list and an action's dry runs drop their predecessor, each run's detail
@@ -182,6 +182,7 @@ export class CheckpointsSectionComponent implements OnInit {
         (this.runs() ?? []).filter(r => r.exists && r.state_count + r.weights_count > 0));
 
     private lists = new Subject<void>();
+    /** A list answer is still to come. */
     private listing = false;
     private detailQueue = new Subject<{ runId: string; turn: number }>();
     /** Each run whose detail is still to come, with the number of its newest request. */
@@ -218,7 +219,10 @@ export class CheckpointsSectionComponent implements OnInit {
     ngOnInit(): void {
         this.expanded.set(new Set(this.expandedRuns() ?? []));
         this.selected.set(new Set(this.selectedItems() ?? []));
-        this.reload();
+        this.runs.set(this.storage.keptRuns(this.datasetName()));
+        // The end of a running batch reloads: a scan before it would be thrown away.
+        if (this.runs() && this.busy()) this.listing = true;
+        else this.reload();
     }
 
     /** Load the list again, and the detail of every run expanded or selected in. */

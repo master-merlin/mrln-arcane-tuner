@@ -22,7 +22,7 @@ from app.api import storage_routes
 from app.core.db.repositories.job_repo import JobHistoryRepository
 from app.core.job import JobStatus
 from app.core.job_manager import JobManager
-from app.core.run_storage import guards, service
+from app.core.run_storage import guards, inventory, service
 from app.core.run_storage.inventory import run_id_of, run_key
 from tests.support.links import make_link
 
@@ -1267,6 +1267,27 @@ def test_storage_list_sizes_of_an_unreadable_item_are_unknown(client, mgr, tmp_p
     row = _sized(client, job)
     assert row["bytes"] is None
     assert (row["state_count"], row["blocked"]) == (5, None)
+
+
+def test_storage_list_sizes_only_the_runs_the_dataset_filter_keeps(client, mgr, tmp_path, monkeypatch):
+    kept = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_C)
+    _job(mgr, tmp_path, lora="run2", datasets=("ds2",))
+    _state(tmp_path / "run2_dev", 100)
+    sized: list[str] = []
+    real = inventory.tree_bytes
+    monkeypatch.setattr(inventory, "tree_bytes", lambda path: (sized.append(Path(path).parent.name), real(path))[1])
+
+    def rows() -> list[tuple[str, int | None]]:
+        answer = client.get("/api/storage/runs", params={"sizes": "true", "dataset": "ds1"}).json()
+        return [(r["run_id"], r["bytes"]) for r in answer]
+
+    assert rows() == [(_rid(kept), 4400)]
+    assert set(sized) == {RUN}
+    nested = run / "checkpoint-000500" / "adapter"
+    nested.mkdir()
+    _deny_scandir(monkeypatch, nested)
+    assert rows() == [(_rid(kept), None)]
 
 
 def test_storage_list_sizes_leave_a_linked_item_out(client, mgr, tmp_path):

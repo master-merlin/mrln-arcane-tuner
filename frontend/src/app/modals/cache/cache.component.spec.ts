@@ -28,6 +28,7 @@ function setup(data: Record<string, unknown>) {
                 provide: StorageService,
                 useValue: {
                     listRuns: vi.fn().mockReturnValue(of([])),
+                    keptRuns: () => null,
                     getRun: vi.fn(),
                     cleanupRun: vi.fn(),
                     batch: () => null,

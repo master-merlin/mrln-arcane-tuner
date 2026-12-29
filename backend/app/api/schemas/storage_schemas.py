@@ -96,6 +96,9 @@ class StoragePreset(BaseModel):
 
 
 class StorageRunDetail(StorageRunRow):
+    """A run with its items. ``bytes`` is the sum of the readable items: where
+    one can't be read (its ``problem`` says why), the list's ``bytes`` is null."""
+
     items: list[StorageItem]
     bytes: int
     presets: list[StoragePreset]

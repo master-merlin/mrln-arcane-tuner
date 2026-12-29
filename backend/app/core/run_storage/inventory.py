@@ -22,6 +22,7 @@ from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
+from app.core.run_storage.cleanup import original_name
 from app.core.run_storage.planner import RunItem
 from app.engine.components import run_history
 from app.engine.components.run_history import is_step
@@ -397,14 +398,18 @@ def weights_pattern(prefixes: Collection[str]) -> Weights:
 
 
 def classify(name: str, is_dir: bool, weights: Weights) -> tuple[str, int | None, bool] | None:
-    """``(kind, step, is_final)`` for an item name, or None when it is not one."""
+    """``(kind, step, is_final)`` for an item name, or None when it is not one.
+
+    A weights file a cleanup moved aside and never removed (a crash) is still
+    one of its step.
+    """
     if is_dir:
         from app.engine.components.checkpoints import _RESUMABLE_NAME_RE, _checkpoint_rank
 
         if not _RESUMABLE_NAME_RE.match(name):
             return None
         return ("state", None, True) if name == "final" else ("state", _checkpoint_rank(name), False)
-    m = weights.match(name) if weights else None
+    m = weights.match(original_name(name)) if weights else None
     if not m:
         return None
     return ("weights", None, True) if m.group(1) == "final" else ("weights", int(m.group(1)), False)

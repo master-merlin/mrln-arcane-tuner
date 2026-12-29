@@ -626,7 +626,10 @@ identity or change time differs), the delete is refused or that item is
 skipped. A change to an item that stays does not refuse the delete. Several
 runs are deleted one after the other; closing the window does not stop them. A
 run that is refused, or a file that is locked (for example by an antivirus
-scan), is listed with its reason and the rest still go. When the server's
+scan), is listed with its reason and the rest still go; when it is one of a
+two-expert pair, both files stay. If the server stops in the middle of a
+delete, weights it had already set aside are listed under a name that starts
+with a dot and ends in `.removing-…`: delete them again. When the server's
 answer to a delete is lost, that run is listed as **Not known**: its delete may
 still be running or be done, so look at its card again a little later. Links inside a run
 folder are never followed, sized or deleted.

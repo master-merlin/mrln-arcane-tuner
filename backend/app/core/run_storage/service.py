@@ -14,13 +14,12 @@ import dataclasses
 import hashlib
 import json
 import os
-import secrets
 import stat
 from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
-from app.core.run_storage.cleanup import remove_file_verified, remove_tree_verified
+from app.core.run_storage.cleanup import aside, remove_file_verified, remove_files_together, remove_tree_verified
 from app.core.run_storage.guards import Trainers, scan_trainers
 from app.core.run_storage.inventory import (
     InventoryError,
@@ -319,14 +318,14 @@ def _lock_problem(folder: Path) -> str | None:
     return None
 
 
-def _remove_save(run_dir: Path, target: Path) -> tuple[bool, str | None]:
+def _remove_save(target: Path) -> tuple[bool, str | None]:
     """Remove a save folder whole, or leave it whole.
 
     A file another process holds open can still be read, yet on Windows it
     can't be deleted: the folder is first renamed to a staging name, which
     the OS refuses while any file in it is in use, and only then removed.
     """
-    staged = run_dir / f".{target.name}.removing-{secrets.token_hex(6)}"
+    staged = aside(target)
     try:
         os.rename(target, staged)
     except OSError as exc:
@@ -337,8 +336,8 @@ def _remove_save(run_dir: Path, target: Path) -> tuple[bool, str | None]:
     return False, f"{error}; what is left of it is in {staged.name}"
 
 
-def _delete_item(run_dir: Path, item: RunItem, weights: Weights, stamp) -> tuple[bool, str | None]:  # noqa: ANN001
-    """Delete one planned item after checking, at that moment, it is still the one previewed.
+def _changed(run_dir: Path, item: RunItem, weights: Weights, stamp) -> str | None:  # noqa: ANN001
+    """Why a planned item is not, at this moment, the one previewed, or can't go; None when it can.
 
     Same file system object (``st_ino``, ``st_mtime_ns``) as at the token
     check, not a link, still an item of its kind, and for a folder: the same
@@ -346,29 +345,56 @@ def _delete_item(run_dir: Path, item: RunItem, weights: Weights, stamp) -> tuple
     """
     target = run_dir / item.name
     if stamp is None or _lstat(target, STAMP) != tuple(stamp):
-        return False, "skipped: the item changed since the preview"
+        return "skipped: the item changed since the preview"
     try:
         if is_link(target):
-            return False, "skipped: the item is now a link"
+            return "skipped: the item is now a link"
         is_dir = target.is_dir()
         if classify(item.name, is_dir, weights) is None or (item.kind == "state") != is_dir:
-            return False, "skipped: the item is no longer what was planned"
+            return "skipped: the item is no longer what was planned"
         if is_dir:
             tree = tree_bytes(target)
             leaves, problem = manifest_check(target)
             problem = tree.error or problem or read_state(target)[1]
             if problem:
-                return False, f"skipped: the item can't be read ({problem})"
+                return f"skipped: the item can't be read ({problem})"
             if tree.linked or leaves:
-                return False, "skipped: the item now holds a link"
+                return "skipped: the item now holds a link"
             if tree.digest != item.digest:
-                return False, "skipped: the item changed since the preview"
+                return "skipped: the item changed since the preview"
             problem = _lock_problem(target)
             if problem:
-                return False, f"skipped: the item can't be read ({problem})"
+                return f"skipped: the item can't be read ({problem})"
     except OSError as exc:
-        return False, f"skipped: {exc}"
-    return _remove_save(run_dir, target) if is_dir else remove_file_verified(target)
+        return f"skipped: {exc}"
+    return None
+
+
+def _delete_item(run_dir: Path, item: RunItem, weights: Weights, stamp) -> tuple[bool, str | None]:  # noqa: ANN001
+    """Delete one planned item, once shown to be still the one previewed."""
+    if why := _changed(run_dir, item, weights, stamp):
+        return False, why
+    target = run_dir / item.name
+    return _remove_save(target) if item.kind == "state" else remove_file_verified(target)
+
+
+def _groups(doomed: Collection[RunItem]) -> list[list[RunItem]]:
+    """What is deleted as one: each state folder, and all the weights of a step."""
+    groups: dict[Any, list[RunItem]] = {}
+    for item in doomed:
+        key = (item.step, item.is_final) if item.kind == "weights" else item.name
+        groups.setdefault(key, []).append(item)
+    return list(groups.values())
+
+
+def _delete_group(run_dir: Path, items: list[RunItem], weights: Weights, stamps) -> list[tuple[bool, str | None]]:  # noqa: ANN001
+    """``(deleted, error)`` of each item: the weights of one step go or stay together."""
+    if len(items) == 1:
+        return [_delete_item(run_dir, items[0], weights, stamps.get(items[0].name))]
+    for item in items:
+        if why := _changed(run_dir, item, weights, stamps.get(item.name)):
+            return [(False, why if i is item else f"skipped: {item.name} of its step stays ({why})") for i in items]
+    return remove_files_together([run_dir / i.name for i in items])
 
 
 def cleanup_run(
@@ -417,15 +443,14 @@ def cleanup_run(
             raise PlanChanged("the run folder changed since the preview; preview again")
         results, freed, broken = [], 0, None
         weights = weights_pattern(inv.prefixes)
-        for item in plan.delete:
+        for group in _groups(plan.delete):
             if broken is None:
                 again, why = manager.contained_run_dir(run.run_dir, run.root)
                 if again != path or _lstat(again, IDENTITY) != ident:
                     broken = why or "refused: the run folder changed during the cleanup"
-            if broken is not None:
-                results.append({"name": item.name, "deleted": False, "error": broken})
-                continue
-            deleted, error = _delete_item(path, item, weights, stamps.get(item.name))
-            results.append({"name": item.name, "deleted": deleted, "error": error})
-            freed += item.bytes if deleted else 0
+            outcomes = (_delete_group(path, group, weights, stamps) if broken is None
+                        else [(False, broken)] * len(group))
+            for item, (deleted, error) in zip(group, outcomes, strict=True):
+                results.append({"name": item.name, "deleted": deleted, "error": error})
+                freed += item.bytes if deleted else 0
     return _response(plan, False, None, token, inv.protected, results, freed)

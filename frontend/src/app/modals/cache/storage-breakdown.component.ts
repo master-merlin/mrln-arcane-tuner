@@ -3,10 +3,18 @@ import { IcoComponent } from '../../icons/ico.component';
 import { STORAGE_STYLES } from './storage-styles';
 
 /** The colours the entries of a breakdown take in turn. */
-export const TONES = ['brand', 'success', 'violet', 'teal', 'warning'];
+const TONE_COLORS = new Map([
+    // Written out: the build drops a theme colour whose full name no source file holds.
+    ['brand', 'var(--color-brand)'],
+    ['success', 'var(--color-success)'],
+    ['violet', 'var(--color-violet)'],
+    ['teal', 'var(--color-teal)'],
+    ['warning', 'var(--color-warning)'],
+]);
+export const TONES = [...TONE_COLORS.keys()];
 
 export function toneColor(tone: string): string {
-    return `var(--color-${tone})`;
+    return TONE_COLORS.get(tone) ?? 'var(--color-brand)';
 }
 
 export interface BreakdownSegment {

@@ -1,6 +1,6 @@
 /** StorageBreakdownComponent — the storage modal's bar of space per entry. */
 import { TestBed } from '@angular/core/testing';
-import { StorageBreakdownComponent, type BreakdownSegment } from './storage-breakdown.component';
+import { StorageBreakdownComponent, TONES, toneColor, type BreakdownSegment } from './storage-breakdown.component';
 
 function render(segments: BreakdownSegment[]): HTMLElement {
     const fixture = TestBed.createComponent(StorageBreakdownComponent);
@@ -15,6 +15,14 @@ const titles = (el: HTMLElement, css: string) =>
     (Array.from(el.querySelectorAll(css)) as HTMLElement[]).map(e => e.title);
 
 describe('StorageBreakdownComponent', () => {
+    it('every tone is a theme colour written out, never a name built at run time', () => {
+        // The build drops a theme colour whose full name no source file holds.
+        expect(TONES.map(toneColor)).toEqual([
+            'var(--color-brand)', 'var(--color-success)', 'var(--color-violet)', 'var(--color-teal)', 'var(--color-warning)',
+        ]);
+        expect(toneColor('no-such-tone')).not.toContain('no-such-tone');
+    });
+
     it('draws one segment and one legend row per entry', () => {
         const el = render([
             { key: 'a', name: 'J1_dev', size: '2.0 KB', bytes: 2000, tone: 'brand' },

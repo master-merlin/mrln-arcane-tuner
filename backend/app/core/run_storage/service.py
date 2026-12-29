@@ -73,6 +73,7 @@ class Inventory:
     scores: dict[int, Score]
     prefixes: set[str]
     recorded: Recorded
+    entries: list[os.DirEntry]  # the one listing all of it was read from
 
 
 def _with_problems(items: list[RunItem], problems: dict[str, str]) -> list[RunItem]:
@@ -93,7 +94,7 @@ def _inventory(run: RunFolder, path: Path | None, refs: list[JobRef], *, decide:
     Raises ``InventoryError`` when the folder exists but can't be listed.
     """
     if path is None or not path.is_dir():
-        return Inventory([], {}, None, {}, run_prefixes(run), Recorded(None, set()))
+        return Inventory([], {}, None, {}, run_prefixes(run), Recorded(None, set()), [])
     # One listing: the state folders give the recorded prefixes, then the
     # weights are classified by every prefix.
     entries = list_run_folder(path)
@@ -106,7 +107,7 @@ def _inventory(run: RunFolder, path: Path | None, refs: list[JobRef], *, decide:
     history = read_validation_records(path) if decide else None
     usable = history.records if history and not history.problem else []
     scores = nearest_scores([i.step for i in items if i.step is not None], usable)
-    return Inventory(items, protected, history, scores, prefixes, recorded)
+    return Inventory(items, protected, history, scores, prefixes, recorded, entries)
 
 
 def _blocked(manager, run: RunFolder, refs: list[JobRef], trainers: Trainers) -> str | None:  # noqa: ANN001
@@ -128,12 +129,9 @@ def _located(manager, run: RunFolder, refs: list[JobRef]) -> Located:  # noqa: A
         return path, refusal or str(exc), None
 
 
-def _measured(path: Path, inv: Inventory) -> int | None:
-    """The bytes of the items of ``inv``'s folder; None when one can't be read (a problem and no bytes)."""
-    try:
-        items = _with_problems(items_of(list_run_folder(path), inv.prefixes), inv.recorded.problems)
-    except InventoryError:
-        return None
+def _measured(inv: Inventory) -> int | None:
+    """The bytes of the items of ``inv``'s listing; None when one can't be read (a problem and no bytes)."""
+    items = _with_problems(items_of(inv.entries, inv.prefixes), inv.recorded.problems)
     return None if any(i.problem and not i.bytes for i in items) else sum(i.bytes for i in items)
 
 
@@ -179,10 +177,10 @@ def list_runs(dataset: str | None = None, *, manager, sizes: bool = False) -> li
     rows = []
     for run in runs:
         located = _located(manager, run, refs)
-        path, _, inv = located
+        inv = located[2]
         if dataset is not None and dataset not in _datasets(run, inv):
             continue
-        rows.append(_row(manager, run, refs, trainers, located, _measured(path, inv) if sizes and inv else None))
+        rows.append(_row(manager, run, refs, trainers, located, _measured(inv) if sizes and inv else None))
     return rows
 
 

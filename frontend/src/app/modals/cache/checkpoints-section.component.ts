@@ -163,7 +163,7 @@ export class CheckpointsSectionComponent implements OnInit {
     /** The list on screen may be out of date. */
     protected refreshing = computed(() => this.listing() && this.runs() !== null);
     protected busy = computed(() => !!this.storage.batch()?.running);
-    protected clearable = computed(() => this.withItems().filter(r => !r.blocked));
+    protected clearable = computed(() => (this.runs() ?? []).filter(r => r.exists && hasItems(r) && !r.blocked));
     protected segments = computed<BreakdownSegment[]>(() => (this.runs() ?? []).flatMap((r, i) =>
         !r.exists || r.bytes === 0 ? [] : [{
             key: r.run_id, name: r.run_name, hint: r.run_dir, tone: this.tone(i), bytes: r.bytes ?? 0,
@@ -199,8 +199,6 @@ export class CheckpointsSectionComponent implements OnInit {
             { title: 'Not known:', lines: lostLines(outcomes) },
         ].filter(t => t.lines.length);
     });
-    private withItems = computed(() =>
-        (this.runs() ?? []).filter(r => r.exists && r.state_count + r.weights_count > 0));
 
     private lists = new Subject<void>();
     private detailQueue = new Subject<{ runId: string; turn: number }>();
@@ -363,7 +361,9 @@ export class CheckpointsSectionComponent implements OnInit {
     protected clearAll(): void {
         this.ask(
             this.clearable().map(run => ({ run, body: { preset: 'delete_all', dry_run: true } })),
-            this.withItems().filter(r => r.blocked).map(r => ({ ...runRef(r), reason: r.blocked! })),
+            // No size: its folder could not be listed, so its zero counts prove nothing.
+            (this.runs() ?? []).filter(r => r.exists && r.blocked && (hasItems(r) || r.bytes === null))
+                .map(r => ({ ...runRef(r), reason: r.blocked! })),
         );
     }
 
@@ -462,6 +462,10 @@ export class CheckpointsSectionComponent implements OnInit {
     protected tone(index: number): string {
         return TONES[index % TONES.length];
     }
+}
+
+function hasItems(run: StorageRun): boolean {
+    return run.state_count + run.weights_count > 0;
 }
 
 /** The server knows better than this list: the run is gone or no longer as shown. */

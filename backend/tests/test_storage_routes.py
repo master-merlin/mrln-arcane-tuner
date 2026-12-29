@@ -1580,6 +1580,23 @@ def test_storage_list_sizes_leave_a_linked_item_out(client, mgr, tmp_path):
     assert _sized(client, job)["bytes"] == 1100
 
 
+def test_storage_list_sizes_scan_each_run_folder_once(client, mgr, tmp_path, monkeypatch):
+    """Counts and size come from one listing, so they can't tell of two moments."""
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_C)
+    real, scans, wanted = os.scandir, [], os.path.normcase(str(run))
+
+    def scandir(path="."):
+        if os.path.normcase(os.fspath(path)) == wanted:
+            scans.append(path)
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    row = _sized(client, job)
+    assert (row["bytes"], row["state_count"], row["weights_count"]) == (4400, 4, 4)
+    assert len(scans) == 1
+
+
 def test_storage_list_sizes_read_no_payload(client, mgr, tmp_path, monkeypatch):
     from app.engine.components import checkpoints
 

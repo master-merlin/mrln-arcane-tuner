@@ -360,6 +360,24 @@ describe('CheckpointsSectionComponent — skipped runs', () => {
         expect(storage.applyBatch.mock.calls[0][0].map((s: { runId: string }) => s.runId)).toEqual(['J1']);
     });
 
+    it('Clear all names a run whose folder cannot be listed, and no empty one', () => {
+        const none = { state_count: 0, weights_count: 0 };
+        storage.listRuns.mockReturnValue(of([
+            run('J1'),
+            run('J4', { ...none, bytes: null, blocked: 'the run folder cannot be listed (Access is denied)' }),
+            run('J5', { ...none, bytes: 0, blocked: 'job J5 is pending' }),
+            run('J6', { ...none, bytes: null, blocked: 'job J6 is pending', exists: false }),
+        ]));
+        const fixture = setup();
+        press(fixture, find(fixture, 'clear-all'));
+        expect(storage.cleanupRun.mock.calls.map(c => c[0])).toEqual(['J1']);
+        const { message } = confirmed()!;
+        expect(message).toContain('/out/J4_dev');
+        expect(message).toContain('the run folder cannot be listed (Access is denied)');
+        expect(message).not.toContain('J5_dev');
+        expect(message).not.toContain('J6_dev');
+    });
+
     it.each([404, 409, 503])('a dry run that fails with %i skips its run and the next still goes', status => {
         storage.cleanupRun.mockImplementation((id: string, body: CleanupRequest) =>
             id === 'J1' ? refusal('no plan for J1', status) : of(plan(id, body)));

@@ -102,6 +102,31 @@ describe('LatentCacheSectionComponent — datasets', () => {
     });
 });
 
+describe('LatentCacheSectionComponent — breakdown', () => {
+    it('draws one segment and one legend row per cached model, the largest first', () => {
+        const mb = 1024 * 1024;
+        const types = { latents: { v: {} } };
+        const api = {
+            listCache: vi.fn().mockReturnValue(of({ cache: {
+                sdxl: { '1': { size_bytes: 1 * mb, types } },
+                flux: { '1': { size_bytes: 3 * mb, types } },
+            } })),
+            purgeCache: vi.fn(),
+            listDatasets: vi.fn().mockReturnValue(of([])),
+        };
+        const el = setup(api, 'ds1').nativeElement as HTMLElement;
+        const segments = Array.from(el.querySelectorAll('.ca-stack .ca-stack-seg')) as HTMLElement[];
+        expect(segments.map(s => s.title)).toEqual(['flux · 3.0 MB', 'sdxl · 1.0 MB']);
+        expect(segments.map(s => s.style.flexGrow)).toEqual([String(3 * mb), String(1 * mb)]);
+        expect(segments.map(s => s.style.background)).toEqual(['var(--color-success)', 'var(--color-brand)']);
+        const legend = Array.from(el.querySelectorAll('.ca-legend .ca-legend-row'));
+        expect(legend.map(r => r.textContent?.trim().replace(/\s+/g, ' '))).toEqual(['flux 3.0 MB', 'sdxl 1.0 MB']);
+        const head = el.querySelector('.card .card-head')!;
+        expect(head.querySelector('.card-title')?.textContent?.trim()).toBe('Cache breakdown');
+        expect(head.querySelector('.ca-sub')?.textContent?.trim()).toBe('4.0 MB');
+    });
+});
+
 describe('LatentCacheSectionComponent — the global modal across a confirm', () => {
     it('the picked dataset survives the confirm and reloads after each of two purges', () => {
         const api = {

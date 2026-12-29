@@ -122,6 +122,31 @@ describe('confirmText', () => {
         expect(text).toContain('checkpoint-000900');
     });
 
+    it('puts each part on its own line', () => {
+        const held = { keep: [{ name: 'checkpoint-000300', reason: 'link' }] };
+        const skipped = [
+            { runId: 'C', runName: 'C_dev', runDir: '/out/C_dev', reason: 'job C is pending' },
+            { runId: 'D', runName: 'D_dev', runDir: '/out/D_dev', reason: 'busy' },
+        ];
+        expect(confirmText([planned('A', [plain, resume], held), planned('B', [resume])], skipped).split('\n')).toEqual([
+            '3 items (2.9 KB) in 2 runs will be deleted:',
+            '/A/run1_dev (2 items, 2.0 KB)',
+            '/B/run1_dev (1 item, 1000 B)',
+            '',
+            'Warning: this deletes the state training would resume from:',
+            '/A/run1_dev: checkpoint-000200',
+            '/B/run1_dev: checkpoint-000200',
+            'Kept:',
+            '/A/run1_dev: checkpoint-000300 (link)',
+            'Skipped:',
+            'C_dev in /out/C_dev: job C is pending',
+            'D_dev in /out/D_dev: busy',
+            'This cannot be undone.',
+        ]);
+        expect(confirmText([planned('A', [plain])], [])).toBe(
+            '1 item (1000 B) in /A/run1_dev will be deleted.\n\nThis cannot be undone.');
+    });
+
     it('names a selected item the server keeps, and only that one', () => {
         const kept = [{ name: 'checkpoint-000300', reason: 'link' }, { name: 'checkpoint-000400', reason: 'link' },
             { name: 'checkpoint-000500', reason: 'preset' }];

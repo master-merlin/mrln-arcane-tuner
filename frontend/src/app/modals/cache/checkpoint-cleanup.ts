@@ -119,25 +119,24 @@ export function keptText({ plan, body }: PlannedRun): string {
     return keptForAReason(plan, body.names).map(k => `${k.name} (${k.reason})`).join(', ');
 }
 
-/** The confirm's words: what goes, what it frees, from where, and what stays and why. */
+/** The confirm's words, one part a line: what goes, what it frees, from where, and what stays and why. */
 export function confirmText(plans: PlannedRun[], skipped: SkippedRun[]): string {
     const total = plans.reduce((n, p) => n + p.plan.delete.length, 0);
     const bytes = plans.reduce((n, p) => n + p.plan.bytes_freed, 0);
-    const where = plans.length === 1
-        ? `in ${plans[0].runDir} will be deleted.`
-        : `in ${plans.length} runs will be deleted: ` + plans
-            .map(p => `${p.runDir} (${plural(p.plan.delete.length, 'item')}, ${formatBytes(p.plan.bytes_freed)})`).join('; ') + '.';
-    const out = [`${plural(total, 'item')} (${formatBytes(bytes)}) ${where}`];
-    const listed = (words: (p: PlannedRun) => string) => plans
-        .filter(words)
-        .map(p => (plans.length > 1 ? `${p.runDir}: ` : '') + words(p)).join('; ');
-    const resume = listed(p => p.plan.delete.filter(d => d.resume).map(d => d.name).join(', '));
-    if (resume) out.push(`Warning: this deletes the state training would resume from: ${resume}.`);
-    const kept = listed(keptText);
-    if (kept) out.push(`Kept: ${kept}.`);
-    if (skipped.length) {
-        out.push(`Skipped: ${skipped.map(s => `${s.runName} in ${s.runDir}: ${s.reason}`).join('; ')}.`);
-    }
+    const what = `${plural(total, 'item')} (${formatBytes(bytes)})`;
+    const several = plans.length > 1;
+    const out = several
+        ? [`${what} in ${plans.length} runs will be deleted:`, ...plans
+            .map(p => `${p.runDir} (${plural(p.plan.delete.length, 'item')}, ${formatBytes(p.plan.bytes_freed)})`)]
+        : [`${what} in ${plans[0].runDir} will be deleted.`];
+    out.push('');
+    const section = (title: string, lines: string[]) => { if (lines.length) out.push(title, ...lines); };
+    const perRun = (words: (p: PlannedRun) => string) => plans
+        .filter(words).map(p => (several ? `${p.runDir}: ` : '') + words(p));
+    section('Warning: this deletes the state training would resume from:',
+        perRun(p => p.plan.delete.filter(d => d.resume).map(d => d.name).join(', ')));
+    section('Kept:', perRun(keptText));
+    section('Skipped:', skipped.map(s => `${s.runName} in ${s.runDir}: ${s.reason}`));
     out.push('This cannot be undone.');
-    return out.join(' ');
+    return out.join('\n');
 }

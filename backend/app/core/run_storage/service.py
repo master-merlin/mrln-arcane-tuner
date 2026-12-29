@@ -7,6 +7,10 @@ takes the folder's hold, then reads the job records again and recomputes
 everything a preview showed (the block, the protection, the plan and its
 token); it refuses when the plan or the folder differs from what the user
 previewed and confirmed, and re-checks each item's identity before its delete.
+
+Out of reach, and accepted: a process that keeps a file open and writes to it
+in the instant between the last check and its unlink. No job of this app does,
+since none runs on a run that can be cleaned.
 """
 from __future__ import annotations
 
@@ -21,9 +25,9 @@ from typing import Any
 
 from app.core.run_storage.cleanup import (
     aside,
-    moved_back,
+    place,
+    put_back,
     remove_file_verified,
-    remove_files_together,
     remove_tree_verified,
 )
 from app.core.run_storage.guards import Trainers, scan_trainers
@@ -33,22 +37,16 @@ from app.core.run_storage.inventory import (
     Recorded,
     RunFolder,
     ValidationHistory,
-    Weights,
-    classify,
     folder_prefixes,
-    is_link,
     items_of,
     list_run_folder,
-    manifest_check,
     protected_folders,
     read_recorded,
-    read_state,
     read_validation_records,
     run_datasets,
     run_key,
     run_prefixes,
     tree_bytes,
-    weights_pattern,
 )
 from app.core.run_storage.planner import (
     PRESETS,
@@ -304,10 +302,11 @@ def _open_each_file(folder: Path) -> None:
                 pass
 
 
-def _lock_problem(folder: Path) -> str | None:
-    """Why a file in the folder is locked, or None.
+def _lock_problem(path: Path) -> str | None:
+    """Why the item can't be deleted although it can be moved, or None.
 
-    Called only once the folder is shown to hold no link. The preview reads
+    Windows moves a read-only file but refuses to delete it. A folder comes
+    here only once it is shown to hold no link. The preview reads
     only the saves down to the newest intact one, so an older one is read
     here, right before its removal: its payloads
     (``_checkpoint_content_intact``) and every file opened, so that a lock
@@ -316,74 +315,34 @@ def _lock_problem(folder: Path) -> str | None:
     from app.engine.components import checkpoints
 
     try:
-        checkpoints._checkpoint_content_intact(str(folder))
-        _open_each_file(folder)
-    except PermissionError as exc:
+        if not path.is_dir():
+            return "it is read-only" if os.name == "nt" and not os.lstat(path).st_mode & stat.S_IWRITE else None
+        checkpoints._checkpoint_content_intact(str(path))
+        _open_each_file(path)
+    except OSError as exc:
         return f"a file in it is locked ({exc})"
     return None
 
 
-def _remove_save(target: Path, item: RunItem, stamp) -> tuple[bool, str | None]:  # noqa: ANN001
-    """Remove a save folder whole, or leave it whole.
+CHANGED = "skipped: the item changed since the preview"
 
-    A file another process holds open can still be read, yet on Windows it
-    can't be deleted: the folder is first renamed to a staging name, which
-    the OS refuses while any file in it is in use, and only then removed, when
-    it is still the one previewed: the check for locks before can take long.
+
+def _changed(path: Path, item: RunItem, stamp) -> str | None:  # noqa: ANN001
+    """Why what is at ``path`` is not the item previewed; None when it is.
+
+    The same file system object (``STAMP``) as at the token check and, for a
+    folder, the same files in it, all readable, and no link.
     """
-    staged = aside(target)
-    try:
-        os.rename(target, staged)
-    except OSError as exc:
-        return False, f"skipped: a file in it is in use ({exc})"
-    if _lstat(staged, STAMP) != stamp or tree_bytes(staged).digest != item.digest:
-        left = moved_back(target, staged)
-        return False, "skipped: the item changed since the preview" + (f"; {left}" if left else "")
-    removed, error = remove_tree_verified(staged)
-    if removed:
-        return True, None
-    return False, f"{error}; what is left of it is in {staged.name}"
-
-
-def _changed(run_dir: Path, item: RunItem, weights: Weights, stamp) -> str | None:  # noqa: ANN001
-    """Why a planned item is not, at this moment, the one previewed, or can't go; None when it can.
-
-    Same file system object (``STAMP``) as at the token check, not a link, still an item of its kind, and for a folder: the same
-    files, all readable, holding no link and no manifest name that leaves it.
-    """
-    target = run_dir / item.name
-    if stamp is None or _lstat(target, STAMP) != tuple(stamp):
-        return "skipped: the item changed since the preview"
-    try:
-        if is_link(target):
-            return "skipped: the item is now a link"
-        is_dir = target.is_dir()
-        if classify(item.name, is_dir, weights) is None or (item.kind == "state") != is_dir:
-            return "skipped: the item is no longer what was planned"
-        if is_dir:
-            tree = tree_bytes(target)
-            leaves, problem = manifest_check(target)
-            problem = tree.error or problem or read_state(target)[1]
-            if problem:
-                return f"skipped: the item can't be read ({problem})"
-            if tree.linked or leaves:
-                return "skipped: the item now holds a link"
-            if tree.digest != item.digest:
-                return "skipped: the item changed since the preview"
-            problem = _lock_problem(target)
-            if problem:
-                return f"skipped: the item can't be read ({problem})"
-    except OSError as exc:
-        return f"skipped: {exc}"
-    return None
-
-
-def _delete_item(run_dir: Path, item: RunItem, weights: Weights, stamp) -> tuple[bool, str | None]:  # noqa: ANN001
-    """Delete one planned item, once shown to be still the one previewed."""
-    if why := _changed(run_dir, item, weights, stamp):
-        return False, why
-    target = run_dir / item.name
-    return _remove_save(target, item, stamp) if item.kind == "state" else remove_file_verified(target)
+    if stamp is None or _lstat(path, STAMP) != stamp:
+        return CHANGED
+    if item.kind != "state":
+        return None
+    tree = tree_bytes(path)
+    if tree.error:
+        return f"skipped: the item can't be read ({tree.error})"
+    if tree.linked:
+        return "skipped: the item now holds a link"
+    return None if tree.digest == item.digest else CHANGED
 
 
 def _groups(doomed: Collection[RunItem]) -> list[list[RunItem]]:
@@ -395,16 +354,46 @@ def _groups(doomed: Collection[RunItem]) -> list[list[RunItem]]:
     return list(groups.values())
 
 
-def _delete_group(run_dir: Path, items: list[RunItem], weights: Weights, stamps) -> list[tuple[bool, str | None]]:  # noqa: ANN001
-    """``(deleted, error)`` of each item: the weights of one step go or stay together."""
-    if len(items) == 1:
-        return [_delete_item(run_dir, items[0], weights, stamps.get(items[0].name))]
+def _remove_together(run_dir: Path, items: list[RunItem], stamps) -> list[tuple[bool, str | None]]:  # noqa: ANN001
+    """Remove one group of ``_groups`` whole, or leave it whole; ``(deleted, error)`` of each item.
+
+    Every item is moved aside, which the OS refuses while another process
+    holds a file of it. Once all are, each must still be the one previewed;
+    only then is one removed, under its new name, so a file written since at
+    the old one is never touched. Until something is gone, any failure puts
+    all of them back. A crash in between leaves them listed as leftovers.
+    """
+    moved: list[Path] = []
+
+    def refused(item: RunItem, why: str) -> list[tuple[bool, str | None]]:
+        left = [put_back(staged, run_dir / i.name) for i, staged in zip(items, moved)]
+        left += [""] * (len(items) - len(left))
+        other = f"skipped: {item.name} of its step stays ({why})"
+        return [(False, (why if i is item else other) + note) for i, note in zip(items, left)]
+
     for item in items:
-        if why := _changed(run_dir, item, weights, stamps.get(item.name)):
-            return [(False, why if i is item else f"skipped: {item.name} of its step stays ({why})") for i in items]
-    return remove_files_together(
-        [run_dir / i.name for i in items], [stamps.get(i.name) for i in items], lambda path: _lstat(path, STAMP),
-    )
+        path = run_dir / item.name
+        if why := _changed(path, item, stamps[item.name]):
+            return refused(item, why)
+        if why := _lock_problem(path):
+            return refused(item, f"skipped: {why}")
+    for item in items:
+        staged = aside(run_dir / item.name)
+        try:
+            os.rename(run_dir / item.name, staged)
+        except OSError as exc:
+            return refused(item, f"skipped: a file of it is in use ({exc})")
+        moved.append(staged)
+    for item, staged in zip(items, moved):
+        if why := _changed(staged, item, stamps[item.name]):
+            return refused(item, why)
+    results: list[tuple[bool, str | None]] = []
+    for item, staged in zip(items, moved):
+        removed, error = (remove_tree_verified if item.kind == "state" else remove_file_verified)(staged)
+        if not removed and not results and _changed(staged, item, stamps[item.name]) is None:
+            return refused(item, str(error))
+        results.append((removed, None if removed else place(staged, str(error))))
+    return results
 
 
 def cleanup_run(
@@ -452,13 +441,12 @@ def cleanup_run(
         if plan_token != token or confirm_delete is None or set(confirm_delete) != doomed:
             raise PlanChanged("the run folder changed since the preview; preview again")
         results, freed, broken = [], 0, None
-        weights = weights_pattern(inv.prefixes)
         for group in _groups(plan.delete):
             if broken is None:
                 again, why = manager.contained_run_dir(run.run_dir, run.root)
                 if again != path or _lstat(again, IDENTITY) != ident:
                     broken = why or "refused: the run folder changed during the cleanup"
-            outcomes = (_delete_group(path, group, weights, stamps) if broken is None
+            outcomes = (_remove_together(path, group, stamps) if broken is None
                         else [(False, broken)] * len(group))
             for item, (deleted, error) in zip(group, outcomes, strict=True):
                 results.append({"name": item.name, "deleted": deleted, "error": error})

@@ -11,9 +11,7 @@ import os
 import re
 import secrets
 import shutil
-import stat
 import time
-from collections.abc import Callable, Sequence
 from pathlib import Path
 
 RETRY_DELAY_S = 0.2
@@ -86,83 +84,30 @@ def remove_file_verified(target: Path) -> tuple[bool, str | None]:
     return _verdict(target, error or "the file is still on disk")
 
 
-def _read_only(target: Path) -> bool:
-    """Windows moves a read-only file but refuses to delete it."""
-    return os.name == "nt" and not os.lstat(target).st_mode & stat.S_IWRITE
+def put_back(staged: Path, target: Path) -> str:
+    """Give an item moved aside its name again; ``""``, or why it could not be.
 
-
-def rename_new(source: Path, target: Path) -> None:
-    """Rename, failing when ``target`` exists: POSIX renames over a file, but
-    never links over one (nor renames a folder over a file or a full folder)."""
-    if os.name == "nt" or source.is_dir():
-        os.rename(source, target)
-        return
-    os.link(source, target, follow_symlinks=False)
-    os.unlink(source)
-
-
-GONE = "it is gone"
-
-
-def moved_back(target: Path, staged: Path) -> str | None:
-    """Give an item moved aside its name again; None, or what became of it."""
+    Never onto something that has the name now: POSIX renames over a file, but
+    never links over one (nor renames a folder over a file or a full folder).
+    """
     try:
-        rename_new(staged, target)
-    except FileNotFoundError:
-        return GONE
+        if os.name == "nt" or staged.is_dir():
+            os.rename(staged, target)
+        else:
+            os.link(staged, target, follow_symlinks=False)
+            os.unlink(staged)
     except OSError as exc:
-        return _place(staged, f"its name could not be given back ({exc})")
-    return None
+        return place(staged, f"; its name could not be given back ({exc})")
+    return ""
 
 
-def _place(staged: Path, why: str) -> str:
+def place(staged: Path, why: str) -> str:
     """``why``, with the item's present name only when it is seen there."""
     try:
         _lstat(staged)
     except OSError:
         return why
     return f"{why}; it is now named {staged.name}"
-
-
-def remove_files_together(
-    targets: Sequence[Path], expected: Sequence[object], stamp_of: Callable[[Path], object]
-) -> list[tuple[bool, str | None]]:
-    """Remove files that are no use without each other; ``(removed, error)`` for each.
-
-    Every file is moved aside first, which the OS refuses while another
-    process holds it, and must then still have its ``expected`` stamp: only
-    when all do is one removed. Until the first is gone, any failure moves
-    them all back. A crash in between leaves them under a name
-    ``original_name`` still reads.
-    """
-    moved: list[tuple[Path, Path]] = []
-
-    def undone(why: str, first: dict[Path, str | None] | None = None) -> list[tuple[bool, str | None]]:
-        left = dict(first or {})
-        left.update({target: moved_back(target, staged) for target, staged in moved if target not in left})
-        return [(False, f"{why}; {left[t]}" if left.get(t) else why) for t in targets]
-
-    for target, stamp in zip(targets, expected, strict=True):
-        try:
-            if _read_only(target):
-                return undone(f"skipped: {target.name} is read-only")
-            staged = aside(target)
-            os.rename(target, staged)
-        except OSError as exc:
-            return undone(f"skipped: {target.name} is in use ({exc})")
-        moved.append((target, staged))
-        if stamp is None or stamp_of(staged) != stamp:
-            return undone(f"skipped: {target.name} changed since the preview")
-    results: list[tuple[bool, str | None]] = []
-    for target, staged in moved:
-        removed, error = remove_file_verified(staged)
-        if not removed and not results:
-            back = moved_back(target, staged)
-            if back != GONE:
-                return undone(f"{target.name}: {error}", {target: back})
-            removed = True  # it went, only the look afterwards failed
-        results.append((removed, None if removed else _place(staged, str(error))))
-    return results
 
 
 def _verdict(target: Path, fallback: str) -> tuple[bool, str | None]:

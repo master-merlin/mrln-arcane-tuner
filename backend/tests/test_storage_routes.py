@@ -331,17 +331,17 @@ def test_an_item_swapped_for_a_link_before_its_delete_is_skipped(client, mgr, tm
     outside.mkdir()
     (outside / "keep.bin").write_bytes(b"x" * 10)
     plan = _preview(client, _rid(job), "keep_last")
-    real_delete = service._delete_item
+    real_delete = service._remove_together
     swapped = []
 
-    def swap_first(run_dir, item, *args):
+    def swap_first(run_dir, items, *args):
         if not swapped:
-            swapped.append(item.name)
+            swapped.append(items[0].name)
             shutil.rmtree(run_dir / "checkpoint-000100")
             make_link(LINK_DIR, run_dir / "checkpoint-000100", outside)
-        return real_delete(run_dir, item, *args)
+        return real_delete(run_dir, items, *args)
 
-    monkeypatch.setattr(service, "_delete_item", swap_first)
+    monkeypatch.setattr(service, "_remove_together", swap_first)
     r = _apply(client, _rid(job), "keep_last", plan)
     assert r.status_code == 200, r.text
     res = {x["name"]: x for x in r.json()["results"]}
@@ -387,7 +387,7 @@ def test_a_locked_item_fails_alone(client, mgr, tmp_path, monkeypatch):
     real = service.remove_file_verified
 
     def locked(target):
-        if Path(target).name == "run1_000100.safetensors":
+        if "run1_000100.safetensors" in Path(target).name:  # moved aside by now
             return False, "locked by another process"
         return real(target)
 
@@ -1374,15 +1374,15 @@ def test_storage_pair_left_half_removed_is_reported_and_listed(client, mgr, tmp_
     job = _job(mgr, tmp_path)
     run = _pair_run(tmp_path)
     apply = _pair_delete(client, _rid(job), PICK)
-    real = cleanup.remove_file_verified
-    monkeypatch.setattr(cleanup, "remove_file_verified",
+    real = service.remove_file_verified
+    monkeypatch.setattr(service, "remove_file_verified",
                         lambda target: (False, "in use") if LOW in Path(target).name else real(target))
     body = apply()
     res = {x["name"]: x for x in body["results"]}
     assert (res[HIGH]["deleted"], res[LOW]["deleted"], body["bytes_freed"]) == (True, False, 100)
     left = next(p.name for p in run.iterdir() if LOW in p.name)
     assert left in res[LOW]["error"] and (run / left).is_file()
-    monkeypatch.setattr(cleanup, "remove_file_verified", real)
+    monkeypatch.setattr(service, "remove_file_verified", real)
     items = client.get(f"/api/storage/runs/{_rid(job)}").json()["items"]
     assert [(i["kind"], i["step"], i["bytes"]) for i in items if i["name"] == left] == [("weights", 100, 60)]
     plan = _preview(client, _rid(job), PICK, names=[left])
@@ -1417,12 +1417,148 @@ def test_storage_pair_rollback_never_overwrites_a_newer_file(client, mgr, tmp_pa
         (run / HIGH).write_bytes(b"new")
         return False, "in use"
 
-    monkeypatch.setattr(cleanup, "remove_file_verified", fails_as_a_new_file_appears)
+    monkeypatch.setattr(service, "remove_file_verified", fails_as_a_new_file_appears)
     res = {x["name"]: x for x in apply()["results"]}
     assert (run / HIGH).read_bytes() == b"new"
     left = next(p for p in run.iterdir() if p.name.startswith(f".{HIGH}"))
     assert left.name in res[HIGH]["error"] and left.read_bytes() == b"h" * 100
     assert (run / LOW).read_bytes() == b"l" * 60
+
+
+FINAL_HIGH, FINAL_LOW = "run1_final_high_noise.safetensors", "run1_final_low_noise.safetensors"
+KEEPING = ("keep_last", "keep_weights_last_state", "keep_final", "keep_every_nth", "keep_best_validation")
+
+
+def _cut_short(root: Path) -> Path:
+    """A complete pair at step 100, and a final pair whose delete was cut
+    short: the high expert moved aside, the low one still in place."""
+    run = _pair_run(root)
+    (run / ASIDE.format(FINAL_HIGH)).write_bytes(b"h" * 100)
+    (run / FINAL_LOW).write_bytes(b"l" * 100)
+    (run / "validation_metrics.jsonl").write_text(json.dumps({"step": 100, "mean": 0.5}) + "\n")
+    return run
+
+
+def _refuses_every_keeping_preset(client, rid: str, named: str) -> None:
+    presets = {p["id"]: p for p in client.get(f"/api/storage/runs/{rid}").json()["presets"]}
+    assert set(presets) == {*KEEPING, "delete_all"} and presets["delete_all"]["available"]
+    for preset in KEEPING:
+        assert presets[preset]["available"] is False and named in presets[preset]["reason"]
+        body = {"preset": preset, **({"every_n": 2} if preset == "keep_every_nth" else {})}
+        for how in ({"dry_run": True}, {"dry_run": False, "confirm_delete": [], "plan_token": "x"}):
+            r = client.post(f"/api/storage/runs/{rid}/cleanup", json={**body, **how})
+            assert r.status_code == 400 and "an earlier delete was cut short" in r.json()["detail"], (preset, r.text)
+
+
+def test_storage_keep_last_preserves_recoverable_final_pair(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path)
+    run = _cut_short(tmp_path)
+    before = _listing(run)
+    _refuses_every_keeping_preset(client, _rid(job), ASIDE.format(FINAL_HIGH))
+    assert _listing(run) == before
+
+
+def test_storage_stranded_final_expert_with_link_at_original_name_keeps_last_complete_pair(client, mgr, tmp_path):
+    root = tmp_path / "outputs"
+    job = _job(mgr, root)
+    run = _cut_short(root)
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    make_link(LINK_DIR, run / FINAL_HIGH, gone)
+    gone.rmdir()
+    _refuses_every_keeping_preset(client, _rid(job), ASIDE.format(FINAL_HIGH))
+    assert (run / HIGH).is_file() and (run / LOW).is_file()
+
+
+@pytest.mark.parametrize("leftover", ["weights", "state"])
+def test_storage_presets_return_once_the_leftover_is_deleted(client, mgr, tmp_path, leftover):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B, records=[(100, 0.5)], final=True)
+    name = "run1_000300.safetensors" if leftover == "weights" else "checkpoint-000300"
+    left = ASIDE.format(name)
+    (run / name).rename(run / left)
+    rid = _rid(job)
+    _refuses_every_keeping_preset(client, rid, left)
+    items = {i["name"]: i for i in client.get(f"/api/storage/runs/{rid}").json()["items"]}
+    assert (items[left]["kind"], items[left]["step"], items[left]["problem"]) == (leftover, 300, None)
+    plan = _preview(client, rid, PICK, names=[left])
+    assert _apply(client, rid, PICK, plan, names=[left]).json()["results"][0]["deleted"] is True
+    detail = client.get(f"/api/storage/runs/{rid}").json()
+    assert all(p["available"] for p in detail["presets"]), detail["presets"]
+    assert "final" not in {d["name"] for d in _preview(client, rid, "keep_last")["delete"]}
+
+
+def test_storage_state_left_aside_is_never_the_resume_state(client, mgr, tmp_path):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, [100, 200])
+    left = ASIDE.format("checkpoint-000200")
+    (run / "checkpoint-000200").rename(run / left)
+    plan = _preview(client, _rid(job), "delete_all")
+    marks = {d["name"]: d["resume"] for d in plan["delete"]}
+    assert marks["checkpoint-000100"] is True and marks[left] is False
+
+
+def test_storage_single_weight_replaced_during_unlink_retry_stays(client, mgr, tmp_path, monkeypatch):
+    job = _job(mgr, tmp_path)
+    run = _fixture(tmp_path, FIX_B)
+    name = "run1_000100.safetensors"
+    plan = _preview(client, _rid(job), PICK, names=[name])
+    real, refused = os.unlink, []
+
+    def unlink(path, **kwargs):
+        if name in Path(path).name and not refused:
+            refused.append(path)
+            (tmp_path / "new.bin").write_bytes(b"new")
+            os.replace(tmp_path / "new.bin", run / name)
+            raise PermissionError(13, "in use", os.fspath(path))
+        return real(path, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", unlink)
+    body = _apply(client, _rid(job), PICK, plan, names=[name]).json()
+    assert refused and (run / name).read_bytes() == b"new"
+    assert (body["results"][0]["deleted"], body["bytes_freed"]) == (True, 100)  # the previewed one
+
+
+def test_storage_first_staged_expert_edited_during_second_move_keeps_pair(client, mgr, tmp_path, monkeypatch):
+    job = _job(mgr, tmp_path)
+    run = _pair_run(tmp_path)
+    apply = _pair_delete(client, _rid(job), PICK)
+    real = os.rename
+
+    def rename(src, dst, **kwargs):
+        if Path(src).name == LOW:
+            next(p for p in run.iterdir() if HIGH in p.name).write_bytes(b"edited")
+        return real(src, dst, **kwargs)
+
+    monkeypatch.setattr(os, "rename", rename)
+    body = apply()
+    assert [x["deleted"] for x in body["results"]] == [False, False], body
+    assert body["bytes_freed"] == 0
+    assert (run / HIGH).read_bytes() == b"edited" and (run / LOW).read_bytes() == b"l" * 60
+
+
+def test_storage_state_nested_link_added_during_lock_check_stays(client, mgr, tmp_path, monkeypatch):
+    root = tmp_path / "outputs"
+    job = _job(mgr, root)
+    run = _fixture(root, FIX_B)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.bin").write_bytes(b"x")
+    nested = run / "checkpoint-000100" / "adapter"
+    nested.mkdir()
+    plan = _preview(client, _rid(job), PICK, names=["checkpoint-000100"])
+    real = service._lock_problem
+
+    def linked(folder):
+        out = real(folder)
+        make_link(LINK_DIR, nested / "linked", outside)
+        return out
+
+    monkeypatch.setattr(service, "_lock_problem", linked)
+    body = _apply(client, _rid(job), PICK, plan, names=["checkpoint-000100"]).json()
+    assert body["results"][0]["deleted"] is False and "link" in body["results"][0]["error"]
+    assert os.path.lexists(nested / "linked") and (nested.parent / "pad.bin").is_file()
+    assert (outside / "keep.bin").is_file()
 
 
 def test_storage_pair_file_replaced_while_it_is_moved_stays(client, mgr, tmp_path, monkeypatch):
@@ -1485,47 +1621,22 @@ def test_storage_apply_refuses_a_replaced_file_that_kept_its_time(client, mgr, t
     assert deep.read_bytes() == b"z" * 50
 
 
-def test_storage_pair_rollback_loses_no_file_created_at_the_last_moment(tmp_path, monkeypatch):
-    """The old name is taken after any look at it: the newer file stays, the
-    moved one keeps its other name and the error says it."""
-    target, other = tmp_path / HIGH, tmp_path / LOW
-    target.write_bytes(b"h")
-    other.write_bytes(b"l")
-    real_lexists = os.path.lexists
-
-    def lexists(path):
-        out = real_lexists(path)
-        if Path(path) == target and not out:
-            target.write_bytes(b"new")
-        return out
-
-    def refused(staged):
-        lexists(target)
-        return False, "in use"
-
-    monkeypatch.setattr(os.path, "lexists", lexists)
-    monkeypatch.setattr(cleanup, "remove_file_verified", refused)
-    stamps = [service._lstat(p, service.STAMP) for p in (target, other)]
-    res = cleanup.remove_files_together([target, other], stamps, lambda p: service._lstat(p, service.STAMP))
-    assert target.read_bytes() == b"new" and other.read_bytes() == b"l"
-    left = next(p for p in tmp_path.iterdir() if p.name.startswith("."))
-    assert left.read_bytes() == b"h"
-    assert left.name in res[0][1] and "now named" not in res[1][1]
-
-
-@pytest.mark.skipif(os.name == "nt", reason="Windows never renames over a file")
-def test_storage_moving_back_never_replaces_a_file_on_posix(tmp_path):
+def test_storage_putting_back_never_replaces_a_file(tmp_path):
+    """No look comes first: the operation itself fails when the name is taken."""
     target, staged = tmp_path / HIGH, tmp_path / ASIDE.format(HIGH)
     target.write_bytes(b"new")
     staged.write_bytes(b"old")
-    with pytest.raises(FileExistsError):
-        cleanup.rename_new(staged, target)
+    assert f"it is now named {staged.name}" in cleanup.put_back(staged, target)
     assert (target.read_bytes(), staged.read_bytes()) == (b"new", b"old")
+    target.unlink()
+    assert cleanup.put_back(staged, target) == ""
+    assert target.read_bytes() == b"old" and not staged.exists()
+    assert "now named" not in cleanup.put_back(staged, target)  # nothing is there to name
 
 
 def test_storage_pair_removal_that_cant_be_verified_names_no_place(client, mgr, tmp_path, monkeypatch):
-    """The first file is gone but the look afterwards failed: moving it back
-    shows that it is gone, so the pair goes whole and no place is named."""
+    """The files are gone but the look afterwards failed: each says so, names
+    no place and counts nothing as freed; the second is not kept without the first."""
     job = _job(mgr, tmp_path)
     run = _pair_run(tmp_path)
     apply = _pair_delete(client, _rid(job), PICK)
@@ -1534,8 +1645,8 @@ def test_storage_pair_removal_that_cant_be_verified_names_no_place(client, mgr, 
     assert "removing-" not in json.dumps(body["results"]), body
     monkeypatch.undo()
     assert not [p.name for p in run.iterdir() if "run1_000100" in p.name]
-    res = {x["name"]: x for x in body["results"]}
-    assert res[HIGH]["deleted"] is True
+    assert all(not x["deleted"] and "not verified" in x["error"] for x in body["results"])
+    assert body["bytes_freed"] == 0
 
 
 def test_storage_selection_apply_checks_the_block(client, mgr, tmp_path):

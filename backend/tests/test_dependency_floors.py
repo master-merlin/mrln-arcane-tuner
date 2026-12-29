@@ -295,6 +295,39 @@ def test_security_floor_rejects_vite_8_3_6():
     assert bad and "vite 8.3.5" in bad[0], bad
 
 
+def _resolved(packages: dict, start: str, name: str) -> str | None:
+    """The version Node gives the package at `start` when it asks for `name`: its own node_modules first, then each parent's."""
+    while True:
+        hit = packages.get(f"{start}/node_modules/{name}" if start else f"node_modules/{name}")
+        if hit or not start:
+            return hit["version"] if hit else None
+        start = start.rpartition("/node_modules/")[0]
+
+
+def _chokidar_mismatches(packages: dict) -> list[str]:
+    bad = []
+    for path, meta in packages.items():
+        want = meta.get("dependencies", {}).get("chokidar") or meta.get("peerDependencies", {}).get("chokidar")
+        got = _resolved(packages, path, "chokidar") if want else None
+        if got and _ver(got)[0] != _ver(want.lstrip("^~"))[0]:
+            bad.append(f"{path} wants chokidar {want}, gets {got}")
+    return bad
+
+
+def test_frontend_lock_gives_each_tool_its_chokidar_major():
+    # A forced resolve once left the Angular tools on the file watcher of sass, one major behind; npm only warns.
+    fake = {
+        "node_modules/chokidar": {"version": "5.0.0"},
+        "node_modules/a": {"peerDependencies": {"chokidar": "^6.0.0"}},
+        "node_modules/b": {"dependencies": {"chokidar": "^6.0.0"}},
+        "node_modules/b/node_modules/chokidar": {"version": "6.0.1"},
+    }
+    assert _chokidar_mismatches(fake) == ["node_modules/a wants chokidar ^6.0.0, gets 5.0.0"]
+    packages = json.loads(_read("frontend/package-lock.json"))["packages"]
+    assert any("chokidar" in m.get("peerDependencies", {}) for m in packages.values())
+    assert _chokidar_mismatches(packages) == []
+
+
 def test_trufflehog_action_is_v3_97_9():
     text = _read(".github/workflows/gate.yml")
     want = f"trufflesecurity/trufflehog@{TRUFFLEHOG_SHA}"

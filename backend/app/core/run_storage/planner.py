@@ -94,7 +94,8 @@ def _leftover_problem(items: Sequence[RunItem]) -> str | None:
     """Why no preset may choose what to keep: an interrupted removal left
     something, so what its step still holds is for the user to say."""
     left = next((i.name for i in items if original_name(i.name) != i.name), None)
-    return f"an earlier delete was cut short: {left}; delete it or put it back first" if left else None
+    return (f"an earlier delete was cut short: {left}; delete it, or rename it back only if every file "
+            "of that save is still there") if left else None
 
 
 def _has_final(items: Sequence[RunItem]) -> bool:

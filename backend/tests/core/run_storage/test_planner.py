@@ -257,6 +257,13 @@ def test_storage_plan_leftover_makes_every_keeping_preset_unavailable(left, besi
     assert _names(plan_cleanup(items, SELECTED, names=W_PAIR_100).delete) == W_PAIR_100
 
 
+def test_storage_plan_leftover_reason_advises_a_rename_only_for_a_whole_save():
+    left = _left(PAIR_FINAL[1])
+    assert preset_availability([left], {})["keep_last"] == (
+        f"an earlier delete was cut short: {left.name}; delete it, "
+        "or rename it back only if every file of that save is still there")
+
+
 @pytest.mark.parametrize("preset,every_n,names,freed", [
     ("keep_last", None, W_STATES | W_PAIR_100 | {"run1_000200_high_noise.safetensors"}, 2300),
     ("keep_final", None, W_STATES | W_PAIR_100 | {"run1_000200_high_noise.safetensors"}, 2300),

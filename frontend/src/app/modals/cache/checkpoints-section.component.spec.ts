@@ -19,7 +19,7 @@ function run(id: string, extra: Partial<StorageRun> = {}): StorageRun {
         run_id: id, run_dir: `/out/${id}_dev`, job_id: `job-${id}`, run_name: `${id}_dev`, lora_name: id,
         definition_id: 'flux/dev',
         jobs: [{ id: `job-${id}`, status: 'completed', created_at: 1 }], datasets: ['ds1'], exists: true,
-        blocked: null, state_count: 2, weights_count: 2, has_final: false, ...extra,
+        blocked: null, state_count: 2, weights_count: 2, has_final: false, bytes: 2000, ...extra,
     };
 }
 
@@ -43,7 +43,7 @@ function detail(id: string, extra: Partial<StorageRunDetail> = {}): StorageRunDe
 }
 
 const PREVIEW: CleanupResult = {
-    dry_run: true, blocked: null, delete: [{ name: 'checkpoint-000100', bytes: 1000 }],
+    dry_run: true, blocked: null, delete: [{ name: 'checkpoint-000100', bytes: 1000, resume: false }],
     keep: [{ name: 'checkpoint-000200', reason: 'resume' }], bytes_freed: 1000, plan_token: 'tok', results: [],
 };
 
@@ -283,7 +283,7 @@ describe('CheckpointsSectionComponent — telling runs apart', () => {
         const a = run('A', { run_dir: '/a/outputs/run1_dev', run_name: 'run1_dev', jobs: [{ id: 'job-a', status: 'completed', created_at: 1 }] });
         const b = run('B', { run_dir: '/b/outputs/run1_dev', run_name: 'run1_dev', jobs: [{ id: 'job-b', status: 'completed', created_at: 1 }] });
         storage.listRuns = vi.fn().mockReturnValue(of([a, b]));
-        storage.getRun = vi.fn((id: string) => of(detail(id, id === 'A' ? a : b)));
+        storage.getRun = vi.fn((id: string) => of(detail(id, { ...(id === 'A' ? a : b), bytes: 2000 })));
         const fixture = setup();
         for (const shown of ['/a/outputs/run1_dev', '/b/outputs/run1_dev', 'job-a', 'job-b']) {
             expect(text(fixture)).toContain(shown);

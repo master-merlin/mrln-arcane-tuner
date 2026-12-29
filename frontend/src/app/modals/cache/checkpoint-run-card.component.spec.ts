@@ -134,6 +134,15 @@ describe('CheckpointRunCardComponent — checkpoints', () => {
         expect(actions(el).filter(a => !a.disabled)).toEqual([]);
     });
 
+    it('a collapsed card shows a failed detail on its head, with Retry', () => {
+        const { el, heard } = render({ detailError: 'the disk is asleep' });
+        expect(text(el)).toContain('Could not load the checkpoints: the disk is asleep');
+        button(el, '[data-action="retry"]').click();
+        expect(heard['retry']).toHaveLength(1);
+        const open = render({ expanded: true, detailError: 'the disk is asleep' });
+        expect(open.el.querySelectorAll('[data-action="retry"]')).toHaveLength(1);
+    });
+
     it('shows loading, an error with Retry, and an empty folder', () => {
         expect(text(render({ expanded: true }).el)).toContain('Loading checkpoints');
         const failed = render({ expanded: true, detailError: 'Access is denied' });

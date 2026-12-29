@@ -430,6 +430,41 @@ describe('CheckpointsSectionComponent — reload and late answers', () => {
         expect(modalData()['selectedItems']).toEqual([]);
     });
 
+    it('a detail that fails for a while keeps the ticks of its run, and Retry brings them back', () => {
+        const fixture = setup({ expandedRuns: ['J1'] });
+        tick(fixture, 'J1_dev', OLD);
+        toggle(fixture, 'J1_dev');
+        storage.getRun.mockReturnValueOnce(refusal('the disk is asleep', 500));
+        reload(fixture);
+        expect(modalData()['selectedItems']).toEqual([`J1/${OLD}`]);
+        expect(text(card(fixture, 'J1_dev'))).toContain('the disk is asleep');
+        pressIn(fixture, 'J1_dev', '[data-action="retry"]');
+        expect(text(fixture.nativeElement.querySelector('.modal-foot'))).toContain('1 selected · 1000 B');
+        expect(text(card(fixture, 'J1_dev'))).not.toContain('the disk is asleep');
+    });
+
+    it.each([404, 409])('a detail refused with %i drops the ticks of its run', status => {
+        const fixture = setup({ expandedRuns: ['J1'] });
+        tick(fixture, 'J1_dev', OLD);
+        storage.getRun.mockReturnValue(refusal('no such run', status));
+        reload(fixture);
+        expect(modalData()['selectedItems']).toEqual([]);
+    });
+
+    it('Delete selected names a run whose ticks it could not read as skipped', () => {
+        storage.listRuns.mockReturnValue(of([run('J1'), J3]));
+        const fixture = setup({ expandedRuns: ['J1', 'J3'] });
+        tick(fixture, 'J1_dev', OLD);
+        tick(fixture, 'J3_dev', OLD);
+        storage.getRun.mockImplementation((id: string) =>
+            id === 'J3' ? refusal('the disk is asleep', 500) : of(detail(id)));
+        reload(fixture);
+        press(fixture, find(fixture, 'delete-selected'));
+        expect(storage.cleanupRun.mock.calls.map(c => c[0])).toEqual(['J1']);
+        expect(confirmed()!.message)
+            .toContain('/out/J3_dev: its selected checkpoints could not be loaded (the disk is asleep)');
+    });
+
     it('a late list answer after a newer reload is dropped', () => {
         const old = new Subject<StorageRun[]>();
         storage.listRuns.mockReturnValueOnce(old).mockReturnValueOnce(of([J3]));

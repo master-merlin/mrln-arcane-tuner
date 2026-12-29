@@ -1,4 +1,5 @@
 import { ChangeDetectionStrategy, Component, computed, input, output, signal } from '@angular/core';
+import { NgTemplateOutlet } from '@angular/common';
 import { IcoComponent } from '../../icons/ico.component';
 import type { StoragePresetId, StorageRun, StorageRunDetail } from '../../services/storage.service';
 import { formatBytes } from '../../shared/format-bytes';
@@ -30,7 +31,7 @@ const EVERY_N_MAX = 1000;
 @Component({
     selector: 'app-checkpoint-run-card',
     standalone: true,
-    imports: [IcoComponent],
+    imports: [IcoComponent, NgTemplateOutlet],
     changeDetection: ChangeDetectionStrategy.OnPush,
     template: `
         <div class="card">
@@ -70,13 +71,19 @@ const EVERY_N_MAX = 1000;
             @if (blocked(); as reason) {
                 <div class="cp-blocked"><app-ico name="Info" [size]="13"/> {{ reason }}</div>
             }
+            @if (!expanded() && detailError()) {
+                <div class="cp-head-error"><ng-container [ngTemplateOutlet]="failed"/></div>
+            }
+            <ng-template #failed>
+                <div class="cp-note">
+                    <app-ico name="AlertTriangle" [size]="14"/> Could not load the checkpoints: {{ detailError() }}
+                    <button class="btn sm" type="button" data-action="retry" (click)="retry.emit()">Retry</button>
+                </div>
+            </ng-template>
             @if (expanded() && run().exists) {
                 <div class="card-body ca-versions" [id]="bodyId()">
-                    @if (detailError(); as error) {
-                        <div class="cp-note">
-                            <app-ico name="AlertTriangle" [size]="14"/> Could not load the checkpoints: {{ error }}
-                            <button class="btn sm" type="button" data-action="retry" (click)="retry.emit()">Retry</button>
-                        </div>
+                    @if (detailError()) {
+                        <ng-container [ngTemplateOutlet]="failed"/>
                     } @else if (!detail()) {
                         <div class="cp-note">Loading checkpoints…</div>
                     } @else if (groups().length === 0) {
@@ -184,6 +191,7 @@ const EVERY_N_MAX = 1000;
             border: 1px solid var(--color-warning); border-radius: 4px; font-size: 12px;
         }
         .cp-note { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--color-text-muted); }
+        .cp-head-error { padding: 0 16px 12px; }
         .cp-warn { color: var(--color-warning); }
         .cp-presets { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
         .cp-presets .btn[aria-pressed="true"] { border-color: var(--color-brand); }

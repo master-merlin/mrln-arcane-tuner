@@ -197,6 +197,8 @@ export class CheckpointsSectionComponent implements OnInit {
     private detailQueue = new Subject<{ runId: string; turn: number }>();
     /** Each run whose detail is still to come, with the number of its newest request. */
     private waiting = new Map<string, number>();
+    /** Runs whose detail failed for a while (a busy disk, no connection): their ticks wait for a Retry. */
+    private unread = new Set<string>();
     private turn = 0;
     private asks = new Subject<Ask | null>();
     private seenBatch = this.storage.batch();
@@ -239,6 +241,7 @@ export class CheckpointsSectionComponent implements OnInit {
     protected reload(): void {
         this.dropDryRuns();
         this.waiting.clear();
+        this.unread.clear();
         const needed = new Set([...this.expanded(), ...[...this.selected()].map(runIdOf)]);
         this.details.update(d => new Map([...d].filter(([runId]) => needed.has(runId))));
         this.detailErrors.set(new Map());
@@ -259,6 +262,7 @@ export class CheckpointsSectionComponent implements OnInit {
     protected loadDetail(runId: string): void {
         const turn = ++this.turn;
         this.waiting.set(runId, turn);
+        this.unread.delete(runId);
         this.detailErrors.update(errors => without(errors, runId));
         this.detailQueue.next({ runId, turn });
     }
@@ -267,14 +271,15 @@ export class CheckpointsSectionComponent implements OnInit {
         const current = () => this.waiting.get(runId) === turn;
         if (!current()) return EMPTY;
         return this.storage.getRun(runId).pipe(
-            map(detail => ({ detail, error: '' })),
-            catchError((err: StorageHttpError) => of({ detail: null, error: storageErrorText(err) })),
-            map(({ detail, error }) => {
+            map(detail => ({ detail, error: '', gone: false })),
+            catchError((err: StorageHttpError) => of({ detail: null, error: storageErrorText(err), gone: refusedNow(err) })),
+            map(({ detail, error, gone }) => {
                 if (!current()) return;
                 this.waiting.delete(runId);
                 if (detail) {
                     this.details.update(d => new Map(d).set(runId, detail));
                 } else {
+                    if (!gone) this.unread.add(runId);
                     this.details.update(d => without(d, runId));
                     this.detailErrors.update(errors => new Map(errors).set(runId, error));
                 }
@@ -283,11 +288,11 @@ export class CheckpointsSectionComponent implements OnInit {
         );
     }
 
-    /** Drop every selected item the newest answers no longer let go; one whose detail is to come waits. */
+    /** Drop every selected item the newest answers no longer let go; one whose detail is to come, or can be asked again, waits. */
     private settle(): void {
         const runs = this.runs();
         if (this.listing || !runs || !this.selected().size) return;
-        this.setSelected([...reconcile(this.selected(), runs, this.details(), new Set(this.waiting.keys()))]);
+        this.setSelected([...reconcile(this.selected(), runs, this.details(), new Set([...this.waiting.keys(), ...this.unread]))]);
     }
 
     private setSelected(keys: string[]): void {
@@ -328,7 +333,17 @@ export class CheckpointsSectionComponent implements OnInit {
                 .filter(name => this.selected().has(itemKey(run.run_id, name)));
             const body: CleanupRequest = { preset: 'delete_selected', names, dry_run: true };
             return names.length ? [{ run, body }] : [];
-        }));
+        }), this.unreadTicks());
+    }
+
+    /** The runs with ticks but no loaded rows: a delete of the selection says that it leaves them out. */
+    private unreadTicks(): SkippedRun[] {
+        const ticked = new Set([...this.selected()].map(runIdOf));
+        return (this.runs() ?? []).filter(r => ticked.has(r.run_id) && !this.details().has(r.run_id)).map(r => {
+            const error = this.detailErrors().get(r.run_id);
+            const why = error ? `could not be loaded (${error})` : 'are still loading';
+            return { ...runRef(r), reason: `its selected checkpoints ${why}` };
+        });
     }
 
     protected deleteRun(run: StorageRun): void {
@@ -369,7 +384,7 @@ export class CheckpointsSectionComponent implements OnInit {
                     map((plan): Answer => ({ planned: { ...ref, body, plan } })),
                     catchError((err: StorageHttpError) => of<Answer>({
                         skipped: { ...ref, reason: storageErrorText(err) },
-                        stale: err?.status === 404 || err?.status === 409,
+                        stale: refusedNow(err),
                     })),
                 );
             }),
@@ -436,6 +451,11 @@ export class CheckpointsSectionComponent implements OnInit {
     protected tone(index: number): string {
         return TONES[index % TONES.length];
     }
+}
+
+/** The server knows better than this list: the run is gone or no longer as shown. */
+function refusedNow(err: StorageHttpError): boolean {
+    return err?.status === 404 || err?.status === 409;
 }
 
 function without<V>(entries: ReadonlyMap<string, V>, key: string): Map<string, V> {

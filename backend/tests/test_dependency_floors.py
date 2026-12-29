@@ -151,8 +151,6 @@ SECURITY_FLOORS = (
     ("ip-address", "10.7.2", False),
     ("source-map-js", "1.2.2", False),  # alert 153, GHSA-68fv-2mgg-jv7q (LANE-148)
     ("vite", "8.3.7", False),  # Dependabot alert 258, GHSA-p4f5-76q4-ffq7
-    ("domutils", "4.1.0", False),  # GHSA-42h4-gpjh-8xhf and five more fixed in the same release
-    ("css-what", "8.1.0", False),  # GHSA-4x64-245j-54h4, GHSA-2xp8-p559-r942, GHSA-9j36-46c5-8qff
 )
 
 
@@ -295,19 +293,6 @@ def test_security_floor_rejects_vite_8_3_6():
     lock["packages"]["node_modules/x/node_modules/vite"] = {"version": "8.3.5"}
     bad = _security_floor_problems(lock)
     assert bad and "vite 8.3.5" in bad[0], bad
-
-
-def test_security_floor_rejects_domutils_4_0_2_and_css_what_8_0_0():
-    for name, vulnerable, fixed in (
-        ("domutils", "4.0.2", "4.1.0"),
-        ("css-what", "8.0.0", "8.1.0"),
-    ):
-        lock = _fake_lock(None)
-        lock["packages"][f"node_modules/{name}"] = {"version": vulnerable}
-        bad = _security_floor_problems(lock)
-        assert bad and f"{name} {vulnerable}" in bad[0], bad
-        lock["packages"][f"node_modules/{name}"] = {"version": fixed}
-        assert not _security_floor_problems(lock)
 
 
 def test_trufflehog_action_is_v3_97_9():

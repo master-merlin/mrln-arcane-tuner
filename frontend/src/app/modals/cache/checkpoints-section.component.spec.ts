@@ -18,12 +18,13 @@ import type {
 import { StorageService } from '../../services/storage.service';
 import { ToastService } from '../../services/toast';
 
-/** What the server would answer: a selection deletes its names, keep_last the old state, delete_all both. */
+/** What the server would answer: a selection deletes the first of its names (the others are kept),
+ *  keep_last deletes the old state, delete_all both. */
 function plan(id: string, body: CleanupRequest, extra: Partial<CleanupResult> = {}): CleanupResult {
-    const names = body.preset === 'delete_selected' ? body.names! : body.preset === 'delete_all' ? [OLD, NEW] : [OLD];
+    const names = body.preset === 'delete_selected' ? body.names!.slice(0, 1) : body.preset === 'delete_all' ? [OLD, NEW] : [OLD];
     return {
         dry_run: true, blocked: null, delete: names.map(name => ({ name, bytes: 1000, resume: name === NEW })),
-        keep: [], bytes_freed: 1000 * names.length, plan_token: `tok-${id}`, results: [], ...extra,
+        keep: (body.names ?? []).slice(1).map(name => ({ name, reason: 'link' })), bytes_freed: 1000 * names.length, plan_token: `tok-${id}`, results: [], ...extra,
     };
 }
 
@@ -228,8 +229,11 @@ describe('CheckpointsSectionComponent — every delete path previews first and a
     const paths: [string, (f: Fixture) => void, CleanupRequest, string[]][] = [
         ['a row', f => press(f, row(card(f, 'J1_dev'), OLD).querySelector('[data-action="delete-row"]')),
             { preset: 'delete_selected', names: [OLD], dry_run: true }, [OLD]],
-        ['the selection', f => { tick(f, 'J1_dev', NEW); press(f, find(f, 'delete-selected')); },
-            { preset: 'delete_selected', names: [NEW], dry_run: true }, [NEW]],
+        ['the selection, one of it kept by the server', f => {
+            tick(f, 'J1_dev', NEW);
+            tick(f, 'J1_dev', OLD);
+            press(f, find(f, 'delete-selected'));
+        }, { preset: 'delete_selected', names: [NEW, OLD], dry_run: true }, [NEW]],
         ['a run', f => pressIn(f, 'J1_dev', '[data-action="delete-all"]'),
             { preset: 'delete_all', dry_run: true }, [OLD, NEW]],
         ['a preset', f => {

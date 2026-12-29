@@ -27,6 +27,16 @@ describe('StorageBreakdownComponent', () => {
         expect(el.querySelector('.card-head .ca-sub')?.textContent?.trim()).toBe('4.9 KB');
     });
 
+    it("a segment is as wide as its entry's share of the bytes", () => {
+        const el = render([
+            { key: 'a', name: 'J1_dev', size: '2.0 KB', bytes: 2000, tone: 'brand' },
+            { key: 'b', name: 'J2_dev', size: '5.9 KB', bytes: 6000, tone: 'teal' },
+        ]);
+        const grow = (Array.from(el.querySelectorAll('.ca-stack-seg')) as HTMLElement[]).map(s => Number(s.style.flexGrow));
+        expect(grow[0]).toBeGreaterThan(0);
+        expect(grow[1] / grow[0]).toBe(3);
+    });
+
     it('two entries of one name stay two, told apart by their folder', () => {
         const el = render([
             { key: 'a', name: 'run1_dev', size: '2.0 KB', bytes: 2000, tone: 'brand', hint: '/a/run1_dev' },

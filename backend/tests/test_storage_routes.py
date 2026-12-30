@@ -1785,6 +1785,33 @@ def _posix_put_back(monkeypatch, staged: Path, target: Path) -> str:
         return cleanup.put_back(staged, target)
 
 
+def test_storage_putting_back_a_link_to_a_folder_never_replaces_a_file(tmp_path, monkeypatch):
+    """A link to a folder reads as a folder, but a rename puts it over a file."""
+    target, staged, folder = tmp_path / HIGH, tmp_path / ASIDE.format(HIGH), tmp_path / "folder"
+    folder.mkdir()
+    make_link("symlink_dir", staged, folder)
+    target.write_bytes(b"new")
+    assert f"it is now named {staged.name}" in _posix_put_back(monkeypatch, staged, target)
+    assert target.read_bytes() == b"new" and staged.is_symlink()
+
+
+@pytest.mark.parametrize("denied", [False, True])
+def test_storage_putting_back_a_leftover_says_it_was_moved(tmp_path, monkeypatch, denied):
+    """Also when nothing can be looked at: then without a name nobody saw."""
+    target, staged = tmp_path / ASIDE.format(HIGH), tmp_path / f".{HIGH}.removing-ba9876543210"
+    staged.write_bytes(b"old")
+
+    def look(path):
+        raise PermissionError(13, "denied", os.fspath(path))
+
+    with monkeypatch.context() as m:
+        if denied:
+            m.setattr(cleanup, "_lstat", look)
+        out = _posix_put_back(monkeypatch, staged, target)
+    assert out == "; its old name was not given back" + ("" if denied else f"; it is now named {staged.name}")
+    assert staged.read_bytes() == b"old" and not target.exists()
+
+
 def _second_name_stayed(reason: str, staged: str) -> str:
     return (f"; its name is back, but a second name of the same file stayed ({reason}): {staged}; "
             "deleting that one leaves the file")
@@ -1899,7 +1926,7 @@ def test_storage_leftover_that_stays_has_one_name(client, mgr, tmp_path, monkeyp
     [now] = refused  # its removal only
     assert now != left and cleanup.original_name(now) == HIGH
     assert [(x["name"], x["deleted"], x["error"]) for x in body["results"]] == [
-        (left, False, f"in use; it is now named {now}")]
+        (left, False, f"in use; its old name was not given back; it is now named {now}")]
     assert (run / now).read_bytes() == b"h" * 100 and os.stat(run / now).st_nlink == 1
     others = [e for e in before if e[0] != left]
     if taken:

@@ -1493,6 +1493,19 @@ def _refuses_every_keeping_preset(client, rid: str, named: str) -> None:
             assert r.status_code == 400 and "an earlier delete was cut short" in r.json()["detail"], (preset, r.text)
 
 
+def _leftover_goes_alone(client, rid: str, left: str) -> dict:
+    """Deleting ``left`` takes nothing else and brings every preset back; its item as it was."""
+    _refuses_every_keeping_preset(client, rid, left)
+    item = next(i for i in client.get(f"/api/storage/runs/{rid}").json()["items"] if i["name"] == left)
+    plan = _preview(client, rid, PICK, names=[left])
+    assert [d["name"] for d in plan["delete"]] == [left]
+    results = _apply(client, rid, PICK, plan, names=[left]).json()["results"]
+    assert [(x["name"], x["deleted"]) for x in results] == [(left, True)]
+    presets = client.get(f"/api/storage/runs/{rid}").json()["presets"]
+    assert {p["id"]: p["available"] for p in presets} == dict.fromkeys([*KEEPING, "delete_all"], True)
+    return item
+
+
 def test_storage_keep_last_preserves_recoverable_final_pair(client, mgr, tmp_path):
     job = _job(mgr, tmp_path)
     run = _cut_short(tmp_path)
@@ -1521,13 +1534,8 @@ def test_storage_presets_return_once_the_leftover_is_deleted(client, mgr, tmp_pa
     left = ASIDE.format(name)
     (run / name).rename(run / left)
     rid = _rid(job)
-    _refuses_every_keeping_preset(client, rid, left)
-    items = {i["name"]: i for i in client.get(f"/api/storage/runs/{rid}").json()["items"]}
-    assert (items[left]["kind"], items[left]["step"], items[left]["problem"]) == (leftover, 300, None)
-    plan = _preview(client, rid, PICK, names=[left])
-    assert _apply(client, rid, PICK, plan, names=[left]).json()["results"][0]["deleted"] is True
-    detail = client.get(f"/api/storage/runs/{rid}").json()
-    assert all(p["available"] for p in detail["presets"]), detail["presets"]
+    item = _leftover_goes_alone(client, rid, left)
+    assert (item["kind"], item["step"], item["problem"]) == (leftover, 300, None)
     assert "final" not in {d["name"] for d in _preview(client, rid, "keep_last")["delete"]}
 
 
@@ -1632,7 +1640,7 @@ def test_storage_pair_failed_unlink_and_denied_stat_keeps_both(client, mgr, tmp_
     real_unlink, real_lstat, refused = os.unlink, os.lstat, []
 
     def unlink(path, **kwargs):
-        if HIGH in Path(path).name:
+        if HIGH in Path(path).name and not refused:  # the removal only: a put-back may unlink too
             refused.append(path)
             raise PermissionError(13, "in use", os.fspath(path))
         return real_unlink(path, **kwargs)
@@ -1651,6 +1659,8 @@ def test_storage_pair_failed_unlink_and_denied_stat_keeps_both(client, mgr, tmp_
     assert "removing-" not in json.dumps(body["results"])  # both have their names back
     assert body["bytes_freed"] == 0
     assert _listing(run) == before
+    assert [cleanup.original_name(Path(p).name) for p in refused] == [HIGH]
+    assert {x["name"]: x["error"] for x in body["results"]}[HIGH] == "not verified: denied"  # not "in use"
 
 
 def test_storage_first_staged_expert_edited_during_second_move_keeps_pair(client, mgr, tmp_path, monkeypatch):
@@ -1766,6 +1776,191 @@ def test_storage_putting_back_never_replaces_a_file(tmp_path):
     assert cleanup.put_back(staged, target) == ""
     assert target.read_bytes() == b"old" and not staged.exists()
     assert "now named" not in cleanup.put_back(staged, target)  # nothing is there to name
+
+
+def _posix_put_back(monkeypatch, staged: Path, target: Path) -> str:
+    """``put_back`` by its POSIX way (a link, then an unlink), on any system."""
+    with monkeypatch.context() as m:
+        m.setattr(os, "name", "posix")
+        return cleanup.put_back(staged, target)
+
+
+def test_storage_putting_back_a_link_to_a_folder_never_replaces_a_file(tmp_path, monkeypatch):
+    """A link to a folder reads as a folder, but a rename puts it over a file."""
+    target, staged, folder = tmp_path / HIGH, tmp_path / ASIDE.format(HIGH), tmp_path / "folder"
+    folder.mkdir()
+    make_link("symlink_dir", staged, folder)
+    target.write_bytes(b"new")
+    assert f"it is now named {staged.name}" in _posix_put_back(monkeypatch, staged, target)
+    assert target.read_bytes() == b"new" and staged.is_symlink()
+
+
+@pytest.mark.parametrize("name", [HIGH, ASIDE.format(HIGH)], ids=["ordinary", "leftover"])
+def test_storage_putting_back_what_was_a_folder_a_moment_ago_never_replaces_a_file(tmp_path, monkeypatch, name):
+    """The look said folder, and it is a file by the time it is renamed."""
+    target, staged = tmp_path / name, tmp_path / f".{HIGH}.removing-ba9876543210"
+    staged.write_bytes(b"old")
+    target.write_bytes(b"new")
+    with monkeypatch.context() as m:
+        m.setattr(Path, "is_dir", lambda self, **kwargs: True)
+        m.setattr(Path, "is_symlink", lambda self: False)
+        out = _posix_put_back(monkeypatch, staged, target)
+    assert f"it is now named {staged.name}" in out
+    assert (target.read_bytes(), staged.read_bytes()) == (b"new", b"old")
+
+
+@pytest.mark.parametrize("denied", [False, True])
+def test_storage_putting_back_a_leftover_says_it_was_moved(tmp_path, monkeypatch, denied):
+    """Also when nothing can be looked at: then without a name nobody saw."""
+    target, staged = tmp_path / ASIDE.format(HIGH), tmp_path / f".{HIGH}.removing-ba9876543210"
+    staged.write_bytes(b"old")
+
+    def look(path):
+        raise PermissionError(13, "denied", os.fspath(path))
+
+    with monkeypatch.context() as m:
+        if denied:
+            m.setattr(cleanup, "_lstat", look)
+        out = _posix_put_back(monkeypatch, staged, target)
+    assert out == "; its old name was not given back" + ("" if denied else f"; it is now named {staged.name}")
+    assert staged.read_bytes() == b"old" and not target.exists()
+
+
+def _second_name_stayed(reason: str, staged: str) -> str:
+    return (f"; its name is back, but a second name of the same file stayed ({reason}): {staged}; "
+            "deleting that one leaves the file")
+
+
+def _put_back_with_failing_unlink(monkeypatch, staged: Path, target: Path, unlink) -> tuple[str, list[str]]:
+    """The answer, and every look at one of the two names once ``unlink`` was called."""
+    called, looks, ours = [], [], (str(staged), str(target))
+
+    def failing(path, **kwargs):
+        called.append(path)
+        return unlink(path, **kwargs)
+
+    def seen(real):
+        def look(path, *args, **kwargs):
+            if called and str(path) in ours:
+                looks.append(str(path))
+            return real(path, *args, **kwargs)
+        return look
+
+    with monkeypatch.context() as m:
+        m.setattr(cleanup, "_lstat", seen(cleanup._lstat))
+        m.setattr(os, "lstat", seen(os.lstat))
+        m.setattr(os, "stat", seen(os.stat))
+        m.setattr(os, "unlink", failing)
+        return _posix_put_back(monkeypatch, staged, target), looks
+
+
+@pytest.mark.parametrize("error, reason", [
+    (PermissionError(13, "in use"), "in use"), (OSError(5, "I/O error"), "I/O error"), (OSError("no number"), "no number"),
+], ids=["permission", "io", "no-strerror"])
+def test_storage_putting_back_reports_a_second_name_that_stayed(tmp_path, monkeypatch, error, reason):
+    """The name is back and only the other one could not go: it says that, and looks at nothing for it."""
+    target, staged = tmp_path / HIGH, tmp_path / ASIDE.format(HIGH)
+    staged.write_bytes(b"old")
+
+    def unlink(path, **kwargs):
+        raise error
+
+    out, looks = _put_back_with_failing_unlink(monkeypatch, staged, target, unlink)
+    assert out == _second_name_stayed(reason, staged.name)
+    assert looks == []
+    assert target.read_bytes() == b"old" and os.path.samefile(staged, target)
+
+
+def test_storage_putting_back_says_nothing_when_the_second_name_is_gone(tmp_path, monkeypatch):
+    target, staged = tmp_path / LOW, tmp_path / ASIDE.format(LOW)
+    staged.write_bytes(b"old")
+    real = os.unlink
+
+    def unlink(path, **kwargs):
+        real(path, **kwargs)  # another program was faster
+        raise FileNotFoundError(2, "gone", os.fspath(path))
+
+    assert _put_back_with_failing_unlink(monkeypatch, staged, target, unlink) == ("", [])
+    assert target.read_bytes() == b"old" and not staged.exists()
+
+
+def test_storage_apply_reports_the_second_name_of_a_file_put_back(client, mgr, tmp_path, monkeypatch):
+    """The removal and the put-back's unlink are both refused: the answer names what stayed."""
+    job = _job(mgr, tmp_path)
+    run = _pair_run(tmp_path)
+    before = _listing(run)
+    apply = _pair_delete(client, _rid(job), PICK)
+    real, refused = os.unlink, []
+
+    def unlink(path, **kwargs):
+        if cleanup.original_name(os.path.basename(path)) == HIGH:
+            refused.append(os.path.basename(path))
+            raise PermissionError(13, "in use", os.fspath(path))
+        return real(path, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", unlink)
+    monkeypatch.setattr(service, "put_back", lambda staged, target: _posix_put_back(monkeypatch, staged, target))
+    body = apply()
+    monkeypatch.undo()
+    second = refused[0]
+    assert refused == [second, second] and second != HIGH
+    results = {x["name"]: x for x in body["results"]}
+    assert results[HIGH]["error"] == "in use" + _second_name_stayed("in use", second)
+    assert results[LOW]["error"] == f"skipped: {HIGH} of its step stays (in use)"
+    assert not any(x["deleted"] for x in body["results"]) and body["bytes_freed"] == 0
+    assert _listing(run) == sorted([*before, (second, 100)])
+    assert (run / HIGH).read_bytes() == b"h" * 100 and os.path.samefile(run / HIGH, run / second)
+    assert (run / LOW).read_bytes() == b"l" * 60
+
+
+@pytest.mark.parametrize("taken", [False, True], ids=["free", "taken"])
+def test_storage_leftover_that_stays_has_one_name(client, mgr, tmp_path, monkeypatch, taken):
+    """Two names of one leftover would share a row: deleting it would take the last copy.
+    A file that has its old name by now is never replaced."""
+    job = _job(mgr, tmp_path)
+    run = _pair_run(tmp_path)
+    _fixture(tmp_path, [], final=True, records=[(100, 0.5)])  # what each preset needs of a run
+    left = ASIDE.format(HIGH)
+    (run / HIGH).rename(run / left)
+    before, rid = _listing(run), _rid(job)
+    plan = _preview(client, rid, PICK, names=[left])
+    assert [d["name"] for d in plan["delete"]] == [left]
+    refused = []
+
+    def unlink(path, **kwargs):
+        refused.append(os.path.basename(path))
+        if taken:
+            (run / left).write_bytes(b"new")
+        raise PermissionError(13, "in use", os.fspath(path))
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "unlink", unlink)
+        m.setattr(service, "put_back", lambda staged, target: _posix_put_back(monkeypatch, staged, target))
+        body = _apply(client, rid, PICK, plan, names=[left]).json()
+    [now] = refused  # its removal only
+    assert now != left and cleanup.original_name(now) == HIGH
+    assert [(x["name"], x["deleted"], x["error"]) for x in body["results"]] == [
+        (left, False, f"in use; its old name was not given back; it is now named {now}")]
+    assert (run / now).read_bytes() == b"h" * 100 and os.stat(run / now).st_nlink == 1
+    others = [e for e in before if e[0] != left]
+    if taken:
+        assert (run / left).read_bytes() == b"new"
+        assert _listing(run) == sorted([*others, (left, 3), (now, 100)])
+        return
+    assert _listing(run) == sorted([*others, (now, 100)])
+    assert _leftover_goes_alone(client, rid, now)["bytes"] == 100  # and a later try works
+
+
+def test_storage_second_name_of_a_put_back_file_goes_alone(client, mgr, tmp_path):
+    """Deleting the second name, as the message says, leaves the file and brings every preset back."""
+    job = _job(mgr, tmp_path)
+    run = _pair_run(tmp_path)
+    _fixture(tmp_path, [], final=True, records=[(100, 0.5)])  # what each preset needs of a run
+    before, left = _listing(run), ASIDE.format(HIGH)
+    os.link(run / HIGH, run / left)
+    assert _leftover_goes_alone(client, _rid(job), left)["kind"] == "weights"
+    assert _listing(run) == before
+    assert (run / HIGH).read_bytes() == b"h" * 100 and os.stat(run / HIGH).st_nlink == 1
 
 
 def test_storage_pair_removal_that_cant_be_verified_names_no_place(client, mgr, tmp_path, monkeypatch):

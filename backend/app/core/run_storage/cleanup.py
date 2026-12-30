@@ -87,15 +87,28 @@ def remove_file_verified(target: Path) -> tuple[bool, str | None]:
 def put_back(staged: Path, target: Path) -> str:
     """Give an item moved aside its name again; ``""``, or why it could not be.
 
-    Never onto something that has the name now: POSIX renames over a file, but
-    never links over one (nor renames a folder over a file or a full folder).
+    Never onto something that has the name now, by what the OS itself refuses,
+    not by a look before: Windows renames over nothing, a link is never made
+    over a name, and a rename from ``name/`` moves only a real folder, which
+    replaces no file and no full folder. A link made whose old name can't go
+    is a file with two names: it says so. So what was a leftover keeps its new
+    name on POSIX: two leftovers of one file would be deleted together, the
+    last copy too.
     """
     try:
-        if os.name == "nt" or staged.is_dir():
+        if os.name == "nt":
             os.rename(staged, target)
+        elif original_name(target.name) != target.name:
+            return place(staged, "; its old name was not given back")
+        elif staged.is_dir():
+            os.rename(f"{staged}/", target)
         else:
             os.link(staged, target, follow_symlinks=False)
-            os.unlink(staged)
+            try:
+                staged.unlink(missing_ok=True)
+            except OSError as exc:
+                return (f"; its name is back, but a second name of the same file stayed ({exc.strerror or exc}): "
+                        f"{staged.name}; deleting that one leaves the file")
     except OSError as exc:
         return place(staged, f"; its name could not be given back ({exc.strerror or exc})")
     return ""

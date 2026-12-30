@@ -6,10 +6,13 @@ Phase 5: Validates key naming, metadata, and dtype against working reference LoR
 import pytest
 import os
 import torch
+from types import SimpleNamespace
 from unittest.mock import MagicMock
+from peft import LoraConfig
 from safetensors import safe_open
 
 from app.engine.utils.lora_conversion import convert_peft_to_kohya
+from app.engine.utils.lora_scale import export_scale, fold_scale, scale_of
 
 
 # ── Reference File Paths ─────────────────────────────────────────────────
@@ -390,3 +393,54 @@ class TestFlux2ReferenceValidation:
                 parts = k.split(".")
                 # diffusion_model.double_blocks.0.img_attn.qkv.lora_A.weight
                 assert len(parts) >= 5, f"Key {k} doesn't have enough dot-separated parts"
+
+
+# ── The trained strength, folded into the file ───────────────────────────
+
+
+def test_lora_output_scale_is_alpha_over_rank():
+    assert scale_of(16, 8) == 0.5
+    assert scale_of(4, 3) == 0.75
+    assert scale_of(16, 16) == 1.0
+    assert scale_of(16, 8, use_rslora=True) == 2.0
+
+
+def test_lora_output_scale_reads_a_mock_config_as_plain_lora():
+    assert export_scale(MagicMock(r=32, lora_alpha=32)) == 1.0
+    assert export_scale(None) == 1.0
+
+
+def test_lora_output_scale_reads_the_real_config():
+    assert export_scale(LoraConfig(r=16, lora_alpha=8)) == 0.5
+    assert export_scale(LoraConfig(r=16, lora_alpha=8, use_rslora=True)) == 2.0
+
+
+@pytest.mark.parametrize("fields, cause", [
+    ({"r": 4, "use_dora": True}, "DoRA"),
+    ({"r": 4, "rank_pattern": {"x": 4}}, "rank_pattern"),
+    ({"r": 4, "alpha_pattern": {"x": 1}}, "alpha_pattern"),
+    ({"r": 0}, "rank"),
+])
+def test_lora_output_scale_refuses_what_one_scale_cannot_carry(fields, cause):
+    cfg = SimpleNamespace(**{"lora_alpha": 4, **fields})
+    with pytest.raises(ValueError, match=cause):
+        export_scale(cfg)
+
+
+def test_lora_output_fold_scales_lora_b_only():
+    a = torch.full((2, 4), 0.5, dtype=torch.bfloat16)
+    b = torch.full((4, 2), 0.5, dtype=torch.bfloat16)
+    bias = torch.full((4,), 0.25, dtype=torch.bfloat16)
+    folded = fold_scale({"m.lora_A.weight": a, "m.lora_B.weight": b, "m.lora_B.bias": bias}, 0.5)
+    assert folded["m.lora_A.weight"] is a
+    for key, value in (("m.lora_B.weight", 0.25), ("m.lora_B.bias", 0.125)):
+        assert folded[key].dtype == torch.float32
+        assert torch.all(folded[key] == value)
+    assert torch.all(b == 0.5) and torch.all(bias == 0.25)
+
+
+def test_lora_output_fold_at_scale_one_returns_the_same_tensors():
+    state = {"m.lora_A.weight": torch.ones(2, 4), "m.lora_B.weight": torch.ones(4, 2)}
+    folded = fold_scale(state, 1.0)
+    assert list(folded) == list(state)
+    assert all(folded[key] is state[key] for key in state)

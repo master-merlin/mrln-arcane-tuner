@@ -608,3 +608,41 @@ class TestCheckpointInspector:
         for name, size in result["files"].items():
             assert isinstance(size, int)
             assert size > 0, f"File {name} has zero size"
+
+
+# ── The resume adapter beside a folded export ────────────────────────────
+
+
+def _tiny_lora(rank: int = 4, alpha: float = 2) -> torch.nn.Module:
+    base = torch.nn.Sequential(torch.nn.Linear(4, 8))
+    return peft.get_peft_model(base, peft.LoraConfig(r=rank, lora_alpha=alpha, target_modules=["0"]))
+
+
+def test_checkpoints_resume_adapter_is_raw_when_the_export_is_folded(tmp_path):
+    from safetensors.torch import load_file
+
+    from app.engine.core.pipeline.saver_base import GenericLoRASaver
+
+    model = _tiny_lora()
+    layer = model.base_model.model[0]
+    with torch.no_grad():
+        layer.lora_B["default"].weight.copy_(torch.linspace(0.1, 0.9, 32).reshape(8, 4))
+    trained = {name: p.detach().clone() for name, p in model.named_parameters() if "lora_" in name}
+
+    manager = CheckpointManager(str(tmp_path), saver_impl=GenericLoRASaver())
+    folder = manager.save_checkpoint(
+        step=3, components={"unet": model}, config={"lora_name": "x", "save_precision": "fp32"},
+    )
+    (export,) = tmp_path.glob("*.safetensors")
+    exported = load_file(str(export))["diffusion_model.0.lora_B.weight"]
+    assert torch.equal(exported, trained["base_model.model.0.lora_B.default.weight"] * 0.5)
+
+    assert peft.PeftConfig.from_pretrained(os.path.join(folder, "unet")).lora_alpha == 2
+
+    # Another alpha, and other weights: only the checkpoint can give the values below.
+    resumed = _tiny_lora(alpha=1)
+    state = manager.load_checkpoint(folder, peft_components={"unet": resumed})
+    assert state.adapters_loaded == ["unet"]
+    loaded = {name: p for name, p in resumed.named_parameters() if "lora_" in name}
+    assert loaded.keys() == trained.keys()
+    assert all(torch.equal(loaded[name], trained[name]) for name in trained)

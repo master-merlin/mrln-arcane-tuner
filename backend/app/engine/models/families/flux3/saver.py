@@ -98,7 +98,7 @@ class Flux3Saver(ModelSaver):
         if not hasattr(model, "peft_config"):
             raise ValueError("flux3 saver: the transformer is not a PEFT model -- nothing to extract")
 
-        peft_sd, rank = export_adapter(model)
+        peft_sd, lora_config = export_adapter(model)
         artifact = build_native_artifact(peft_sd)
         if not artifact:
             raise ValueError("flux3 saver: the PEFT model carries no LoRA adapters")
@@ -113,7 +113,7 @@ class Flux3Saver(ModelSaver):
             "modelspec.architecture": ARCHITECTURE,
         }
         # The scale is folded into lora_B, so the file's effective alpha IS its rank.
-        save_metadata.update(kohya_config_metadata(config, rank=rank, alpha=float(rank)))
+        save_metadata.update(kohya_config_metadata(config, rank=lora_config.r, alpha=lora_config.r))
         save_metadata.update(trigger_metadata(config))
         if metadata:
             save_metadata.update({k: str(v) for k, v in metadata.items()})
@@ -123,5 +123,5 @@ class Flux3Saver(ModelSaver):
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         safe_save_file(tensors, str(path), metadata=save_metadata)
-        logger.info("flux3_save_lora", path=str(path), num_tensors=len(tensors), rank=rank,
+        logger.info("flux3_save_lora", path=str(path), num_tensors=len(tensors), rank=lora_config.r,
                     save_dtype=str(dtype))

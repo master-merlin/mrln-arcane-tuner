@@ -29,7 +29,7 @@ from app.engine.core.interfaces import ModelSaver
 from app.engine.models.families.wan_shared.saver_base import (
     _convert_diffusers_to_comfy,
 )
-from app.engine.utils.lora_metadata import trigger_metadata
+from app.engine.utils.lora_metadata import kohya_config_metadata, trigger_metadata
 from app.engine.utils.lora_scale import export_adapter
 from app.engine.utils.safe_save import safe_save_file
 
@@ -71,25 +71,25 @@ class Wan22Saver(ModelSaver):
 
         # Read and convert both experts before writing either: a refused one leaves no half pair.
         exports: list[tuple[str, dict[str, torch.Tensor], int]] = []
-        empty: list[str] = []
+        without_tensors = None
         for expert, model in (("high", high), ("low", low)):
             if model is None:
                 continue
             if not hasattr(model, "peft_config"):
                 logger.warning("wan22_expert_not_peft_model", expert=expert)
                 continue
-            peft_sd, rank = export_adapter(model)
+            peft_sd, lora_config = export_adapter(model)
             tensors = self._to_comfy(peft_sd, expert)
             if tensors:
-                exports.append((expert, tensors, rank))
+                exports.append((expert, tensors, lora_config.r))
             else:
-                empty.append(expert)
+                without_tensors = expert
 
         if not exports:
             logger.warning("wan22_save_no_experts")
             return
-        if empty:
-            raise ValueError(f"wan22 saver: the {empty[0]} noise expert has no LoRA tensor to write; no file written")
+        if without_tensors:
+            raise ValueError(f"wan22 saver: the {without_tensors} noise expert has no LoRA tensor to write; no file written")
 
         for expert, tensors, rank in exports:
             self._save_one(tensors, rank, parent / f"{stem}_{expert}_noise{suffix}", expert, config, metadata)
@@ -99,7 +99,7 @@ class Wan22Saver(ModelSaver):
     @staticmethod
     def _to_comfy(peft_sd: dict[str, torch.Tensor], expert: str) -> dict[str, torch.Tensor]:
         """One expert's file tensors; empty (with a warning) when no key converts."""
-        # 1. PEFT state dict → clean diffusers keys.
+        # PEFT state dict → clean diffusers keys.
         diffusers_sd: dict[str, torch.Tensor] = {}
         for key, value in peft_sd.items():
             if not isinstance(value, torch.Tensor):
@@ -113,7 +113,7 @@ class Wan22Saver(ModelSaver):
             logger.warning("wan22_expert_no_lora_weights", expert=expert)
             return {}
 
-        # 2. Convert diffusers → ComfyUI keys (reuse the WAN 2.1 mapping).
+        # Convert diffusers → ComfyUI keys (reuse the WAN 2.1 mapping).
         final_dict = _convert_diffusers_to_comfy(diffusers_sd)
         if not final_dict:
             logger.warning("wan22_expert_no_keys_after_conversion", expert=expert)
@@ -133,8 +133,7 @@ class Wan22Saver(ModelSaver):
             "format": "pt",
             "software": '{"name": "Arcane Tuner"}',
             "version": "1.0",
-            "ss_network_dim": str(rank),
-            "ss_network_alpha": str(float(rank)),  # the trained scale is in lora_B
+            **kohya_config_metadata(None, rank=rank, alpha=rank),  # the trained scale is in lora_B
             "modelspec.architecture": arch,
             "wan22_expert": expert,
             "wan22_noise_level": "high" if expert == "high" else "low",

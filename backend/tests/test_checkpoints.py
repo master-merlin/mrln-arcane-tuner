@@ -613,20 +613,17 @@ class TestCheckpointInspector:
 # ── The resume adapter beside a folded export ────────────────────────────
 
 
-def _tiny_lora(rank: int = 4, alpha: float = 2) -> torch.nn.Module:
-    base = torch.nn.Sequential(torch.nn.Linear(4, 8))
-    return peft.get_peft_model(base, peft.LoraConfig(r=rank, lora_alpha=alpha, target_modules=["0"]))
-
-
 def test_checkpoints_resume_adapter_is_raw_when_the_export_is_folded(tmp_path):
     from safetensors.torch import load_file
 
     from app.engine.core.pipeline.saver_base import GenericLoRASaver
+    from tests.support.stub_loop import tiny_lora
 
-    model = _tiny_lora()
+    model = tiny_lora(r=4, lora_alpha=2)
     layer = model.base_model.model[0]
     with torch.no_grad():
-        layer.lora_B["default"].weight.copy_(torch.linspace(0.1, 0.9, 32).reshape(8, 4))
+        layer.lora_A["default"].weight.copy_(torch.linspace(-0.7, 0.8, 16).reshape(4, 4))
+        layer.lora_B["default"].weight.copy_(torch.linspace(0.1, 0.9, 16).reshape(4, 4))
     trained = {name: p.detach().clone() for name, p in model.named_parameters() if "lora_" in name}
 
     manager = CheckpointManager(str(tmp_path), saver_impl=GenericLoRASaver())
@@ -640,7 +637,7 @@ def test_checkpoints_resume_adapter_is_raw_when_the_export_is_folded(tmp_path):
     assert peft.PeftConfig.from_pretrained(os.path.join(folder, "unet")).lora_alpha == 2
 
     # Another alpha, and other weights: only the checkpoint can give the values below.
-    resumed = _tiny_lora(alpha=1)
+    resumed = tiny_lora(r=4, lora_alpha=1)
     state = manager.load_checkpoint(folder, peft_components={"unet": resumed})
     assert state.adapters_loaded == ["unet"]
     loaded = {name: p for name, p in resumed.named_parameters() if "lora_" in name}

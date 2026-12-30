@@ -3,7 +3,7 @@
 ``StubLoop`` answers every hook the loop calls with a constant and records the index of each
 step it trains in ``self._trained``; a subclass sets up the state (``config``, ``optimizer``,
 ``checkpoint_manager`` and the rest) the loop reads. ``StopAt`` is the signal manager that asks
-for a soft stop at the top of one step, and ``tiny_lora`` a four-wide LoRA model.
+for a soft stop at the top of one step, and ``tiny_lora`` a four-wide LoRA model of any LoRA config.
 """
 
 from __future__ import annotations
@@ -17,12 +17,13 @@ from peft import LoraConfig, get_peft_model
 from app.engine.core.pipeline.pipeline_train import PipelineTrainMixin
 
 
-def tiny_lora(fill: float = 0.5) -> Any:
+def tiny_lora(fill: float = 0.5, *, adapter_name: str = "default", **config: Any) -> Any:
     """A one-layer LoRA model whose ``lora_B`` is filled with ``fill``, so it trains from the start."""
     torch.manual_seed(0)
-    model = get_peft_model(nn.Sequential(nn.Linear(4, 4)), LoraConfig(r=2, lora_alpha=2, target_modules=["0"]))
+    lora = LoraConfig(**{"r": 2, "lora_alpha": 2, "target_modules": ["0"], **config})
+    model = get_peft_model(nn.Sequential(nn.Linear(4, 4)), lora, adapter_name=adapter_name)
     with torch.no_grad():
-        model.base_model.model[0].lora_B["default"].weight.fill_(fill)
+        model.base_model.model[0].lora_B[adapter_name].weight.fill_(fill)
     return model
 
 

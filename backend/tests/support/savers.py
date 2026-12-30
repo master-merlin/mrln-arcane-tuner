@@ -15,8 +15,8 @@ from app.engine.models.registry import registry
 
 
 def saver_key(cls: type) -> str:
-    """Module and class name: two families' classes with one short name stay two entries."""
-    return f"{cls.__module__}.{cls.__qualname__}"
+    """Family module and class name, as ``wan22.saver.Wan22Saver``: same-named classes stay two entries."""
+    return f"{cls.__module__}.{cls.__qualname__}".removeprefix("app.engine.models.families.")
 
 
 @functools.cache
@@ -32,17 +32,15 @@ def savers() -> dict[str, object]:
 
 
 # The module path a saver's key conversion accepts; every other saver takes the default.
-_FAMILIES = "app.engine.models.families."
-_HIDREAM_O1 = _FAMILIES + "hidream_o1.saver.HiDreamO1Saver"
 _MODULE_PATHS = {
-    _FAMILIES + "moss_image.saver.MossImageSaver": "layers.0.proj.q",
-    _FAMILIES + "minimax_h3.saver.MiniMaxH3Saver": "transformer_blocks.0.ff.net.2",
-    _FAMILIES + "minimax_h3_image.saver.MiniMaxH3ImageSaver": "transformer_blocks.0.ff.net.2",
-    _FAMILIES + "wan21.saver.Wan21Saver": "blocks.0.attn1.to_q",
-    _FAMILIES + "wan22.saver.Wan22Saver": "blocks.0.attn1.to_q",
-    _FAMILIES + "wan22_ti2v_5b.saver.Wan22Ti2v5bSaver": "blocks.0.attn1.to_q",
-    _FAMILIES + "bernini_r.saver.BerniniRSaver": "blocks.0.attn1.to_q",
-    _FAMILIES + "bernini_r.saver.BerniniRDualSaver": "blocks.0.attn1.to_q",
+    "moss_image.saver.MossImageSaver": "layers.0.proj.q",
+    "minimax_h3.saver.MiniMaxH3Saver": "transformer_blocks.0.ff.net.2",
+    "minimax_h3_image.saver.MiniMaxH3ImageSaver": "transformer_blocks.0.ff.net.2",
+    "wan21.saver.Wan21Saver": "blocks.0.attn1.to_q",
+    "wan22.saver.Wan22Saver": "blocks.0.attn1.to_q",
+    "wan22_ti2v_5b.saver.Wan22Ti2v5bSaver": "blocks.0.attn1.to_q",
+    "bernini_r.saver.BerniniRSaver": "blocks.0.attn1.to_q",
+    "bernini_r.saver.BerniniRDualSaver": "blocks.0.attn1.to_q",
 }
 _DEFAULT_PATH = "blocks.0.attn.to_q"
 
@@ -68,14 +66,14 @@ def _fill(model: torch.nn.Module, seed: int = 0) -> None:
             weight.copy_((steps % (5 + index % 4) + 1) * 0.125)
 
 
-def components(saver_key: str, rank: int = 2, alpha: float = 2.0, first_adapter: str | None = None) -> dict:
+def components(key: str, rank: int = 2, alpha: float = 2.0, first_adapter: str | None = None) -> dict:
     """Tiny LoRA-wrapped components the named saver's key conversion accepts, with nonzero weights.
 
     ``unet`` (a dual-expert run's active expert) and the two experts each hold different weights, so a
     file made from the wrong one shows. ``first_adapter`` names another PEFT adapter, of rank and
     alpha 8, that the model carries ahead of the user's.
     """
-    if saver_key == _HIDREAM_O1:
+    if key == "hidream_o1.saver.HiDreamO1Saver":
         from app.engine.models.families.hidream_o1.lora_wrapper import inject_lora_layers
 
         model = torch.nn.Module()
@@ -83,7 +81,7 @@ def components(saver_key: str, rank: int = 2, alpha: float = 2.0, first_adapter:
         inject_lora_layers(model, rank=rank, alpha=alpha)
         _fill(model)
         return {"unet": model}
-    path = _MODULE_PATHS.get(saver_key, _DEFAULT_PATH)
+    path = _MODULE_PATHS.get(key, _DEFAULT_PATH)
     leaf = path.rsplit(".", 1)[-1]
 
     def peft(seed: int):

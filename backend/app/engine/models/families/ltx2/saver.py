@@ -20,7 +20,7 @@ import structlog
 import torch
 
 from app.engine.core.interfaces import ModelSaver
-from app.engine.utils.lora_metadata import trigger_metadata
+from app.engine.utils.lora_metadata import kohya_config_metadata, trigger_metadata
 from app.engine.utils.lora_scale import export_adapter
 from app.engine.utils.safe_save import safe_save_file
 
@@ -59,8 +59,8 @@ class Ltx2Saver(ModelSaver):
             logger.warning("transformer_not_peft_model")
             return
 
-        # 1. Extract PEFT state dict → clean diffusers LoRA keys.
-        peft_sd, rank = export_adapter(model)
+        # Extract PEFT state dict → clean diffusers LoRA keys.
+        peft_sd, lora_config = export_adapter(model)
         diffusers_sd: dict[str, torch.Tensor] = {}
         for key, value in peft_sd.items():
             if not isinstance(value, torch.Tensor):
@@ -74,7 +74,7 @@ class Ltx2Saver(ModelSaver):
             logger.warning("no_lora_weights_found_to_save")
             return
 
-        # 2. Prefix to ComfyUI keys (1:1 rename, no fusion).
+        # Prefix to ComfyUI keys (1:1 rename, no fusion).
         final_dict: dict[str, torch.Tensor] = {}
         audio_keys = 0
         for key, value in diffusers_sd.items():
@@ -85,20 +85,19 @@ class Ltx2Saver(ModelSaver):
 
         config = components.get("config", {}) or {}
 
-        # 4. Metadata.
+        # Metadata.
         save_metadata = {
             "format": "pt",
             "software": '{"name": "Arcane Tuner"}',
             "version": "1.0",
-            "ss_network_dim": str(rank),
-            "ss_network_alpha": str(float(rank)),  # the trained scale is in lora_B
+            **kohya_config_metadata(None, rank=lora_config.r, alpha=lora_config.r),  # the trained scale is in lora_B
             "modelspec.architecture": "ltx-2.3",
         }
         save_metadata.update(self._config_metadata(config))
         if metadata:
             save_metadata.update({k: str(v) for k, v in metadata.items()})
 
-        # 5. Save dtype (LTX-2 default: bf16).
+        # Save dtype (LTX-2 default: bf16).
         save_prec = str(config.get("save_precision", "bf16")).lower()
         save_dtype = (
             torch.float16 if save_prec == "fp16"
@@ -116,7 +115,7 @@ class Ltx2Saver(ModelSaver):
             save_dtype=str(save_dtype),
         )
 
-        # 6. Write.
+        # Write.
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         safe_save_file(final_dict, str(path), metadata=save_metadata)

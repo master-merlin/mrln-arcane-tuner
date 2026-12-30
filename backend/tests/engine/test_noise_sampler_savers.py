@@ -14,8 +14,6 @@ from tests.support.savers import components as _components
 from tests.support.savers import savers
 
 SAVERS = savers()
-HIDREAM_O1 = "app.engine.models.families.hidream_o1.saver.HiDreamO1Saver"
-WAN22 = "app.engine.models.families.wan22.saver.Wan22Saver"
 
 
 def _headers(tmp_path, saver_name: str, config: dict) -> list[dict]:
@@ -36,7 +34,7 @@ _OFF = {"lora_name": "x", "noise_sampler": "off", "band_table_objective": "fixed
 
 def test_the_registry_names_the_savers_this_test_drives():
     assert len(SAVERS) >= 30
-    assert HIDREAM_O1 in SAVERS and WAN22 in SAVERS
+    assert "hidream_o1.saver.HiDreamO1Saver" in SAVERS and "wan22.saver.Wan22Saver" in SAVERS
 
 
 @pytest.mark.parametrize("saver_name", sorted(SAVERS))
@@ -54,7 +52,7 @@ def test_no_saver_writes_a_label_when_off(tmp_path, saver_name):
 
 
 def test_hidream_o1_keeps_the_labels_through_its_filtered_header(tmp_path):
-    (header,) = _headers(tmp_path, HIDREAM_O1, {**_ON, "noise_sampler": "two_phase"})
+    (header,) = _headers(tmp_path, "hidream_o1.saver.HiDreamO1Saver", {**_ON, "noise_sampler": "two_phase"})
     assert header["ss_noise_sampler"] == "two_phase"
     assert header["ss_noise_sampler_objective"] == "reweighted"
 

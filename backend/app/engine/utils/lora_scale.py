@@ -4,6 +4,9 @@ PEFT applies ``scaling * lora_B @ lora_A``. A file with ``lora_A``/``lora_B`` ke
 tensor is read at scale 1 by ComfyUI, diffusers and ai-toolkit, and none of them reads the header's
 ``ss_network_alpha``, so every such export multiplies the scale into ``lora_B`` and records the rank
 as its alpha.
+
+The MiniMax savers fold too, but from each layer's own ``scaling`` (``minimax_h3_shared/lora_artifact.py``):
+they fuse layer by layer, so per-layer scales are fine there; here one scale serves the whole file.
 """
 from __future__ import annotations
 
@@ -15,11 +18,6 @@ import torch
 from peft import get_peft_model_state_dict
 
 from app.engine.core.training_adapter import USER_ADAPTER
-
-
-def scale_of(rank: int, alpha: float, use_rslora: bool = False) -> float:
-    """PEFT's LoRA scale: ``alpha / rank``, or ``alpha / sqrt(rank)`` for rsLoRA."""
-    return alpha / math.sqrt(rank) if use_rslora else alpha / rank
 
 
 def export_scale(peft_cfg: Any) -> float:
@@ -38,7 +36,7 @@ def export_scale(peft_cfg: Any) -> float:
     if rank <= 0:
         raise ValueError(f"cannot export this LoRA: its rank is {rank}")
     alpha = float(getattr(peft_cfg, "lora_alpha", rank))
-    return scale_of(rank, alpha, getattr(peft_cfg, "use_rslora", False) is True)
+    return alpha / math.sqrt(rank) if getattr(peft_cfg, "use_rslora", False) is True else alpha / rank
 
 
 def fold_scale(state_dict: Mapping[str, torch.Tensor], scale: float) -> dict[str, torch.Tensor]:
@@ -55,10 +53,12 @@ def fold_scale(state_dict: Mapping[str, torch.Tensor], scale: float) -> dict[str
     }
 
 
-def export_adapter(model: Any) -> tuple[dict[str, torch.Tensor], int]:
-    """The user's LoRA as a file carries it: PEFT-named tensors with the scale folded in, and the rank.
+def export_adapter(model: Any) -> tuple[dict[str, torch.Tensor], Any]:
+    """The user's LoRA as a file carries it: PEFT-named tensors with the scale folded in, and its config.
 
-    The rank is also the file's alpha, since the folded weights are read at scale 1.
+    The tensors are in system memory, moved before the fp32 fold, so holding an export in mid-training
+    takes no card memory. The config's rank ``r`` is also the file's alpha, since the folded weights are read
+    at scale 1.
 
     Raises:
         ValueError: The model has no user adapter, or :func:`export_scale` refuses it. A caller that
@@ -68,4 +68,5 @@ def export_adapter(model: Any) -> tuple[dict[str, torch.Tensor], int]:
     if config is None:
         raise ValueError(f"cannot export this LoRA: the model has no adapter named {USER_ADAPTER!r}")
     scale = export_scale(config)
-    return fold_scale(get_peft_model_state_dict(model, adapter_name=USER_ADAPTER), scale), int(config.r)
+    tensors = {key: value.cpu() for key, value in get_peft_model_state_dict(model, adapter_name=USER_ADAPTER).items()}
+    return fold_scale(tensors, scale), config

@@ -15,12 +15,11 @@ from typing import Any
 
 import structlog
 import torch
-from app.engine.utils.lora_metadata import trigger_metadata
+from app.engine.utils.lora_metadata import kohya_config_metadata, trigger_metadata
 from app.engine.utils.lora_scale import export_adapter
 from app.engine.utils.safe_save import safe_save_file
 
 from app.engine.core.interfaces import ModelSaver
-from app.engine.core.training_adapter import USER_ADAPTER
 
 logger = structlog.get_logger(__name__)
 
@@ -254,10 +253,10 @@ class Flux2Saver(ModelSaver):
             logger.warning("transformer_not_peft_model")
             return
 
-        # 1. Extract PEFT state dict
-        peft_sd, rank = export_adapter(model)
+        # Extract PEFT state dict
+        peft_sd, lora_config = export_adapter(model)
 
-        # 2. Clean diffusers keys: strip PEFT prefix, keep only LoRA weights
+        # Clean diffusers keys: strip PEFT prefix, keep only LoRA weights
         diffusers_sd: dict[str, torch.Tensor] = {}
         for key, value in peft_sd.items():
             if not isinstance(value, torch.Tensor):
@@ -271,26 +270,24 @@ class Flux2Saver(ModelSaver):
             logger.warning("no_lora_weights_found_to_save")
             return
 
-        # 3. Convert diffusers keys → BFL keys
+        # Convert diffusers keys → BFL keys
         bfl_sd = _diffusers_to_bfl(diffusers_sd)
 
-        # 4. Add diffusion_model. prefix
+        # Add diffusion_model. prefix
         final_dict: dict[str, torch.Tensor] = {}
         for key, value in bfl_sd.items():
             if not key.startswith("diffusion_model."):
                 key = f"diffusion_model.{key}"
             final_dict[key] = value
 
-        # 5. Config
         config = components.get("config", {})
 
-        # 6. Metadata — enrich with Kohya-compatible ss_ keys
+        # Metadata — enrich with Kohya-compatible ss_ keys
         save_metadata = {
             "format": "pt",
             "software": '{"name": "Arcane Tuner"}',
             "version": "1.0",
-            "ss_network_dim": str(rank),
-            "ss_network_alpha": str(float(rank)),  # the trained scale is in lora_B
+            **kohya_config_metadata(None, rank=lora_config.r, alpha=lora_config.r),  # the trained scale is in lora_B
             "modelspec.architecture": "flux2",
         }
 
@@ -324,7 +321,7 @@ class Flux2Saver(ModelSaver):
                 r = resolutions[0]
                 save_metadata["ss_resolution"] = f"({r},{r})"
 
-            tm = getattr(model.peft_config[USER_ADAPTER], "target_modules", None)
+            tm = getattr(lora_config, "target_modules", None)
             if tm:
                 import json as _json
                 save_metadata["ss_network_args"] = _json.dumps({
@@ -334,7 +331,7 @@ class Flux2Saver(ModelSaver):
         if metadata:
             save_metadata.update({k: str(v) for k, v in metadata.items()})
 
-        # 7. Save precision (Flux default: bf16)
+        # Save precision (Flux default: bf16)
         save_prec = config.get("save_precision", "bf16").lower()
         save_dtype = (
             torch.float16 if save_prec == "fp16"
@@ -351,7 +348,7 @@ class Flux2Saver(ModelSaver):
             save_dtype=str(save_dtype),
         )
 
-        # 8. Save
+        # Save
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         safe_save_file(final_dict, str(path), metadata=save_metadata)

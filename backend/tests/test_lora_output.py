@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 from peft import LoraConfig, get_peft_model_state_dict
 from safetensors import safe_open
+from safetensors.torch import load_file, save_file
 
 from app.engine.components.checkpoints import CheckpointManager
 from app.engine.core.pipeline.saver_base import GenericLoRASaver
@@ -462,10 +463,16 @@ def test_lora_output_saver_registry_keeps_same_named_classes_apart():
     assert _DUAL_EXPERT | _WITH_ALPHA <= SAVERS.keys()
 
 
-def _save(folder, saver_name: str, parts: dict) -> list:
+def _run_config(rank: int, alpha: float) -> dict:
+    """The run's own numbers, which the checkpoint manager hands every saver: a file must not name its alpha."""
+    return {"lora_name": "x", "network_rank": rank, "network_alpha": alpha}
+
+
+def _save(folder, saver_name: str, parts: dict, rank: int, alpha: float) -> list:
     """The LoRA files the saver writes, in name order."""
     folder.mkdir(exist_ok=True)
-    SAVERS[saver_name].save({**parts, "config": {"lora_name": "x"}}, folder / "x.safetensors", metadata={"step": 1})
+    parts = {**parts, "config": _run_config(rank, alpha)}
+    SAVERS[saver_name].save(parts, folder / "x.safetensors", metadata={"step": 1})
     files = sorted(folder.glob("*.safetensors"))
     assert files, f"{saver_name} wrote no LoRA file"
     return files
@@ -494,28 +501,43 @@ def _read_delta(path) -> tuple[torch.Tensor, bool, dict]:
     """What an outside reader adds to the one trained module at strength 1.
 
     ComfyUI, diffusers and ai-toolkit alike: ``up @ down``, times ``alpha / rank`` only where the file
-    carries an ``.alpha`` tensor. The header plays no part in it.
+    carries an ``.alpha`` tensor under the same module name. The header plays no part in it. Only a down/up
+    pair may have one: ai-toolkit drops the alpha of a lora_A/lora_B file, so the readers would disagree.
     """
     with safe_open(str(path), framework="pt") as handle:
         tensors = {key: handle.get_tensor(key).float() for key in handle.keys()}
         header = handle.metadata() or {}
-    (down,) = [t for k, t in tensors.items() if k.endswith((".lora_A.weight", ".lora_down.weight"))]
-    (up,) = [t for k, t in tensors.items() if k.endswith((".lora_B.weight", ".lora_up.weight"))]
-    alphas = [t for k, t in tensors.items() if k.endswith(".alpha")]
-    # ai-toolkit drops the .alpha of a lora_A/lora_B file: the outside readers would disagree on it.
-    assert not (alphas and any(".lora_A." in k for k in tensors)), f"{path.name} mixes lora_A and .alpha"
+    (module,) = {key.removesuffix(end) for key in tensors for end in (".lora_A.weight", ".lora_down.weight")
+                 if key.endswith(end)}
+    peft_pair = {f"{module}.lora_A.weight", f"{module}.lora_B.weight"}
+    kohya_pair = {f"{module}.lora_down.weight", f"{module}.lora_up.weight"}
+    assert tensors.keys() in (peft_pair, kohya_pair, kohya_pair | {f"{module}.alpha"}), sorted(tensors)
+    down_key, up_key = sorted(tensors.keys() - {f"{module}.alpha"})  # A before B, down before up
+    down, up, alpha = tensors[down_key], tensors[up_key], tensors.get(f"{module}.alpha")
     delta = up @ down
-    if alphas:
-        (alpha,) = alphas
+    if alpha is not None:
         delta = delta * (alpha.item() / down.shape[0])
-    return delta, bool(alphas), header
+    return delta, alpha is not None, header
+
+
+@pytest.mark.parametrize("saver_name", sorted(_WITH_ALPHA))
+def test_lora_output_alpha_under_another_module_name_is_refused(tmp_path, saver_name):
+    (path,) = _save(tmp_path, saver_name, components(saver_name, 2, 1.0), 2, 1.0)
+    assert _read_delta(path)[1]
+    tensors = load_file(str(path))
+    (alpha_key,) = [key for key in tensors if key.endswith(".alpha")]
+    tensors[f"other_{alpha_key}"] = tensors.pop(alpha_key)
+    renamed = tmp_path / "renamed.safetensors"
+    save_file(tensors, str(renamed))
+    with pytest.raises(AssertionError, match="other_"):
+        _read_delta(renamed)
 
 
 @pytest.mark.parametrize("rank, alpha", [(2, 1.0), (4, 3.0), (2, 2.0), (2, 3.0), (4, 2.5)])
 @pytest.mark.parametrize("saver_name", sorted(SAVERS))
 def test_lora_output_every_saver_file_reloads_at_the_trained_strength(tmp_path, saver_name, rank, alpha):
     parts = components(saver_name, rank, alpha)
-    files = _save(tmp_path, saver_name, parts)
+    files = _save(tmp_path, saver_name, parts, rank, alpha)
     if saver_name in _DUAL_EXPERT:
         assert [path.stem.rsplit("_", 2)[1] for path in files] == ["high", "low"]
         high, low, active = (trained_delta(parts[part]) for part in ("unet_high", "unet_low", "unet"))
@@ -528,8 +550,8 @@ def test_lora_output_every_saver_file_reloads_at_the_trained_strength(tmp_path, 
         read, has_alpha, header = _read_delta(path)
         torch.testing.assert_close(read, trained, rtol=0, atol=1e-6)
         assert has_alpha == (saver_name in _WITH_ALPHA)
-        if not has_alpha:
-            assert float(header["ss_network_alpha"]) == float(header["ss_network_dim"]) == rank
+        assert float(header["ss_network_dim"]) == rank
+        assert float(header["ss_network_alpha"]) == (alpha if has_alpha else rank)
 
 
 @pytest.mark.parametrize("saver_name", sorted(SAVERS))
@@ -537,7 +559,7 @@ def test_lora_output_save_leaves_the_live_adapter_unscaled(tmp_path, saver_name)
     parts = components(saver_name, 2, 1.0)
     before = {(part, name): p.detach().clone()
               for part, model in parts.items() for name, p in model.named_parameters()}
-    _save(tmp_path, saver_name, parts)
+    _save(tmp_path, saver_name, parts, 2, 1.0)
     for part, model in parts.items():
         for name, p in model.named_parameters():
             assert torch.equal(p, before[part, name]), f"{part}.{name} changed"
@@ -546,7 +568,7 @@ def test_lora_output_save_leaves_the_live_adapter_unscaled(tmp_path, saver_name)
 @pytest.mark.parametrize("saver_name", ["qwen_image.saver.QwenImageSaver", "wan22.saver.Wan22Saver"])
 def test_lora_output_two_saves_in_a_row_hold_the_same_content(tmp_path, saver_name):
     parts = components(saver_name, 2, 1.0)
-    first, second = ([_content(path) for path in _save(tmp_path / run, saver_name, parts)] for run in ("a", "b"))
+    first, second = ([_content(path) for path in _save(tmp_path / run, saver_name, parts, 2, 1.0)] for run in ("a", "b"))
     assert first == second
 
 
@@ -554,11 +576,13 @@ def test_lora_output_two_saves_in_a_row_hold_the_same_content(tmp_path, saver_na
 def test_lora_output_final_checkpoint_exports_the_trained_strength(tmp_path, saver_name):
     parts = components(saver_name, 2, 1.0)
     manager = CheckpointManager(str(tmp_path), saver_impl=SAVERS[saver_name])
-    manager.save_checkpoint(step=1, components=parts, config={"lora_name": "x"}, is_final=True)
+    manager.save_checkpoint(step=1, components=parts, config=_run_config(2, 1.0), is_final=True)
     files = sorted(tmp_path.glob("*.safetensors"))
     assert len(files) == (2 if saver_name in _DUAL_EXPERT else 1)
     for path in files:
-        torch.testing.assert_close(_read_delta(path)[0], trained_delta(_source(path, parts)), rtol=0, atol=1e-6)
+        read, _, header = _read_delta(path)
+        torch.testing.assert_close(read, trained_delta(_source(path, parts)), rtol=0, atol=1e-6)
+        assert float(header["ss_network_dim"]) == float(header["ss_network_alpha"]) == 2
 
 
 class _OnCard(torch.Tensor):
@@ -602,7 +626,7 @@ def test_lora_output_adapter_leaves_the_card_before_the_fold(monkeypatch, alpha,
 def test_lora_output_save_reads_the_users_adapter_only(tmp_path, saver_name):
     parts = components(saver_name, 4, 2.0, first_adapter="other")
     assert next(iter(parts["unet"].peft_config)) == "other"
-    for path in _save(tmp_path, saver_name, parts):
+    for path in _save(tmp_path, saver_name, parts, 4, 2.0):
         read, _, header = _read_delta(path)
         torch.testing.assert_close(read, trained_delta(_source(path, parts)), rtol=0, atol=1e-6)
         assert float(header["ss_network_dim"]) == float(header["ss_network_alpha"]) == 4
@@ -615,8 +639,7 @@ def test_lora_output_save_reads_the_users_adapter_only(tmp_path, saver_name):
 def test_lora_output_single_expert_run_exports_at_the_trained_strength(tmp_path, saver_name, trained, file):
     model = components(saver_name, 4, 3.0)[trained]
     parts = {"unet": model, "unet_high": None, "unet_low": None, trained: model}
-    SAVERS[saver_name].save(parts, tmp_path / "x.safetensors")
-    (path,) = tmp_path.iterdir()
+    (path,) = _save(tmp_path, saver_name, parts, 4, 3.0)
     assert path.stem == file
     read, _, header = _read_delta(path)
     torch.testing.assert_close(read, trained_delta(model), rtol=0, atol=1e-6)

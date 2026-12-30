@@ -627,19 +627,40 @@ def test_checkpoints_resume_adapter_is_raw_when_the_export_is_folded(tmp_path):
     trained = {name: p.detach().clone() for name, p in model.named_parameters() if "lora_" in name}
 
     manager = CheckpointManager(str(tmp_path), saver_impl=GenericLoRASaver())
-    folder = manager.save_checkpoint(
-        step=3, components={"unet": model}, config={"lora_name": "x", "save_precision": "fp32"},
-    )
+    config = {"lora_name": "x", "save_precision": "fp32", "network_rank": 4, "network_alpha": 2}
+    folder = manager.save_checkpoint(step=3, components={"unet": model}, config=config)
     (export,) = tmp_path.glob("*.safetensors")
     exported = load_file(str(export))["diffusion_model.0.lora_B.weight"]
     assert torch.equal(exported, trained["base_model.model.0.lora_B.default.weight"] * 0.5)
 
     assert peft.PeftConfig.from_pretrained(os.path.join(folder, "unet")).lora_alpha == 2
 
-    # Another alpha, and other weights: only the checkpoint can give the values below.
-    resumed = tiny_lora(r=4, lora_alpha=1)
-    state = manager.load_checkpoint(folder, peft_components={"unet": resumed})
+    # The run rebuilds its adapter from its config; the load fills in the weights. The delta is worked
+    # out from the weights as trained, so neither the file nor the fresh adapter supplies it.
+    resumed = tiny_lora(r=4, lora_alpha=2)
+    state = manager.load_checkpoint(folder, peft_components={"unet": resumed}, current_config=config)
     assert state.adapters_loaded == ["unet"]
     loaded = {name: p for name, p in resumed.named_parameters() if "lora_" in name}
     assert loaded.keys() == trained.keys()
     assert all(torch.equal(loaded[name], trained[name]) for name in trained)
+    live = resumed.base_model.model[0]
+    assert resumed.peft_config["default"].lora_alpha == 2
+    assert live.scaling["default"] == 0.5
+    down, up = (trained[f"base_model.model.0.lora_{side}.default.weight"] for side in "AB")
+    torch.testing.assert_close(live.get_delta_weight("default"), 0.5 * up @ down, rtol=0, atol=1e-6)
+
+
+def test_checkpoints_resume_refuses_another_network_alpha(tmp_path):
+    from tests.support.stub_loop import tiny_lora
+
+    config = {"lora_name": "x", "network_rank": 4, "network_alpha": 2}
+    manager = CheckpointManager(str(tmp_path))
+    folder = manager.save_checkpoint(step=3, components={"unet": tiny_lora(r=4, lora_alpha=2)}, config=config)
+
+    fresh = tiny_lora(fill=0.25, r=4, lora_alpha=1)
+    before = {name: p.detach().clone() for name, p in fresh.named_parameters()}
+    with pytest.raises(ValueError, match="network_alpha was 2, current config has 1"):
+        manager.load_checkpoint(
+            folder, peft_components={"unet": fresh}, current_config={**config, "network_alpha": 1},
+        )
+    assert all(torch.equal(p, before[name]) for name, p in fresh.named_parameters())

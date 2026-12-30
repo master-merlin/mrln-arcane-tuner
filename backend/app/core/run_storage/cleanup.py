@@ -90,9 +90,11 @@ def put_back(staged: Path, target: Path) -> str:
     Never onto something that has the name now: POSIX renames over a file, but
     never links over one (nor renames a folder over a file or a full folder).
     A link made whose old name can't go is a file with two names: it says so.
+    A leftover is renamed: its name is random, so no other file has it, and
+    two leftovers of one file would be deleted together, the last copy too.
     """
     try:
-        if os.name == "nt" or staged.is_dir():
+        if os.name == "nt" or staged.is_dir() or original_name(target.name) != target.name:
             os.rename(staged, target)
         else:
             os.link(staged, target, follow_symlinks=False)

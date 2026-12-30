@@ -733,8 +733,8 @@ For the models below, earlier versions exported LoRA files without the `alpha / 
 
 - **Affected models:** ACE-Step 1.5, Bernini-R, Boogu-Image, Chroma1, DreamLite, ERNIE Image, FLUX.1, Flux 2, HunyuanVideo 1.5, Ideogram 4, Kandinsky 5.0, Krea-2, LongCat-Image, LTX 2.3 and 2.5, Lumina-Image 2.0, Ming-Image, Nucleus-Image, OmniGen2, Ovis-Image, PRX, PRX Pixel, Qwen-Image (with Edit and 2.1), WAN 2.1, WAN 2.2 (A14B and TI2V 5B), Z-Image.
 - **How to spot a file:** inspect it in LoRA Tools. For a model of this list, an **Alpha** tile that differs from the **Rank** tile means an affected file, and the two give the strength. The `alpha` row under Training Parameters shows the same number. New exports show Alpha equal to Rank.
-- **Resized files are the exception:** a New Alpha typed in the Resize form replaces the number in the file but not the strength of its weights, so Alpha and Rank of that file say nothing. Check the file it was made from: if that one is affected, use that file's `alpha / rank`; if not, use strength 1.
-- **All other models** (FLUX.3, HiDream-O1, Microsoft Lens, MiniMax H3 and H3-Image, MOSS-Image, SDXL) were exported correctly: keep those files at strength 1, whatever their Alpha tile shows.
+- **Resized files are the exception:** for a model of this list, a New Alpha typed in the Resize form replaces the number in the file but not the strength of its weights, so Alpha and Rank of that file say nothing. Check the file it was made from: if that one is affected, use that file's `alpha / rank`; if not, use strength 1.
+- **All other models** (FLUX.3, HiDream-O1, Microsoft Lens, MiniMax H3 and H3-Image, MOSS-Image, SDXL) were exported correctly: keep those files at strength 1, whatever their Alpha tile shows. Only a file of SDXL, Microsoft Lens or HiDream-O1 that was resized with a typed New Alpha has a new strength, `new alpha / new rank`: divide the original file's `alpha / rank` by it to get the strength to load it at.
 
 #### VRAM Management
 - **Model quantization**: FP8, NF4, INT8, INT4 for the frozen base model

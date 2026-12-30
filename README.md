@@ -727,6 +727,15 @@ Conservative / Balanced / Aggressive presets are fully editable and save as your
 - **Network alpha**: Scaling factor for LoRA influence. Start with `alpha = rank / 2`.
 - **Targeted layers**: Select specific transformer blocks to receive LoRA adapters — train only the layers that matter for your concept.
 
+##### LoRAs exported by earlier versions: check the strength
+
+For the models below, earlier versions exported LoRA files without the `alpha / rank` scale. Where alpha differs from the rank, such a file loads too strong (alpha below the rank) or too weak (alpha above it). Load it at strength `alpha / rank`: rank 16 with alpha 8 is 0.5, rank 16 with alpha 32 is 2.0. New exports of these models hold the scale in their weights: load them at strength 1.
+
+- **Affected models:** ACE-Step 1.5, Bernini-R, Boogu-Image, Chroma1, DreamLite, ERNIE Image, FLUX.1, Flux 2, HunyuanVideo 1.5, Ideogram 4, Kandinsky 5.0, Krea-2, LongCat-Image, LTX 2.3 and 2.5, Lumina-Image 2.0, Ming-Image, Nucleus-Image, OmniGen2, Ovis-Image, PRX, PRX Pixel, Qwen-Image (with Edit and 2.1), WAN 2.1, WAN 2.2 (A14B and TI2V 5B), Z-Image.
+- **How to spot a file:** inspect it in LoRA Tools. For a model of this list, an **Alpha** tile that differs from the **Rank** tile means an affected file, and the two give the strength. The `alpha` row under Training Parameters shows the same number. New exports show Alpha equal to Rank.
+- **Resized files are the exception:** a New Alpha typed in the Resize form replaces the number in the file but not the strength of its weights, so Alpha and Rank of that file say nothing. Check the file it was made from: if that one is affected, use that file's `alpha / rank`; if not, use strength 1.
+- **All other models** (FLUX.3, HiDream-O1, Microsoft Lens, MiniMax H3 and H3-Image, MOSS-Image, SDXL) were exported correctly: keep those files at strength 1, whatever their Alpha tile shows.
+
 #### VRAM Management
 - **Model quantization**: FP8, NF4, INT8, INT4 for the frozen base model
 - **Text encoder quantization**: Independent quantization for TEs

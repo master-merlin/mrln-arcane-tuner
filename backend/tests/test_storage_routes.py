@@ -1872,8 +1872,10 @@ def test_storage_apply_reports_the_second_name_of_a_file_put_back(client, mgr, t
     assert (run / LOW).read_bytes() == b"l" * 60
 
 
-def test_storage_leftover_put_back_never_has_two_names(client, mgr, tmp_path, monkeypatch):
-    """Two names of one leftover would share a row: deleting it would take the last copy."""
+@pytest.mark.parametrize("taken", [False, True], ids=["free", "taken"])
+def test_storage_leftover_that_stays_has_one_name(client, mgr, tmp_path, monkeypatch, taken):
+    """Two names of one leftover would share a row: deleting it would take the last copy.
+    A file that has its old name by now is never replaced."""
     job = _job(mgr, tmp_path)
     run = _pair_run(tmp_path)
     _fixture(tmp_path, [], final=True, records=[(100, 0.5)])  # what each preset needs of a run
@@ -1886,16 +1888,26 @@ def test_storage_leftover_put_back_never_has_two_names(client, mgr, tmp_path, mo
 
     def unlink(path, **kwargs):
         refused.append(os.path.basename(path))
+        if taken:
+            (run / left).write_bytes(b"new")
         raise PermissionError(13, "in use", os.fspath(path))
 
     with monkeypatch.context() as m:
         m.setattr(os, "unlink", unlink)
         m.setattr(service, "put_back", lambda staged, target: _posix_put_back(monkeypatch, staged, target))
         body = _apply(client, rid, PICK, plan, names=[left]).json()
-    assert refused and refused[0] != left  # it was moved aside, and its removal refused
-    assert [(x["name"], x["deleted"], x["error"]) for x in body["results"]] == [(left, False, "in use")]
-    assert _listing(run) == before and (run / left).read_bytes() == b"h" * 100
-    assert _leftover_goes_alone(client, rid, left)["bytes"] == 100  # and a later try works
+    [now] = refused  # its removal only
+    assert now != left and cleanup.original_name(now) == HIGH
+    assert [(x["name"], x["deleted"], x["error"]) for x in body["results"]] == [
+        (left, False, f"in use; it is now named {now}")]
+    assert (run / now).read_bytes() == b"h" * 100 and os.stat(run / now).st_nlink == 1
+    others = [e for e in before if e[0] != left]
+    if taken:
+        assert (run / left).read_bytes() == b"new"
+        assert _listing(run) == sorted([*others, (left, 3), (now, 100)])
+        return
+    assert _listing(run) == sorted([*others, (now, 100)])
+    assert _leftover_goes_alone(client, rid, now)["bytes"] == 100  # and a later try works
 
 
 def test_storage_second_name_of_a_put_back_file_goes_alone(client, mgr, tmp_path):

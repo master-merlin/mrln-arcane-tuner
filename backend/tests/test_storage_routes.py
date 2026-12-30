@@ -1795,6 +1795,20 @@ def test_storage_putting_back_a_link_to_a_folder_never_replaces_a_file(tmp_path,
     assert target.read_bytes() == b"new" and staged.is_symlink()
 
 
+@pytest.mark.parametrize("name", [HIGH, ASIDE.format(HIGH)], ids=["ordinary", "leftover"])
+def test_storage_putting_back_what_was_a_folder_a_moment_ago_never_replaces_a_file(tmp_path, monkeypatch, name):
+    """The look said folder, and it is a file by the time it is renamed."""
+    target, staged = tmp_path / name, tmp_path / f".{HIGH}.removing-ba9876543210"
+    staged.write_bytes(b"old")
+    target.write_bytes(b"new")
+    with monkeypatch.context() as m:
+        m.setattr(Path, "is_dir", lambda self, **kwargs: True)
+        m.setattr(Path, "is_symlink", lambda self: False)
+        out = _posix_put_back(monkeypatch, staged, target)
+    assert f"it is now named {staged.name}" in out
+    assert (target.read_bytes(), staged.read_bytes()) == (b"new", b"old")
+
+
 @pytest.mark.parametrize("denied", [False, True])
 def test_storage_putting_back_a_leftover_says_it_was_moved(tmp_path, monkeypatch, denied):
     """Also when nothing can be looked at: then without a name nobody saw."""

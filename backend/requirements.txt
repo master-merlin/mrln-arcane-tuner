@@ -79,7 +79,7 @@ prodigyopt==1.1.2
 propcache==0.5.4
 protobuf==7.36.2
 psutil==7.2.2
-pyarrow==23.0.1
+pyarrow==26.0.1
 pycocotools==2.0.11
 pydantic==2.13.5
 pydantic_core==2.46.5  # HELD: pydantic 2.13.5 pins pydantic-core EXACTLY (==2.46.5). Dependabot #18 proposed 2.48.0 independently of pydantic and the resolve fails. This line only ever moves when pydantic does.

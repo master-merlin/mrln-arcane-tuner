@@ -13,16 +13,15 @@ Layout (the inverse of diffusers' ``_convert_non_diffusers_flux3_lora_to_diffuse
 
 from __future__ import annotations
 
-import math
 from pathlib import Path
 from typing import Any
 
 import structlog
 import torch
-from peft.utils import get_peft_model_state_dict
 
 from app.engine.core.interfaces import ModelSaver
 from app.engine.utils.lora_metadata import kohya_config_metadata, trigger_metadata
+from app.engine.utils.lora_scale import export_adapter
 from app.engine.utils.safe_save import safe_save_file
 
 logger = structlog.get_logger(__name__)
@@ -68,11 +67,8 @@ def diffusers_to_native_module(name: str) -> str:
     raise ValueError(f"flux3 saver: no native name for LoRA module {name!r}")
 
 
-def build_native_artifact(
-    peft_sd: dict[str, torch.Tensor], rank: int, alpha: float, use_rslora: bool = False,
-) -> dict[str, torch.Tensor]:
-    """PEFT state dict (diffusers names) -> native-key tensors with ``alpha / rank`` folded into B."""
-    scale = alpha / math.sqrt(rank) if use_rslora else alpha / rank
+def build_native_artifact(peft_sd: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """PEFT state dict (diffusers names) -> native-key tensors."""
     artifact: dict[str, torch.Tensor] = {}
     for key, value in peft_sd.items():
         if not isinstance(value, torch.Tensor):
@@ -82,10 +78,7 @@ def build_native_artifact(
         if not sep or suffix not in ("A.weight", "B.weight"):
             continue  # not an adapter tensor (a stray trainable base parameter)
         native = diffusers_to_native_module(module)
-        tensor = value.detach()
-        if suffix == "B.weight":
-            tensor = tensor.float() * scale
-        artifact[f"diffusion_model.{native}.lora_{suffix}"] = tensor
+        artifact[f"diffusion_model.{native}.lora_{suffix}"] = value.detach()
     return artifact
 
 
@@ -105,14 +98,8 @@ class Flux3Saver(ModelSaver):
         if not hasattr(model, "peft_config"):
             raise ValueError("flux3 saver: the transformer is not a PEFT model -- nothing to extract")
 
-        peft_cfg = next(iter(model.peft_config.values()))
-        rank = int(getattr(peft_cfg, "r", 0) or 0)
-        if rank <= 0:
-            raise ValueError("flux3 saver: the PEFT config carries no rank")
-        alpha = float(getattr(peft_cfg, "lora_alpha", rank))
-        artifact = build_native_artifact(
-            get_peft_model_state_dict(model), rank, alpha, bool(getattr(peft_cfg, "use_rslora", False)),
-        )
+        peft_sd, rank = export_adapter(model)
+        artifact = build_native_artifact(peft_sd)
         if not artifact:
             raise ValueError("flux3 saver: the PEFT model carries no LoRA adapters")
 
@@ -137,4 +124,4 @@ class Flux3Saver(ModelSaver):
         path.parent.mkdir(parents=True, exist_ok=True)
         safe_save_file(tensors, str(path), metadata=save_metadata)
         logger.info("flux3_save_lora", path=str(path), num_tensors=len(tensors), rank=rank,
-                    alpha=alpha, save_dtype=str(dtype))
+                    save_dtype=str(dtype))

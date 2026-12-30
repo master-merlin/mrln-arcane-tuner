@@ -559,6 +559,8 @@ def test_lora_output_save_leaves_the_live_adapter_unscaled(tmp_path, saver_name)
     _FAMILIES + "wan21.saver.Wan21Saver",
     _WAN22,
     _FAMILIES + "wan22_ti2v_5b.saver.Wan22Ti2v5bSaver",
+    _FAMILIES + "flux3.saver.Flux3Saver",
+    _FAMILIES + "moss_image.saver.MossImageSaver",
 ])
 def test_lora_output_save_reads_the_users_adapter_only(tmp_path, saver_name):
     parts = components(saver_name, 4, 2.0, first_adapter="other")

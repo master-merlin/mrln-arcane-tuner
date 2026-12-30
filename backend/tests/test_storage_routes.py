@@ -1493,6 +1493,19 @@ def _refuses_every_keeping_preset(client, rid: str, named: str) -> None:
             assert r.status_code == 400 and "an earlier delete was cut short" in r.json()["detail"], (preset, r.text)
 
 
+def _leftover_goes_alone(client, rid: str, left: str) -> dict:
+    """Deleting ``left`` takes nothing else and brings every preset back; its item as it was."""
+    _refuses_every_keeping_preset(client, rid, left)
+    item = next(i for i in client.get(f"/api/storage/runs/{rid}").json()["items"] if i["name"] == left)
+    plan = _preview(client, rid, PICK, names=[left])
+    assert [d["name"] for d in plan["delete"]] == [left]
+    results = _apply(client, rid, PICK, plan, names=[left]).json()["results"]
+    assert [(x["name"], x["deleted"]) for x in results] == [(left, True)]
+    presets = client.get(f"/api/storage/runs/{rid}").json()["presets"]
+    assert {p["id"]: p["available"] for p in presets} == dict.fromkeys([*KEEPING, "delete_all"], True)
+    return item
+
+
 def test_storage_keep_last_preserves_recoverable_final_pair(client, mgr, tmp_path):
     job = _job(mgr, tmp_path)
     run = _cut_short(tmp_path)
@@ -1521,13 +1534,8 @@ def test_storage_presets_return_once_the_leftover_is_deleted(client, mgr, tmp_pa
     left = ASIDE.format(name)
     (run / name).rename(run / left)
     rid = _rid(job)
-    _refuses_every_keeping_preset(client, rid, left)
-    items = {i["name"]: i for i in client.get(f"/api/storage/runs/{rid}").json()["items"]}
-    assert (items[left]["kind"], items[left]["step"], items[left]["problem"]) == (leftover, 300, None)
-    plan = _preview(client, rid, PICK, names=[left])
-    assert _apply(client, rid, PICK, plan, names=[left]).json()["results"][0]["deleted"] is True
-    detail = client.get(f"/api/storage/runs/{rid}").json()
-    assert all(p["available"] for p in detail["presets"]), detail["presets"]
+    item = _leftover_goes_alone(client, rid, left)
+    assert (item["kind"], item["step"], item["problem"]) == (leftover, 300, None)
     assert "final" not in {d["name"] for d in _preview(client, rid, "keep_last")["delete"]}
 
 
@@ -1871,18 +1879,9 @@ def test_storage_second_name_of_a_put_back_file_goes_alone(client, mgr, tmp_path
     _fixture(tmp_path, [], final=True, records=[(100, 0.5)])  # what each preset needs of a run
     before, left = _listing(run), ASIDE.format(HIGH)
     os.link(run / HIGH, run / left)
-    rid = _rid(job)
-    _refuses_every_keeping_preset(client, rid, left)
-    items = {i["name"]: i for i in client.get(f"/api/storage/runs/{rid}").json()["items"]}
-    assert items[left]["kind"] == "weights"
-    plan = _preview(client, rid, PICK, names=[left])
-    assert [d["name"] for d in plan["delete"]] == [left]
-    results = _apply(client, rid, PICK, plan, names=[left]).json()["results"]
-    assert [(x["name"], x["deleted"]) for x in results] == [(left, True)]
+    assert _leftover_goes_alone(client, _rid(job), left)["kind"] == "weights"
     assert _listing(run) == before
     assert (run / HIGH).read_bytes() == b"h" * 100 and os.stat(run / HIGH).st_nlink == 1
-    presets = client.get(f"/api/storage/runs/{rid}").json()["presets"]
-    assert {p["id"]: p["available"] for p in presets} == dict.fromkeys([*KEEPING, "delete_all"], True)
 
 
 def test_storage_pair_removal_that_cant_be_verified_names_no_place(client, mgr, tmp_path, monkeypatch):

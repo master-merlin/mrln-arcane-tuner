@@ -97,9 +97,7 @@ def put_back(staged: Path, target: Path) -> str:
         else:
             os.link(staged, target, follow_symlinks=False)
             try:
-                os.unlink(staged)
-            except FileNotFoundError:
-                pass
+                staged.unlink(missing_ok=True)
             except OSError as exc:
                 return (f"; its name is back, but a second name of the same file stayed ({exc.strerror or exc}): "
                         f"{staged.name}; deleting that one leaves the file")

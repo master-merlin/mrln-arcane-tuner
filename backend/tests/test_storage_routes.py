@@ -1632,7 +1632,7 @@ def test_storage_pair_failed_unlink_and_denied_stat_keeps_both(client, mgr, tmp_
     real_unlink, real_lstat, refused = os.unlink, os.lstat, []
 
     def unlink(path, **kwargs):
-        if HIGH in Path(path).name:
+        if HIGH in Path(path).name and not refused:  # the removal only: a put-back may unlink too
             refused.append(path)
             raise PermissionError(13, "in use", os.fspath(path))
         return real_unlink(path, **kwargs)
@@ -1651,6 +1651,8 @@ def test_storage_pair_failed_unlink_and_denied_stat_keeps_both(client, mgr, tmp_
     assert "removing-" not in json.dumps(body["results"])  # both have their names back
     assert body["bytes_freed"] == 0
     assert _listing(run) == before
+    assert [cleanup.original_name(Path(p).name) for p in refused] == [HIGH]
+    assert {x["name"]: x["error"] for x in body["results"]}[HIGH] == "not verified: denied"  # not "in use"
 
 
 def test_storage_first_staged_expert_edited_during_second_move_keeps_pair(client, mgr, tmp_path, monkeypatch):

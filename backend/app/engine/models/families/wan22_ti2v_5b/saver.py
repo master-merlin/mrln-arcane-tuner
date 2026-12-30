@@ -21,13 +21,13 @@ from typing import Any
 
 import structlog
 import torch
-from peft import get_peft_model_state_dict
 
 from app.engine.core.interfaces import ModelSaver
 from app.engine.models.families.wan_shared.saver_base import (
     _convert_diffusers_to_comfy,
 )
-from app.engine.utils.lora_metadata import trigger_metadata
+from app.engine.utils.lora_metadata import kohya_config_metadata, trigger_metadata
+from app.engine.utils.lora_scale import export_adapter
 from app.engine.utils.safe_save import safe_save_file
 
 logger = structlog.get_logger(__name__)
@@ -52,8 +52,8 @@ class Wan22Ti2v5bSaver(ModelSaver):
             logger.warning("transformer_not_peft_model")
             return
 
-        # 1. Extract PEFT state dict → clean diffusers keys.
-        peft_sd = get_peft_model_state_dict(model)
+        # Extract PEFT state dict → clean diffusers keys.
+        peft_sd, lora_config = export_adapter(model)
         diffusers_sd: dict[str, torch.Tensor] = {}
         for key, value in peft_sd.items():
             if not isinstance(value, torch.Tensor):
@@ -67,26 +67,19 @@ class Wan22Ti2v5bSaver(ModelSaver):
             logger.warning("no_lora_weights_found_to_save")
             return
 
-        # 2. Convert diffusers → ComfyUI keys.
+        # Convert diffusers → ComfyUI keys.
         final_dict = _convert_diffusers_to_comfy(diffusers_sd)
         if not final_dict:
             logger.warning("wan22_ti2v_5b_no_keys_after_conversion")
             return
 
-        # 3. Rank / alpha from PEFT config.
         config = components.get("config", {}) or {}
-        rank, alpha = 16, 16.0
-        peft_cfg = next(iter(model.peft_config.values()), None)
-        if peft_cfg:
-            rank = int(getattr(peft_cfg, "r", 16))
-            alpha = float(getattr(peft_cfg, "lora_alpha", rank))
 
         save_metadata = {
             "format": "pt",
             "software": '{"name": "Arcane Tuner"}',
             "version": "1.0",
-            "ss_network_dim": str(rank),
-            "ss_network_alpha": str(alpha),
+            **kohya_config_metadata(None, rank=lora_config.r, alpha=lora_config.r),  # the trained scale is in lora_B
             "modelspec.architecture": _ARCH,
         }
 
@@ -112,7 +105,7 @@ class Wan22Ti2v5bSaver(ModelSaver):
         if metadata:
             save_metadata.update({k: str(v) for k, v in metadata.items()})
 
-        # 4. Save precision (default bf16).
+        # Save precision (default bf16).
         save_prec = (
             config.get("save_precision", "bf16").lower()
             if isinstance(config, dict)

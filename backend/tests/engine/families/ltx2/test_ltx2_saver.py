@@ -45,8 +45,8 @@ def _save(tmp_path, mock_sd, config=None):
     path = tmp_path / "ltx2.safetensors"
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(
-            "app.engine.models.families.ltx2.saver.get_peft_model_state_dict",
-            lambda _: mock_sd,
+            "app.engine.utils.lora_scale.get_peft_model_state_dict",
+            lambda _, adapter_name: mock_sd,
         )
         saver.save(
             components={"unet": unet, "config": config or {}},

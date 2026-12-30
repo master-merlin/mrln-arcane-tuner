@@ -49,7 +49,11 @@ is cached between inspections.
 
 A six-tile row: **Format**, **Rank**, **Alpha**, **Modules** (LoRA module
 count), **Dtype**, **Size**. These come straight from the file's metadata or,
-where a format doesn't carry them, are inferred from tensor shapes.
+where a format doesn't carry them, are inferred from tensor shapes. For models
+whose exported LoRA holds its strength in the weights, the **Alpha** tile and the
+`alpha` row under Training Parameters show the rank, not the alpha you trained
+with; [files from earlier versions](../README.md#loras-exported-by-earlier-versions-check-the-strength)
+may need another strength.
 
 ### Layer Weight Analysis
 

@@ -180,11 +180,11 @@ Alpha: the fused ecosystem format is alpha-free — a consumer loading it
 defaults ``lora_alpha = rank`` => scale 1. Our training scale is
 ``network_alpha / network_rank`` (``pipeline_optimization.py::_apply_peft``,
 ``alpha = float(self.config.get("network_alpha", rank))`` — defaults to
-rank but is user-configurable). When the caller passes the trained
-``alpha`` (from the saver's ``ss_network_alpha`` safetensors metadata) and
-it differs from a module's rank, :func:`convert_diffusers_to_ecosystem`
-folds the ``alpha/rank`` scale into ``lora_B`` at export so the consumer's
-scale-1 read reproduces the trained effective delta.
+rank but is user-configurable). Our exports hold that scale in ``lora_B``
+already and name the rank in ``ss_network_alpha``. The ``alpha`` argument of
+:func:`convert_diffusers_to_ecosystem` is for a file whose own header names
+another alpha than its rank (an export of an earlier version): pass only that
+header's value, never the run's configured alpha, which would scale twice.
 
 ## Graceful partial-checkpoint contract (Task 7 review Finding 3)
 
@@ -435,8 +435,10 @@ def convert_diffusers_to_ecosystem(
     Args:
         state_dict: House-format (``diffusion_model.``-prefixed or bare)
             diffusers-native state dict, e.g. ``BooguImageSaver``'s output.
-        alpha: The checkpoint's trained ``network_alpha`` (available in the
-            saver's ``ss_network_alpha`` safetensors metadata). The fused
+        alpha: The ``ss_network_alpha`` of the file's own header, never the
+            run's configured alpha: our exports hold the trained scale in
+            ``lora_B`` and name the rank there, so theirs changes nothing,
+            while a file of an earlier version names its trained alpha. The fused
             ecosystem format is alpha-free (consumers read it at scale 1,
             i.e. alpha == rank); when ``alpha`` is given and differs from a
             module's rank, the ``alpha/rank`` scale is folded into that

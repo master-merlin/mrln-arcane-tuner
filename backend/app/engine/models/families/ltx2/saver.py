@@ -18,10 +18,10 @@ from typing import Any
 
 import structlog
 import torch
-from peft import get_peft_model_state_dict
 
 from app.engine.core.interfaces import ModelSaver
 from app.engine.utils.lora_metadata import trigger_metadata
+from app.engine.utils.lora_scale import export_adapter
 from app.engine.utils.safe_save import safe_save_file
 
 logger = structlog.get_logger(__name__)
@@ -60,7 +60,7 @@ class Ltx2Saver(ModelSaver):
             return
 
         # 1. Extract PEFT state dict → clean diffusers LoRA keys.
-        peft_sd = get_peft_model_state_dict(model)
+        peft_sd, rank = export_adapter(model)
         diffusers_sd: dict[str, torch.Tensor] = {}
         for key, value in peft_sd.items():
             if not isinstance(value, torch.Tensor):
@@ -83,13 +83,7 @@ class Ltx2Saver(ModelSaver):
             if any(marker in key for marker in _AUDIO_KEY_MARKERS):
                 audio_keys += 1
 
-        # 3. Rank / alpha from PEFT config.
         config = components.get("config", {}) or {}
-        rank, alpha = 16, 16.0
-        peft_cfg = next(iter(model.peft_config.values()), None)
-        if peft_cfg:
-            rank = int(getattr(peft_cfg, "r", 16))
-            alpha = float(getattr(peft_cfg, "lora_alpha", rank))
 
         # 4. Metadata.
         save_metadata = {
@@ -97,7 +91,7 @@ class Ltx2Saver(ModelSaver):
             "software": '{"name": "Arcane Tuner"}',
             "version": "1.0",
             "ss_network_dim": str(rank),
-            "ss_network_alpha": str(alpha),
+            "ss_network_alpha": str(float(rank)),  # the trained scale is in lora_B
             "modelspec.architecture": "ltx-2.3",
         }
         save_metadata.update(self._config_metadata(config))

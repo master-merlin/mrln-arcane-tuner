@@ -334,4 +334,4 @@ def test_the_generic_saver_writes_only_the_users_adapter(tmp_path):
     assert with_keys == plain_keys
     assert not any("training_adapter" in k for k in with_keys)
     assert with_meta["ss_network_dim"] == plain_meta["ss_network_dim"] == str(R)
-    assert with_meta["ss_network_alpha"] == plain_meta["ss_network_alpha"] == str(float(2 * R))
+    assert with_meta["ss_network_alpha"] == plain_meta["ss_network_alpha"] == str(float(R))

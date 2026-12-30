@@ -12,6 +12,9 @@ from collections.abc import Mapping
 from typing import Any
 
 import torch
+from peft import get_peft_model_state_dict
+
+from app.engine.core.training_adapter import USER_ADAPTER
 
 
 def scale_of(rank: int, alpha: float, use_rslora: bool = False) -> float:
@@ -19,14 +22,12 @@ def scale_of(rank: int, alpha: float, use_rslora: bool = False) -> float:
     return alpha / math.sqrt(rank) if use_rslora else alpha / rank
 
 
-def export_scale(peft_cfg: Any | None) -> float:
-    """The one scale that carries this adapter's trained strength; 1.0 without a config.
+def export_scale(peft_cfg: Any) -> float:
+    """The one scale that carries this adapter's trained strength.
 
     Raises:
         ValueError: The adapter has no single scale to fold (DoRA, a rank or alpha pattern, no rank).
     """
-    if peft_cfg is None:
-        return 1.0
     if getattr(peft_cfg, "use_dora", False) is True:
         raise ValueError("cannot export this LoRA: DoRA is not a plain scaled lora_B @ lora_A")
     for name in ("rank_pattern", "alpha_pattern"):
@@ -52,3 +53,19 @@ def fold_scale(state_dict: Mapping[str, torch.Tensor], scale: float) -> dict[str
         key: value.detach().float() * scale if ".lora_B." in key else value
         for key, value in state_dict.items()
     }
+
+
+def export_adapter(model: Any) -> tuple[dict[str, torch.Tensor], int]:
+    """The user's LoRA as a file carries it: PEFT-named tensors with the scale folded in, and the rank.
+
+    The rank is also the file's alpha, since the folded weights are read at scale 1.
+
+    Raises:
+        ValueError: The model has no user adapter, or :func:`export_scale` refuses it. A caller that
+            writes several files calls this for each before it writes one.
+    """
+    config = model.peft_config.get(USER_ADAPTER)
+    if config is None:
+        raise ValueError(f"cannot export this LoRA: the model has no adapter named {USER_ADAPTER!r}")
+    scale = export_scale(config)
+    return fold_scale(get_peft_model_state_dict(model, adapter_name=USER_ADAPTER), scale), int(config.r)

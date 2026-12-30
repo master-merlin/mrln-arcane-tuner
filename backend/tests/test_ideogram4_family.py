@@ -687,11 +687,11 @@ def _ig4_forward(model) -> torch.Tensor:
         return model(**_ig4_inputs(), return_dict=False)[0].float()
 
 
-def _ig4_peft(rank: int, targets=None):
+def _ig4_peft(rank: int, targets=None, alpha: float | None = None):
     from peft import LoraConfig, get_peft_model
 
     return get_peft_model(
-        _ig4_release_tiny(), LoraConfig(r=rank, lora_alpha=rank, target_modules=targets or _IG4_TARGETS),
+        _ig4_release_tiny(), LoraConfig(r=rank, lora_alpha=alpha or rank, target_modules=targets or _IG4_TARGETS),
     )
 
 
@@ -714,7 +714,7 @@ def _ig4_seed_adapter(peft_model, seed: int = 0) -> None:
 
 def _ig4_split_deltas(peft_model) -> dict:
     return {
-        path: layer.lora_B["default"].weight.detach() @ layer.lora_A["default"].weight.detach()
+        path: layer.scaling["default"] * layer.lora_B["default"].weight.detach() @ layer.lora_A["default"].weight.detach()
         for path, layer in _ig4_lora_layers(peft_model).items()
     }
 
@@ -832,9 +832,10 @@ def test_ideogram4_refused_export_is_the_trained_function(tmp_path):
     _ig4_check("adapter_forward", out, torch.from_numpy(s["adapter_forward"]), 1e-5)
 
 
-def test_ideogram4_lora_file_loads_through_the_0_41_converter(tmp_path):
+@pytest.mark.parametrize("alpha", [16, 8])
+def test_ideogram4_lora_file_loads_through_the_0_41_converter(tmp_path, alpha):
     """Round trip (iii): converter output == installed split deltas; applied, == the PEFT forward."""
-    model = _ig4_peft(16)
+    model = _ig4_peft(16, alpha=alpha)
     _ig4_seed_adapter(model, seed=1)
     converted = _ig4_convert(_ig4_save(model, tmp_path / "ig4.safetensors"))
     deltas = _ig4_split_deltas(model)

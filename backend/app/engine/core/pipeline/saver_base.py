@@ -15,8 +15,8 @@ from typing import Any
 
 import structlog
 import torch
-from peft import get_peft_model_state_dict
 from app.engine.utils.lora_metadata import trigger_metadata
+from app.engine.utils.lora_scale import export_adapter
 from app.engine.utils.safe_save import safe_save_file
 
 from app.engine.core.interfaces import ModelSaver
@@ -94,7 +94,8 @@ class GenericLoRASaver(ModelSaver):
 
         # 1. Extract PEFT state dict: the user's LoRA only, never a training adapter
         #    (core/training_adapter.py) that rides beside it.
-        peft_sd = get_peft_model_state_dict(unet, adapter_name=USER_ADAPTER)
+        #    Its trained alpha/rank scale is already in lora_B here, ahead of every remap.
+        peft_sd, rank = export_adapter(unet)
 
         # 2. Filter non-LoRA keys, strip prefixes, add diffusion_model.
         final_dict: dict[str, torch.Tensor] = {}
@@ -121,23 +122,16 @@ class GenericLoRASaver(ModelSaver):
             logger.warning("no_lora_weights_found_to_save")
             return
 
-        # 3. Extract rank/alpha from PEFT config
         config = components.get("config", {})
-        rank = 16
-        alpha = 16.0
-        peft_cfg = unet.peft_config.get(USER_ADAPTER) or next(iter(unet.peft_config.values()), None)
-        if peft_cfg:
-            rank = int(getattr(peft_cfg, "r", 16))
-            alpha = float(getattr(peft_cfg, "lora_alpha", rank))
 
-        # 4. Metadata — enrich with Kohya-compatible ss_ keys for
+        # 3. Metadata — enrich with Kohya-compatible ss_ keys for
         #    third-party tool compatibility (lora-inspector, Civitai, ComfyUI, etc.)
         save_metadata = {
             "format": "pt",
             "software": '{"name": "Arcane Tuner"}',
             "version": "1.0",
             "ss_network_dim": str(rank),
-            "ss_network_alpha": str(alpha),
+            "ss_network_alpha": str(float(rank)),  # the trained scale is in lora_B
             "modelspec.architecture": arch,
         }
 
@@ -182,13 +176,12 @@ class GenericLoRASaver(ModelSaver):
                 save_metadata["ss_resolution"] = f"({r},{r})"
 
             # Target modules — from PEFT config
-            if peft_cfg:
-                tm = getattr(peft_cfg, "target_modules", None)
-                if tm:
-                    import json as _json
-                    save_metadata["ss_network_args"] = _json.dumps({
-                        "target_modules": sorted(tm) if not isinstance(tm, str) else [tm],
-                    })
+            tm = getattr(unet.peft_config[USER_ADAPTER], "target_modules", None)
+            if tm:
+                import json as _json
+                save_metadata["ss_network_args"] = _json.dumps({
+                    "target_modules": sorted(tm) if not isinstance(tm, str) else [tm],
+                })
 
             # Dataset info
             datasets = config.get("datasets")
@@ -200,7 +193,7 @@ class GenericLoRASaver(ModelSaver):
         if metadata:
             save_metadata.update({k: str(v) for k, v in metadata.items()})
 
-        # 5. Save precision (default: bf16)
+        # 4. Save precision (default: bf16)
         save_prec = (
             config.get("save_precision", "bf16").lower()
             if isinstance(config, dict) else "bf16"
@@ -221,7 +214,7 @@ class GenericLoRASaver(ModelSaver):
             lora_b_keys=sum(1 for k in final_dict if "lora_B" in k),
         )
 
-        # 6. Save
+        # 5. Save
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             safe_save_file(final_dict, str(path), metadata=save_metadata)

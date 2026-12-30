@@ -24,13 +24,13 @@ from typing import Any
 
 import structlog
 import torch
-from peft import get_peft_model_state_dict
 
 from app.engine.core.interfaces import ModelSaver
 from app.engine.models.families.wan_shared.saver_base import (
     _convert_diffusers_to_comfy,
 )
 from app.engine.utils.lora_metadata import trigger_metadata
+from app.engine.utils.lora_scale import export_adapter
 from app.engine.utils.safe_save import safe_save_file
 
 logger = structlog.get_logger(__name__)
@@ -69,33 +69,37 @@ class Wan22Saver(ModelSaver):
         parent = path.parent
         os.makedirs(parent, exist_ok=True)
 
-        wrote_any = False
+        # Read and convert both experts before writing either: a refused one leaves no half pair.
+        exports: list[tuple[str, dict[str, torch.Tensor], int]] = []
+        empty: list[str] = []
         for expert, model in (("high", high), ("low", low)):
             if model is None:
                 continue
-            out_path = parent / f"{stem}_{expert}_noise{suffix}"
-            if self._save_one(model, out_path, expert, config, metadata):
-                wrote_any = True
+            if not hasattr(model, "peft_config"):
+                logger.warning("wan22_expert_not_peft_model", expert=expert)
+                continue
+            peft_sd, rank = export_adapter(model)
+            tensors = self._to_comfy(peft_sd, expert)
+            if tensors:
+                exports.append((expert, tensors, rank))
+            else:
+                empty.append(expert)
 
-        if not wrote_any:
+        if not exports:
             logger.warning("wan22_save_no_experts")
+            return
+        if empty:
+            raise ValueError(f"wan22 saver: the {empty[0]} noise expert has no LoRA tensor to write; no file written")
+
+        for expert, tensors, rank in exports:
+            self._save_one(tensors, rank, parent / f"{stem}_{expert}_noise{suffix}", expert, config, metadata)
 
     # ── One expert → one file ─────────────────────────────────────────────
 
-    def _save_one(
-        self,
-        model: Any,
-        out_path: Path,
-        expert: str,
-        config: dict[str, Any],
-        metadata: dict[str, Any] | None,
-    ) -> bool:
-        if not hasattr(model, "peft_config"):
-            logger.warning("wan22_expert_not_peft_model", expert=expert)
-            return False
-
+    @staticmethod
+    def _to_comfy(peft_sd: dict[str, torch.Tensor], expert: str) -> dict[str, torch.Tensor]:
+        """One expert's file tensors; empty (with a warning) when no key converts."""
         # 1. PEFT state dict → clean diffusers keys.
-        peft_sd = get_peft_model_state_dict(model)
         diffusers_sd: dict[str, torch.Tensor] = {}
         for key, value in peft_sd.items():
             if not isinstance(value, torch.Tensor):
@@ -107,28 +111,30 @@ class Wan22Saver(ModelSaver):
 
         if not diffusers_sd:
             logger.warning("wan22_expert_no_lora_weights", expert=expert)
-            return False
+            return {}
 
         # 2. Convert diffusers → ComfyUI keys (reuse the WAN 2.1 mapping).
         final_dict = _convert_diffusers_to_comfy(diffusers_sd)
         if not final_dict:
             logger.warning("wan22_expert_no_keys_after_conversion", expert=expert)
-            return False
+        return final_dict
 
-        # 3. Rank / alpha from PEFT config.
-        rank, alpha = 16, 16.0
-        peft_cfg = next(iter(model.peft_config.values()), None)
-        if peft_cfg:
-            rank = int(getattr(peft_cfg, "r", 16))
-            alpha = float(getattr(peft_cfg, "lora_alpha", rank))
-
+    def _save_one(
+        self,
+        final_dict: dict[str, torch.Tensor],
+        rank: int,
+        out_path: Path,
+        expert: str,
+        config: dict[str, Any],
+        metadata: dict[str, Any] | None,
+    ) -> None:
         arch = f"{self.ARCH_FAMILY}-{self.mode}-{expert}"
         save_metadata: dict[str, str] = {
             "format": "pt",
             "software": '{"name": "Arcane Tuner"}',
             "version": "1.0",
             "ss_network_dim": str(rank),
-            "ss_network_alpha": str(alpha),
+            "ss_network_alpha": str(float(rank)),  # the trained scale is in lora_B
             "modelspec.architecture": arch,
             "wan22_expert": expert,
             "wan22_noise_level": "high" if expert == "high" else "low",
@@ -157,7 +163,7 @@ class Wan22Saver(ModelSaver):
         if metadata:
             save_metadata.update({k: str(v) for k, v in metadata.items()})
 
-        # 4. Save precision (default bf16).
+        # Save precision (default bf16).
         save_prec = (
             config.get("save_precision", "bf16").lower()
             if isinstance(config, dict)
@@ -183,4 +189,3 @@ class Wan22Saver(ModelSaver):
         )
         safe_save_file(final_dict, str(out_path), metadata=save_metadata)
         logger.info("wan22_save_expert_complete", path=str(out_path), expert=expert)
-        return True

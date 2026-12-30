@@ -1864,6 +1864,27 @@ def test_storage_apply_reports_the_second_name_of_a_file_put_back(client, mgr, t
     assert (run / LOW).read_bytes() == b"l" * 60
 
 
+def test_storage_second_name_of_a_put_back_file_goes_alone(client, mgr, tmp_path):
+    """Deleting the second name, as the message says, leaves the file and brings every preset back."""
+    job = _job(mgr, tmp_path)
+    run = _pair_run(tmp_path)
+    _fixture(tmp_path, [], final=True, records=[(100, 0.5)])  # what each preset needs of a run
+    before, left = _listing(run), ASIDE.format(HIGH)
+    os.link(run / HIGH, run / left)
+    rid = _rid(job)
+    _refuses_every_keeping_preset(client, rid, left)
+    items = {i["name"]: i for i in client.get(f"/api/storage/runs/{rid}").json()["items"]}
+    assert items[left]["kind"] == "weights"
+    plan = _preview(client, rid, PICK, names=[left])
+    assert [d["name"] for d in plan["delete"]] == [left]
+    results = _apply(client, rid, PICK, plan, names=[left]).json()["results"]
+    assert [(x["name"], x["deleted"]) for x in results] == [(left, True)]
+    assert _listing(run) == before
+    assert (run / HIGH).read_bytes() == b"h" * 100 and os.stat(run / HIGH).st_nlink == 1
+    presets = client.get(f"/api/storage/runs/{rid}").json()["presets"]
+    assert {p["id"]: p["available"] for p in presets} == dict.fromkeys([*KEEPING, "delete_all"], True)
+
+
 def test_storage_pair_removal_that_cant_be_verified_names_no_place(client, mgr, tmp_path, monkeypatch):
     """The first file is gone but the look afterwards failed: it says so,
     names no place and counts nothing as freed; the second is not touched."""

@@ -570,10 +570,12 @@ def test_lora_output_save_leaves_the_live_adapter_unscaled(tmp_path, saver_name)
     parts = components(saver_name, 2, 1.0)
     before = {(part, name): p.detach().clone()
               for part, model in parts.items() for name, p in model.named_parameters()}
+    strength = _trained(parts)
     _save(tmp_path, saver_name, parts, 2, 1.0)
     for part, model in parts.items():
         for name, p in model.named_parameters():
             assert torch.equal(p, before[part, name]), f"{part}.{name} changed"
+        assert torch.equal(trained_delta(model), strength[part]), f"{part}: the live scale changed"
 
 
 @pytest.mark.parametrize("saver_name", ["qwen_image.saver.QwenImageSaver", "wan22.saver.Wan22Saver"])

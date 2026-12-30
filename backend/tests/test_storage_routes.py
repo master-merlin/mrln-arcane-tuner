@@ -1876,6 +1876,7 @@ def test_storage_leftover_put_back_never_has_two_names(client, mgr, tmp_path, mo
     """Two names of one leftover would share a row: deleting it would take the last copy."""
     job = _job(mgr, tmp_path)
     run = _pair_run(tmp_path)
+    _fixture(tmp_path, [], final=True, records=[(100, 0.5)])  # what each preset needs of a run
     left = ASIDE.format(HIGH)
     (run / HIGH).rename(run / left)
     before, rid = _listing(run), _rid(job)
@@ -1887,10 +1888,10 @@ def test_storage_leftover_put_back_never_has_two_names(client, mgr, tmp_path, mo
         refused.append(os.path.basename(path))
         raise PermissionError(13, "in use", os.fspath(path))
 
-    monkeypatch.setattr(os, "unlink", unlink)
-    monkeypatch.setattr(service, "put_back", lambda staged, target: _posix_put_back(monkeypatch, staged, target))
-    body = _apply(client, rid, PICK, plan, names=[left]).json()
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(os, "unlink", unlink)
+        m.setattr(service, "put_back", lambda staged, target: _posix_put_back(monkeypatch, staged, target))
+        body = _apply(client, rid, PICK, plan, names=[left]).json()
     assert refused and refused[0] != left  # it was moved aside, and its removal refused
     assert [(x["name"], x["deleted"], x["error"]) for x in body["results"]] == [(left, False, "in use")]
     assert _listing(run) == before and (run / left).read_bytes() == b"h" * 100
